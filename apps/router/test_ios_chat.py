@@ -2891,3 +2891,99 @@ class ChatPrewarmEndpointTest(TestCase):
             str(self.tenant.id),
             retries=1,
         )
+
+
+@override_settings(NBHD_INTERNAL_API_KEY="test-key")
+class ChatReadinessEndpointTest(TestCase):
+    """GET /chat/readiness/ shares prewarm's decision with no wake or side effects.
+
+    The hibernated case is the new answer (``asleep``) that prewarm itself
+    never returns — prewarm converts it into the existing wake. The probe is
+    mocked exactly as in ``ChatPrewarmEndpointTest``.
+    """
+
+    def setUp(self):
+        from django.core.cache import cache
+
+        cache.clear()
+        self.user = _make_user()
+        self.tenant = _make_tenant(self.user)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def _reload(self):
+        self.user = User.objects.select_related("tenant").get(pk=self.user.pk)
+        self.client.force_authenticate(user=self.user)
+        self.tenant = self.user.tenant
+
+    @staticmethod
+    def _health(status_code: int):
+        import httpx
+
+        return httpx.Response(status_code, request=httpx.Request("GET", "https://oc-ios.example.com/health"))
+
+    def _readiness(self):
+        return self.client.get("/api/v1/chat/readiness/")
+
+    def test_pending_and_provisioning_are_provisioning(self):
+        from django.core.cache import cache
+
+        for tenant_status in (Tenant.Status.PENDING, Tenant.Status.PROVISIONING):
+            with self.subTest(status=tenant_status):
+                cache.clear()
+                Tenant.objects.filter(pk=self.tenant.pk).update(status=tenant_status)
+                self._reload()
+
+                resp = self._readiness()
+
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(resp.data, {"state": "provisioning"})
+
+    @patch("apps.router.chat_views.httpx.get")
+    @patch("apps.cron.publish.publish_task")
+    def test_just_provisioned_probe_down_is_starting(self, mock_publish, mock_get):
+        from django.utils import timezone
+
+        mock_get.return_value = self._health(502)
+        Tenant.objects.filter(pk=self.tenant.pk).update(provisioned_at=timezone.now())
+        self._reload()
+
+        resp = self._readiness()
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.data, {"state": "starting"})
+        mock_get.assert_called_once_with("https://oc-ios.example.com/health", timeout=3.0)
+        mock_publish.assert_not_called()
+
+    @patch("apps.router.chat_views.httpx.get")
+    @patch("apps.cron.publish.publish_task")
+    def test_serving_probe_is_awake(self, mock_publish, mock_get):
+        mock_get.return_value = self._health(200)
+
+        resp = self._readiness()
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.data, {"state": "awake"})
+        mock_publish.assert_not_called()
+
+    @patch("apps.router.chat_views.httpx.get")
+    @patch("apps.cron.publish.publish_task")
+    def test_hibernated_is_asleep_without_wake_or_cache_key(self, mock_publish, mock_get):
+        from django.core.cache import cache
+        from django.utils import timezone
+
+        Tenant.objects.filter(pk=self.tenant.pk).update(hibernated_at=timezone.now())
+        self._reload()
+
+        resp = self._readiness()
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.data, {"state": "asleep"})
+        mock_publish.assert_not_called()
+        mock_get.assert_not_called()
+        self.assertIsNone(cache.get(f"chat_prewarm:{self.tenant.id}"))
+
+    def test_unauthenticated_get_is_401(self):
+        resp = APIClient().get("/api/v1/chat/readiness/")
+
+        self.assertEqual(resp.status_code, 401, resp.content)
