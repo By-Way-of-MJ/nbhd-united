@@ -46,8 +46,12 @@ from django.utils import timezone
 from apps.common.eval_sink import suppresses_real_transport
 from apps.router.models import ProactiveOutbound
 from apps.router.reply_text import clamp_reply_text
+from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
+
+# Paused, closing, and deleted tenants can never surface a proactive row.
+_NO_PROACTIVE_STATUSES = (Tenant.Status.SUSPENDED, Tenant.Status.DEPROVISIONING, Tenant.Status.DELETED)
 
 # How far back to look when assembling context for a new inbound. A
 # morning heartbeat at 06:30 and a user reply at 18:00 are still the
@@ -129,7 +133,19 @@ def record_proactive_outbound(
     Failure to write must NOT fail the calling request — the message
     has already been delivered to the user; losing the audit row is a
     smaller wrong than 500ing the cron tool call. Errors are logged.
+
+    Paused, closing, and deleted tenants get no row (eval-sink tenants are
+    exempt: their rows are internal evidence).
     """
+    if tenant.status in _NO_PROACTIVE_STATUSES and not getattr(tenant, "is_eval_sink", False):
+        logger.info(
+            "proactive_outbound.skipped tenant_id=%s status=%s job=%s",
+            str(tenant.id)[:8],
+            tenant.status,
+            "set" if job_name else "empty",
+        )
+        return None
+
     try:
         from apps.pii.egress import redact_known_values
 
