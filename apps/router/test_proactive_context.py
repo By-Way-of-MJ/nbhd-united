@@ -230,6 +230,66 @@ class RecordProactiveOutboundTest(_TenantFixture):
         self.assertFalse(Document.objects.filter(tenant=self.tenant).exists())
 
 
+class ProactiveOutboundPausedTenantTest(_TenantFixture):
+    """Paused/closing/deleted tenants must never accumulate proactive rows."""
+
+    def _tenant_with_status(self, status, *, is_eval_sink=False):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        user = User.objects.create_user(username=f"proactive_{status}", password="pw")
+        return Tenant.objects.create(user=user, status=status, is_eval_sink=is_eval_sink)
+
+    def test_suspended_deprovisioning_deleted_tenants_write_no_row(self):
+        for status in (
+            Tenant.Status.SUSPENDED,
+            Tenant.Status.DEPROVISIONING,
+            Tenant.Status.DELETED,
+        ):
+            with self.subTest(status=status):
+                tenant = self._tenant_with_status(status)
+                row = record_proactive_outbound(
+                    tenant=tenant,
+                    channel="app",
+                    channel_user_id=str(tenant.user_id),
+                    message_text="hello",
+                )
+                self.assertIsNone(row)
+                self.assertEqual(ProactiveOutbound.objects.filter(tenant=tenant).count(), 0)
+
+    def test_provisioning_tenant_still_gets_welcome_row(self):
+        tenant = self._tenant_with_status(Tenant.Status.PROVISIONING)
+        row = record_proactive_outbound(
+            tenant=tenant,
+            channel="app",
+            channel_user_id=str(tenant.user_id),
+            message_text="hello",
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(ProactiveOutbound.objects.filter(tenant=tenant).count(), 1)
+
+    def test_active_tenant_still_gets_row(self):
+        row = record_proactive_outbound(
+            tenant=self.tenant,
+            channel="app",
+            channel_user_id=str(self.tenant.user_id),
+            message_text="hello",
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(ProactiveOutbound.objects.filter(tenant=self.tenant).count(), 1)
+
+    def test_suspended_eval_sink_tenant_still_records_evidence_row(self):
+        tenant = self._tenant_with_status(Tenant.Status.SUSPENDED, is_eval_sink=True)
+        row = record_proactive_outbound(
+            tenant=tenant,
+            channel="app",
+            channel_user_id=str(tenant.user_id),
+            message_text="hello",
+        )
+        self.assertIsNotNone(row)
+        self.assertEqual(ProactiveOutbound.objects.filter(tenant=tenant).count(), 1)
+
+
 class ProactiveRecallCaptureTest(_TenantFixture):
     """Recall capture follows assistant memory, not operator demo fixtures."""
 
