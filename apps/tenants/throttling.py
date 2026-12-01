@@ -98,6 +98,15 @@ class ChatPrewarmThrottle(_UserScopedThrottle):
     rate = "30/hour"
 
 
+class ChatReadinessThrottle(_UserScopedThrottle):
+    """Read-only readiness polling is a cheap no-wake probe a client hits
+    while the assistant boots; cap it well above the wake budget without
+    letting a stuck client poll in a tight loop."""
+
+    scope = "chat_readiness_hour"
+    rate = "240/hour"
+
+
 class SiriRespondMinuteThrottle(_UserScopedThrottle):
     """The Tier-2 fast responder calls a model on every request (platform ZDR
     key, platform-absorbed cost). Human voice pacing is a few per minute; this

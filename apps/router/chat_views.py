@@ -62,6 +62,7 @@ from apps.tenants.throttling import (
     ChatLocalTurnHourThrottle,
     ChatMessageSendHourThrottle,
     ChatPrewarmThrottle,
+    ChatReadinessThrottle,
 )
 
 logger = logging.getLogger(__name__)
@@ -1447,6 +1448,57 @@ def _prewarm_probe(tenant) -> str:
 _PREWARM_PAYWALL_STATUSES = (Tenant.Status.SUSPENDED, Tenant.Status.DEPROVISIONING, Tenant.Status.DELETED)
 
 
+def assistant_readiness(request, tenant) -> str:
+    """The ONE readiness answer shared by prewarm and the read-only probe.
+
+    Returns exactly what prewarm decides, plus ``asleep`` for a hibernated
+    tenant that prewarm would wake. This function is a pure decision: it never
+    publishes a wake or touches the ``chat_prewarm:`` cap key — only the
+    caller that sees ``asleep`` may do that. (``_prewarm_probe`` still sets its
+    own 30 s serving cache, as it always has.)
+    """
+    if tenant is None:
+        return "unavailable"
+    if tenant.status in (Tenant.Status.PENDING, Tenant.Status.PROVISIONING):
+        if (
+            tenant.status == Tenant.Status.PENDING
+            and tenant.updated_at is not None
+            and (timezone.now() - tenant.updated_at).total_seconds() > _PREWARM_PENDING_STALE_SECONDS
+        ):
+            return "unavailable"
+        return "provisioning"
+    if tenant.status in _PREWARM_PAYWALL_STATUSES and ios_paywall_refuses(request, tenant):
+        return "paused"
+    if tenant.status not in (Tenant.Status.ACTIVE, Tenant.Status.SUSPENDED):
+        return "unavailable"
+
+    if tenant.hibernated_at is None:
+        # Not hibernated is not proof of serving: a just-provisioned or
+        # just-woken container can still be booting, and a billing-paused
+        # one is scaled to zero with hibernated_at cleared.
+        from apps.orchestrator.hibernation import is_wake_in_progress
+
+        probe = _prewarm_probe(tenant)
+        if probe == _PROBE_SERVING:
+            return "awake"
+        # A wake in flight clears hibernated_at before the Azure call but
+        # stamps last_wake_at only after it returns; the in-progress
+        # marker covers that gap.
+        if _within_boot_grace(tenant) or is_wake_in_progress(tenant.id):
+            return "starting"
+        # Past any boot, a box that accepted the connection but answered
+        # slowly is busy, not gone (no replica is a fast 404, a dead
+        # gateway a fast 502).
+        if probe == _PROBE_SLOW:
+            return "awake"
+        return "unavailable"
+
+    if tenant.status == Tenant.Status.SUSPENDED and ai_paused(tenant):
+        return "unavailable"
+
+    return "asleep"
+
+
 class ChatPrewarmView(APIView):
     """POST: opportunistically wake a hibernated tenant when Chat opens.
 
@@ -1458,7 +1510,9 @@ class ChatPrewarmView(APIView):
     no-ops.
 
     The reply tells the app the assistant's TRUE state so the empty chat never
-    claims "ready" when it isn't:
+    claims "ready" when it isn't. The decision lives in ``assistant_readiness()``
+    (shared with the read-only ``GET /chat/readiness/``); this view only adds
+    the wake when that function says ``asleep``:
 
     - ``provisioning``: PENDING/PROVISIONING (a PENDING tenant untouched for
       ``_PREWARM_PENDING_STALE_SECONDS`` is ``unavailable`` instead);
@@ -1492,44 +1546,9 @@ class ChatPrewarmView(APIView):
 
     def post(self, request):
         tenant = getattr(request.user, "tenant", None)
-        if not tenant:
-            return _prewarm_state("unavailable")
-        if tenant.status in (Tenant.Status.PENDING, Tenant.Status.PROVISIONING):
-            if (
-                tenant.status == Tenant.Status.PENDING
-                and tenant.updated_at is not None
-                and (timezone.now() - tenant.updated_at).total_seconds() > _PREWARM_PENDING_STALE_SECONDS
-            ):
-                return _prewarm_state("unavailable")
-            return _prewarm_state("provisioning")
-        if tenant.status in _PREWARM_PAYWALL_STATUSES and ios_paywall_refuses(request, tenant):
-            return _prewarm_state("paused")
-        if tenant.status not in (Tenant.Status.ACTIVE, Tenant.Status.SUSPENDED):
-            return _prewarm_state("unavailable")
-
-        if tenant.hibernated_at is None:
-            # Not hibernated is not proof of serving: a just-provisioned or
-            # just-woken container can still be booting, and a billing-paused
-            # one is scaled to zero with hibernated_at cleared.
-            from apps.orchestrator.hibernation import is_wake_in_progress
-
-            probe = _prewarm_probe(tenant)
-            if probe == _PROBE_SERVING:
-                return _prewarm_state("awake")
-            # A wake in flight clears hibernated_at before the Azure call but
-            # stamps last_wake_at only after it returns; the in-progress
-            # marker covers that gap.
-            if _within_boot_grace(tenant) or is_wake_in_progress(tenant.id):
-                return _prewarm_state("starting")
-            # Past any boot, a box that accepted the connection but answered
-            # slowly is busy, not gone (no replica is a fast 404, a dead
-            # gateway a fast 502).
-            if probe == _PROBE_SLOW:
-                return _prewarm_state("awake")
-            return _prewarm_state("unavailable")
-
-        if tenant.status == Tenant.Status.SUSPENDED and ai_paused(tenant):
-            return _prewarm_state("unavailable")
+        state = assistant_readiness(request, tenant)
+        if state != "asleep":
+            return _prewarm_state(state)
 
         # Atomic add is the cap: only the first caller in a 10-minute window
         # wins the publish. The key deliberately outlives this request; that
@@ -1559,6 +1578,17 @@ class ChatPrewarmView(APIView):
 
 def _prewarm_state(state: str) -> Response:
     return Response({"state": state}, status=status.HTTP_200_OK)
+
+
+class ChatReadinessView(APIView):
+    """GET: the same readiness answer as prewarm, with no wake and no side effects."""
+
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ChatReadinessThrottle]
+
+    def get(self, request):
+        tenant = getattr(request.user, "tenant", None)
+        return _prewarm_state(assistant_readiness(request, tenant))
 
 
 class ChatReadView(APIView):
