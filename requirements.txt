@@ -418,7 +418,7 @@ pydantic-settings==2.15.0
     # via litellm
 pygments==2.19.2
     # via rich
-pyjwt[crypto]==2.13.0
+pyjwt[crypto]==2.15.1
     # via
     #   -r requirements.in
     #   djangorestframework-simplejwt

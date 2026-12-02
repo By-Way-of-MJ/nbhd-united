@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import io
+import base64
 import json
 import threading
 import time
@@ -896,11 +896,12 @@ class AppleRealJwksClientTests(SimpleTestCase):
     def test_malformed_cached_set_is_invalidated_and_next_request_recovers(self):
         from . import apple_client
 
-        client = jwt.PyJWKClient(
+        client = apple_client._AppleJwksClient(
             apple_client.APPLE_JWKS_URL,
             cache_keys=True,
             lifespan=300,
             timeout=5,
+            cooldown_duration=0,
         )
         responses = iter(
             [
@@ -909,17 +910,22 @@ class AppleRealJwksClientTests(SimpleTestCase):
             ]
         )
 
-        def urlopen(*args, **kwargs):
-            self.assertEqual(kwargs["timeout"], 5)
-            return io.BytesIO(json.dumps(next(responses)).encode("utf-8"))
+        def fake_get(url, *, timeout, follow_redirects):
+            self.assertEqual(timeout, 5)
+            self.assertFalse(follow_redirects)
+            return httpx.Response(
+                200,
+                json=next(responses),
+                request=httpx.Request("GET", url),
+            )
 
         nonce_hash = __import__("hashlib").sha256(NONCE.encode()).hexdigest()
         with (
             patch("apps.tenants.apple_client._jwks_client", client),
             patch(
-                "jwt.jwks_client.urllib.request.urlopen",
-                side_effect=urlopen,
-            ) as mocked_urlopen,
+                "apps.tenants.apple_client.httpx.get",
+                side_effect=fake_get,
+            ) as mocked_get,
         ):
             with self.assertRaises(AppleUnavailable):
                 verify_apple_id_token(self.make_token(), nonce_hash, {SERVICES_ID})
@@ -930,39 +936,46 @@ class AppleRealJwksClientTests(SimpleTestCase):
             grant = verify_apple_id_token(self.make_token(), nonce_hash, {SERVICES_ID})
 
         self.assertEqual(grant.subject, SUBJECT)
-        self.assertEqual(mocked_urlopen.call_count, 2)
+        self.assertEqual(mocked_get.call_count, 2)
 
     def test_two_thread_rotation_never_negative_caches_successfully_refreshed_kid(self):
         from . import apple_client
 
         old_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(_other_rsa_private_key.public_key()))
         old_jwk.update({"kid": "old-rsa-key", "use": "sig", "alg": "RS256"})
-        client = jwt.PyJWKClient(
+        client = apple_client._AppleJwksClient(
             apple_client.APPLE_JWKS_URL,
             cache_keys=True,
             lifespan=300,
             timeout=5,
+            cooldown_duration=0,
         )
         client.jwk_set_cache.put({"keys": [old_jwk]})
 
         refresh_started = threading.Event()
         release_refresh = threading.Event()
         start = threading.Barrier(3)
-        urlopen_lock = threading.Lock()
-        urlopen_calls = 0
+        get_lock = threading.Lock()
+        get_calls = 0
         results: list[str] = []
         errors: list[BaseException] = []
 
-        def urlopen(*args, **kwargs):
-            nonlocal urlopen_calls
-            with urlopen_lock:
-                urlopen_calls += 1
-                call_number = urlopen_calls
+        def fake_get(url, *, timeout, follow_redirects):
+            nonlocal get_calls
+            self.assertEqual(timeout, 5)
+            self.assertFalse(follow_redirects)
+            with get_lock:
+                get_calls += 1
+                call_number = get_calls
             refresh_started.set()
             if not release_refresh.wait(5):
                 raise TimeoutError("test did not release JWKS refresh")
             payload = {"keys": [_rsa_jwk]} if call_number == 1 else {"keys": [old_jwk]}
-            return io.BytesIO(json.dumps(payload).encode("utf-8"))
+            return httpx.Response(
+                200,
+                json=payload,
+                request=httpx.Request("GET", url),
+            )
 
         nonce_hash = __import__("hashlib").sha256(NONCE.encode()).hexdigest()
 
@@ -977,9 +990,9 @@ class AppleRealJwksClientTests(SimpleTestCase):
         with (
             patch("apps.tenants.apple_client._jwks_client", client),
             patch(
-                "jwt.jwks_client.urllib.request.urlopen",
-                side_effect=urlopen,
-            ) as mocked_urlopen,
+                "apps.tenants.apple_client.httpx.get",
+                side_effect=fake_get,
+            ) as mocked_get,
         ):
             first = threading.Thread(target=verify_worker)
             second = threading.Thread(target=verify_worker)
@@ -996,9 +1009,32 @@ class AppleRealJwksClientTests(SimpleTestCase):
         self.assertFalse(second.is_alive())
         self.assertEqual(errors, [])
         self.assertEqual(results, [SUBJECT, SUBJECT])
-        self.assertEqual(mocked_urlopen.call_count, 1)
+        self.assertEqual(mocked_get.call_count, 1)
         with apple_client._unknown_kids_lock:
             self.assertNotIn(JWT_KID, apple_client._unknown_kids)
+
+
+def _deeply_nested_header_token() -> str:
+    """A JWT whose header nests 30k arrays — pyjwt 2.13 raised RecursionError on it."""
+
+    payload = '{"a":' + "[" * 30000 + "]" * 30000 + "}"
+    header = base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
+    return f"{header}.e30.sig"
+
+
+class AppleNestedHeaderTokenRegressionTests(SimpleTestCase):
+    def test_deeply_nested_identity_token_header_is_invalid_grant_not_crash(self):
+        with self.assertRaises(AppleInvalidGrant):
+            verify_apple_id_token(_deeply_nested_header_token(), "x" * 64, {"svc"})
+
+    def test_deeply_nested_bearer_token_is_401_not_500(self):
+        client = APIClient()
+        response = client.get(
+            reverse("auth-me"),
+            HTTP_AUTHORIZATION=f"Bearer {_deeply_nested_header_token()}",
+        )
+
+        self.assertEqual(response.status_code, 401)
 
 
 @override_settings(**READY_SETTINGS)
