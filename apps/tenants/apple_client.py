@@ -66,11 +66,27 @@ class AppleRawExchange:
     refresh_token: str | None
 
 
-_jwks_client = jwt.PyJWKClient(
+class _AppleJwksClient(jwt.PyJWKClient):
+    """PyJWKClient whose JWKS download goes through httpx (our seam; no redirects; our timeout)."""
+
+    def fetch_data(self):
+        try:
+            response = httpx.get(self.uri, timeout=self.timeout, follow_redirects=False)
+            response.raise_for_status()
+            jwk_set = response.json()
+        except httpx.HTTPError as exc:
+            raise jwt.PyJWKClientConnectionError(f"Fail to fetch data from the url, err: {exc}") from exc
+        if self.jwk_set_cache is not None:
+            self.jwk_set_cache.put(jwk_set)
+        return jwk_set
+
+
+_jwks_client = _AppleJwksClient(
     APPLE_JWKS_URL,
     cache_keys=True,
     lifespan=300,
     timeout=APPLE_HTTP_TIMEOUT_SECONDS,
+    cooldown_duration=0,
 )
 _unknown_kids: dict[str, float] = {}
 _unknown_kids_lock = threading.RLock()

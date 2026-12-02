@@ -39,6 +39,22 @@ class PyJwtSdkContractTest(SimpleTestCase):
         inspect.signature(client.get_signing_keys).bind(refresh=True)
         self.assertTrue(callable(client.jwk_set_cache.put))
 
+    def test_apple_jwks_client_subclass_accepts_our_shapes(self):
+        from apps.tenants import apple_client
+
+        client = apple_client._AppleJwksClient(
+            "https://example.test/keys",
+            cache_keys=True,
+            lifespan=300,
+            timeout=5,
+            cooldown_duration=0,
+        )
+
+        self.assertIsInstance(client, jwt.PyJWKClient)
+        inspect.signature(client.fetch_data).bind()
+        inspect.signature(client.get_signing_keys).bind(refresh=True)
+        self.assertEqual(client.timeout, 5)
+
     def test_caught_exception_paths_exist(self):
         self.assertTrue(issubclass(jwt.PyJWTError, Exception))
         self.assertTrue(issubclass(jwt.PyJWKClientConnectionError, jwt.PyJWTError))
