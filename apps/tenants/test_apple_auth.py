@@ -938,6 +938,102 @@ class AppleRealJwksClientTests(SimpleTestCase):
         self.assertEqual(grant.subject, SUBJECT)
         self.assertEqual(mocked_get.call_count, 2)
 
+    def test_jwks_server_error_is_unavailable(self):
+        from . import apple_client
+
+        client = apple_client._AppleJwksClient(
+            apple_client.APPLE_JWKS_URL,
+            cache_keys=True,
+            lifespan=300,
+            timeout=5,
+            cooldown_duration=0,
+        )
+
+        def fake_get(url, *, timeout, follow_redirects):
+            self.assertEqual(timeout, 5)
+            self.assertFalse(follow_redirects)
+            return httpx.Response(
+                500,
+                json={"error": "boom"},
+                request=httpx.Request("GET", url),
+            )
+
+        nonce_hash = __import__("hashlib").sha256(NONCE.encode()).hexdigest()
+        with (
+            patch("apps.tenants.apple_client._jwks_client", client),
+            patch(
+                "apps.tenants.apple_client.httpx.get",
+                side_effect=fake_get,
+            ),
+            self.assertRaises(AppleUnavailable) as ctx,
+        ):
+            verify_apple_id_token(self.make_token(), nonce_hash, {SERVICES_ID})
+
+        self.assertIsInstance(ctx.exception.__cause__, jwt.PyJWKClientConnectionError)
+
+    def test_jwks_timeout_is_unavailable(self):
+        from . import apple_client
+
+        client = apple_client._AppleJwksClient(
+            apple_client.APPLE_JWKS_URL,
+            cache_keys=True,
+            lifespan=300,
+            timeout=5,
+            cooldown_duration=0,
+        )
+
+        def fake_get(url, *, timeout, follow_redirects):
+            self.assertEqual(timeout, 5)
+            self.assertFalse(follow_redirects)
+            raise httpx.ConnectTimeout("timed out", request=httpx.Request("GET", url))
+
+        nonce_hash = __import__("hashlib").sha256(NONCE.encode()).hexdigest()
+        with (
+            patch("apps.tenants.apple_client._jwks_client", client),
+            patch(
+                "apps.tenants.apple_client.httpx.get",
+                side_effect=fake_get,
+            ),
+            self.assertRaises(AppleUnavailable) as ctx,
+        ):
+            verify_apple_id_token(self.make_token(), nonce_hash, {SERVICES_ID})
+
+        self.assertIsInstance(ctx.exception.__cause__, jwt.PyJWKClientConnectionError)
+
+    def test_jwks_redirect_is_not_followed(self):
+        from . import apple_client
+
+        client = apple_client._AppleJwksClient(
+            apple_client.APPLE_JWKS_URL,
+            cache_keys=True,
+            lifespan=300,
+            timeout=5,
+            cooldown_duration=0,
+        )
+
+        def fake_get(url, *, timeout, follow_redirects):
+            self.assertEqual(timeout, 5)
+            self.assertFalse(follow_redirects)
+            return httpx.Response(
+                302,
+                headers={"Location": "https://evil.example/keys"},
+                request=httpx.Request("GET", url),
+            )
+
+        nonce_hash = __import__("hashlib").sha256(NONCE.encode()).hexdigest()
+        with (
+            patch("apps.tenants.apple_client._jwks_client", client),
+            patch(
+                "apps.tenants.apple_client.httpx.get",
+                side_effect=fake_get,
+            ) as mocked_get,
+        ):
+            with self.assertRaises(AppleUnavailable) as ctx:
+                verify_apple_id_token(self.make_token(), nonce_hash, {SERVICES_ID})
+            self.assertEqual(mocked_get.call_count, 1)
+
+        self.assertIsInstance(ctx.exception.__cause__, jwt.PyJWKClientConnectionError)
+
     def test_two_thread_rotation_never_negative_caches_successfully_refreshed_kid(self):
         from . import apple_client
 
@@ -1014,10 +1110,10 @@ class AppleRealJwksClientTests(SimpleTestCase):
             self.assertNotIn(JWT_KID, apple_client._unknown_kids)
 
 
-def _deeply_nested_header_token() -> str:
-    """A JWT whose header nests 30k arrays — pyjwt 2.13 raised RecursionError on it."""
+def _deeply_nested_header_token(depth: int = 30000) -> str:
+    """A JWT whose header nests ``depth`` arrays — pyjwt 2.13 raised RecursionError on it."""
 
-    payload = '{"a":' + "[" * 30000 + "]" * 30000 + "}"
+    payload = '{"a":' + "[" * depth + "]" * depth + "}"
     header = base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
     return f"{header}.e30.sig"
 
@@ -1026,6 +1122,13 @@ class AppleNestedHeaderTokenRegressionTests(SimpleTestCase):
     def test_deeply_nested_identity_token_header_is_invalid_grant_not_crash(self):
         with self.assertRaises(AppleInvalidGrant):
             verify_apple_id_token(_deeply_nested_header_token(), "x" * 64, {"svc"})
+
+    def test_nested_header_under_serializer_cap_is_invalid_grant(self):
+        token = _deeply_nested_header_token(depth=1500)
+        self.assertLessEqual(len(token), 4096)
+
+        with self.assertRaises(AppleInvalidGrant):
+            verify_apple_id_token(token, "x" * 64, {"svc"})
 
     def test_deeply_nested_bearer_token_is_401_not_500(self):
         client = APIClient()
