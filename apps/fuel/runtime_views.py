@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, date
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
@@ -48,6 +49,16 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_REJECT_TOKEN_RE = re.compile(r"[a-z0-9_]{1,64}")
+_REJECT_LOC_PART_RE = re.compile(r"[A-Za-z0-9_]{1,40}")
+
+
+def _reject_token(value) -> str:
+    if isinstance(value, str) and _REJECT_TOKEN_RE.fullmatch(value):
+        return value
+    return "other"
+
 
 _FUEL_DELETE_CONFIRM_GUIDANCE = (
     "Show this exact deletion preview to the user and wait for an explicit yes; then call again with "
@@ -129,6 +140,41 @@ class _FuelResponseGuard(KnownValueResponseGuardMixin):
 
     def finalize_response(self, request, response, *args, **kwargs):
         """Keep server-owned catalog refs outside tenant substitution."""
+        try:
+            data = getattr(response, "data", None)
+            if getattr(response, "status_code", None) == 400 and isinstance(data, dict):
+                match = getattr(request, "resolver_match", None)
+                view = getattr(match, "url_name", None) or "unresolved"
+                code = _reject_token(data.get("error"))
+                details = data.get("details")
+                first = details[0] if isinstance(details, list) and details and isinstance(details[0], dict) else {}
+                reject_type = _reject_token(first.get("type"))
+                loc = None
+                raw_loc = first.get("loc")
+                if isinstance(raw_loc, list) and raw_loc:
+                    parts = []
+                    for part in raw_loc:
+                        if isinstance(part, int) and not isinstance(part, bool):
+                            token = str(part)
+                        elif isinstance(part, str):
+                            token = part
+                        else:
+                            break
+                        if not _REJECT_LOC_PART_RE.fullmatch(token):
+                            break
+                        parts.append(token)
+                    else:
+                        loc = "/".join(parts)
+                suffix = f" loc={loc}" if loc else ""
+                logger.warning(
+                    "fuel_runtime_reject view=%s status=400 code=%s type=%s%s",
+                    view,
+                    code,
+                    reject_type,
+                    suffix,
+                )
+        except Exception:
+            pass
         from .authoring import logged_actuals_paths, restore_logged_actuals
 
         refs: list[tuple[tuple[str | int, ...], dict]] = []

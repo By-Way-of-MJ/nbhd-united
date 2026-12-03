@@ -3429,6 +3429,119 @@ class RequirePrescriptionOnStrengthDaysTests(TestCase):
 
 
 @override_settings(NBHD_INTERNAL_API_KEY="test-internal-key")
+class FuelRuntimeRejectLoggingTests(TestCase):
+    """A rejected runtime call logs why using codes and field names only."""
+
+    LOGGER = "apps.fuel.runtime_views"
+
+    def setUp(self):
+        self.tenant = create_tenant(display_name="RT Reject Log", telegram_chat_id=800078)
+        seed_internal_key(self.tenant)
+        self.client = APIClient()
+        self.headers = {
+            "HTTP_X_NBHD_INTERNAL_KEY": "test-internal-key",
+            "HTTP_X_NBHD_TENANT_ID": str(self.tenant.id),
+        }
+
+    def _plans_url(self):
+        return f"/api/v1/fuel/runtime/{self.tenant.id}/plans/"
+
+    def _invalid_role_payload(self):
+        return {
+            "name": "Secret Hypertrophy Block",
+            "start_date": "2026-04-27",
+            "weeks": 1,
+            "days_per_week": 1,
+            "schedule_json": {
+                "0": {
+                    "activity": "Bench Press Confidential",
+                    "category": "strength",
+                    "detail_json": {
+                        "exercises": [
+                            {
+                                "name": "Bench Press Confidential",
+                                "role": "sets_go_here",
+                                "sets": [{"type": "weighted_reps", "reps": 5, "weight": 60}],
+                            }
+                        ]
+                    },
+                }
+            },
+        }
+
+    def test_plan_reject_logs_code_type_and_loc_without_user_text(self):
+        with self.assertLogs(self.LOGGER, level="WARNING") as captured:
+            resp = self.client.post(self._plans_url(), self._invalid_role_payload(), format="json", **self.headers)
+
+        self.assertEqual(resp.status_code, 400)
+        reject_lines = [line for line in captured.output if "fuel_runtime_reject" in line]
+        self.assertEqual(len(reject_lines), 1)
+        line = reject_lines[0]
+        expected = (
+            "fuel_runtime_reject view=runtime-fuel-plans status=400 "
+            "code=validation_failed type=invalid_role loc=exercises/0/role"
+        )
+        self.assertTrue(line.endswith(expected), line)
+        for text in (
+            "Secret Hypertrophy Block",
+            "Bench Press Confidential",
+            str(self.tenant.id),
+            resp.data["message"],
+            resp.data["details"][0]["msg"],
+        ):
+            self.assertNotIn(text, line)
+
+    def test_non_slug_error_is_logged_as_other_without_detail_text(self):
+        with self.assertLogs(self.LOGGER, level="WARNING") as captured:
+            resp = self.client.post(
+                self._plans_url(),
+                '{"name": "Private Plan",',
+                content_type="application/json",
+                **self.headers,
+            )
+
+        self.assertEqual(resp.status_code, 400)
+        reject_lines = [line for line in captured.output if "fuel_runtime_reject" in line]
+        self.assertEqual(len(reject_lines), 1)
+        line = reject_lines[0]
+        expected = "fuel_runtime_reject view=runtime-fuel-plans status=400 code=other type=other"
+        self.assertTrue(line.endswith(expected), line)
+        self.assertNotIn("Private Plan", line)
+        self.assertNotIn(str(resp.data["detail"]), line)
+        self.assertNotIn("JSON parse error", line)
+
+    def test_created_plan_does_not_log_a_reject(self):
+        with patch("apps.fuel.runtime_views.logger.warning") as warning:
+            resp = self.client.post(
+                self._plans_url(),
+                {
+                    "name": "Valid Plan",
+                    "start_date": "2026-04-27",
+                    "weeks": 1,
+                    "days_per_week": 1,
+                    "schedule_json": {"0": {"activity": "Push", "category": "strength", **_STRENGTH_DETAIL}},
+                },
+                format="json",
+                **self.headers,
+            )
+
+        self.assertEqual(resp.status_code, 201)
+        reject_calls = [call for call in warning.call_args_list if "fuel_runtime_reject" in str(call.args[0])]
+        self.assertEqual(reject_calls, [])
+
+    def test_reject_response_is_identical_when_logging_raises(self):
+        plain = self.client.post(self._plans_url(), self._invalid_role_payload(), format="json", **self.headers)
+        with patch("apps.fuel.runtime_views.logger.warning", side_effect=RuntimeError("logging exploded")) as warning:
+            guarded = self.client.post(self._plans_url(), self._invalid_role_payload(), format="json", **self.headers)
+
+        self.assertEqual(plain.status_code, 400)
+        self.assertEqual(guarded.status_code, plain.status_code)
+        self.assertEqual(guarded.content, plain.content)
+        reject_calls = [call for call in warning.call_args_list if "fuel_runtime_reject" in str(call.args[0])]
+        self.assertEqual(len(reject_calls), 1)
+
+
+@override_settings(NBHD_INTERNAL_API_KEY="test-internal-key")
 class PlanReconcilerRaceTests(TestCase):
     """The deterministic race test the durable fix is supposed to win.
 
