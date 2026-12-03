@@ -3446,6 +3446,36 @@ class FuelRuntimeRejectLoggingTests(TestCase):
     def _plans_url(self):
         return f"/api/v1/fuel/runtime/{self.tenant.id}/plans/"
 
+    def _log_url(self):
+        return f"/api/v1/fuel/runtime/{self.tenant.id}/log/"
+
+    def _logged_extra_key_payload(self, key):
+        return {
+            "date": "2026-04-21",
+            "category": "strength",
+            "activity": "Push Day",
+            "detail_json": {
+                "exercises": [
+                    {
+                        "name": "Bench",
+                        "sets": [
+                            {
+                                "type": "weighted_reps",
+                                "reps": 8,
+                                "weight": 75,
+                                "logged": {
+                                    "at": "2026-04-21T10:00:00Z",
+                                    "reps": 8,
+                                    "weight": 75,
+                                    key: 1,
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+
     def _invalid_role_payload(self):
         return {
             "name": "Secret Hypertrophy Block",
@@ -3539,6 +3569,59 @@ class FuelRuntimeRejectLoggingTests(TestCase):
         self.assertEqual(guarded.content, plain.content)
         reject_calls = [call for call in warning.call_args_list if "fuel_runtime_reject" in str(call.args[0])]
         self.assertEqual(len(reject_calls), 1)
+
+    def test_log_workout_extra_logged_key_is_replaced_in_loc(self):
+        with self.assertLogs(self.LOGGER, level="WARNING") as captured:
+            resp = self.client.post(
+                self._log_url(),
+                self._logged_extra_key_payload("Tokyo_with_Aiko"),
+                format="json",
+                **self.headers,
+            )
+
+        self.assertEqual(resp.status_code, 400)
+        reject_lines = [line for line in captured.output if "fuel_runtime_reject" in line]
+        self.assertEqual(len(reject_lines), 1)
+        line = reject_lines[0]
+        self.assertIn("type=extra_forbidden", line)
+        self.assertTrue(line.endswith("loc=exercises/0/sets/0/logged/_"), line)
+        for text in ("Tokyo_with_Aiko", "Aiko"):
+            self.assertNotIn(text, line)
+
+    def test_non_dict_reject_body_does_not_log_or_error(self):
+        from rest_framework.response import Response
+
+        from .runtime_views import RuntimeLogWorkoutView
+
+        with (
+            patch.object(RuntimeLogWorkoutView, "post", return_value=Response(["not-a-dict"], status=400)),
+            patch("apps.fuel.runtime_views.logger.warning") as warning,
+        ):
+            resp = self.client.post(self._log_url(), {}, format="json", **self.headers)
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json(), ["not-a-dict"])
+        reject_calls = [call for call in warning.call_args_list if "fuel_runtime_reject" in str(call.args[0])]
+        self.assertEqual(reject_calls, [])
+
+    def test_unsafe_loc_part_is_replaced_without_raw_text(self):
+        for raw_key in ("Tokyo Aiko", "Tokyo-Aiko"):
+            with self.subTest(raw_key=raw_key):
+                with self.assertLogs(self.LOGGER, level="WARNING") as captured:
+                    resp = self.client.post(
+                        self._log_url(),
+                        self._logged_extra_key_payload(raw_key),
+                        format="json",
+                        **self.headers,
+                    )
+
+                self.assertEqual(resp.status_code, 400)
+                reject_lines = [line for line in captured.output if "fuel_runtime_reject" in line]
+                self.assertEqual(len(reject_lines), 1)
+                line = reject_lines[0]
+                self.assertTrue(line.endswith("loc=exercises/0/sets/0/logged/_"), line)
+                self.assertNotIn(raw_key, line)
+                self.assertNotIn("Aiko", line)
 
 
 @override_settings(NBHD_INTERNAL_API_KEY="test-internal-key")

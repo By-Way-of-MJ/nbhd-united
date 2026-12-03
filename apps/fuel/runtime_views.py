@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from django.db import models as db_models
+from pydantic import BaseModel as _PydanticBaseModel
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -33,6 +34,7 @@ from apps.tenants.middleware import set_rls_context
 from apps.tenants.models import Tenant
 
 from . import catalog
+from . import set_contract as _set_contract
 from .cardio import add_prescription_feedback, plan_prescription_days
 from .catalog_annotation import IncomingPath, annotate_incoming, incoming_name_paths, reinsert_catalog_refs
 from .models import (
@@ -52,6 +54,40 @@ logger = logging.getLogger(__name__)
 
 _REJECT_TOKEN_RE = re.compile(r"[a-z0-9_]{1,64}")
 _REJECT_LOC_PART_RE = re.compile(r"[A-Za-z0-9_]{1,40}")
+_REJECT_LOC_FIXED_PARTS = frozenset(
+    {
+        "detail_json",
+        "preferred_days",
+        "remove_days",
+        "schedule_json",
+        "status",
+        "week_overrides",
+    }
+)
+
+
+def _build_reject_loc_allowlist() -> frozenset[str]:
+    """Every loc part the fuel validators can emit from server-owned names.
+
+    ``loc`` is echoed from pydantic and validator errors, so a caller-supplied
+    extra dict key also lands there. Anything absent from this allowlist is
+    replaced before logging — a shape check alone still lets user text through.
+    """
+    field_names: set[str] = set()
+    for value in vars(_set_contract).values():
+        if isinstance(value, type) and issubclass(value, _PydanticBaseModel):
+            field_names.update(value.model_fields)
+    return frozenset(
+        {
+            *field_names,
+            *WEEKDAY_NAMES,
+            *_set_contract.FLAT_NUMERIC_FIELDS,
+            *_REJECT_LOC_FIXED_PARTS,
+        }
+    )
+
+
+_REJECT_LOC_ALLOWLIST = _build_reject_loc_allowlist()
 
 
 def _reject_token(value) -> str:
@@ -157,10 +193,10 @@ class _FuelResponseGuard(KnownValueResponseGuardMixin):
                         if isinstance(part, int) and not isinstance(part, bool):
                             token = str(part)
                         elif isinstance(part, str):
-                            token = part
+                            token = part if part in _REJECT_LOC_ALLOWLIST else "_"
+                            if not _REJECT_LOC_PART_RE.fullmatch(token):
+                                token = "_"
                         else:
-                            break
-                        if not _REJECT_LOC_PART_RE.fullmatch(token):
                             break
                         parts.append(token)
                     else:
