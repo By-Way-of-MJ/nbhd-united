@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import UTC, date
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from django.db import models as db_models
+from pydantic import BaseModel as _PydanticBaseModel
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -32,6 +34,7 @@ from apps.tenants.middleware import set_rls_context
 from apps.tenants.models import Tenant
 
 from . import catalog
+from . import set_contract as _set_contract
 from .cardio import add_prescription_feedback, plan_prescription_days
 from .catalog_annotation import IncomingPath, annotate_incoming, incoming_name_paths, reinsert_catalog_refs
 from .models import (
@@ -48,6 +51,50 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_REJECT_TOKEN_RE = re.compile(r"[a-z0-9_]{1,64}")
+_REJECT_LOC_PART_RE = re.compile(r"[A-Za-z0-9_]{1,40}")
+_REJECT_LOC_FIXED_PARTS = frozenset(
+    {
+        "detail_json",
+        "preferred_days",
+        "remove_days",
+        "schedule_json",
+        "status",
+        "week_overrides",
+    }
+)
+
+
+def _build_reject_loc_allowlist() -> frozenset[str]:
+    """Every loc part the fuel validators can emit from server-owned names.
+
+    ``loc`` is echoed from pydantic and validator errors, so a caller-supplied
+    extra dict key also lands there. Anything absent from this allowlist is
+    replaced before logging — a shape check alone still lets user text through.
+    """
+    field_names: set[str] = set()
+    for value in vars(_set_contract).values():
+        if isinstance(value, type) and issubclass(value, _PydanticBaseModel):
+            field_names.update(value.model_fields)
+    return frozenset(
+        {
+            *field_names,
+            *WEEKDAY_NAMES,
+            *_set_contract.FLAT_NUMERIC_FIELDS,
+            *_REJECT_LOC_FIXED_PARTS,
+        }
+    )
+
+
+_REJECT_LOC_ALLOWLIST = _build_reject_loc_allowlist()
+
+
+def _reject_token(value) -> str:
+    if isinstance(value, str) and _REJECT_TOKEN_RE.fullmatch(value):
+        return value
+    return "other"
+
 
 _FUEL_DELETE_CONFIRM_GUIDANCE = (
     "Show this exact deletion preview to the user and wait for an explicit yes; then call again with "
@@ -129,6 +176,41 @@ class _FuelResponseGuard(KnownValueResponseGuardMixin):
 
     def finalize_response(self, request, response, *args, **kwargs):
         """Keep server-owned catalog refs outside tenant substitution."""
+        try:
+            data = getattr(response, "data", None)
+            if getattr(response, "status_code", None) == 400 and isinstance(data, dict):
+                match = getattr(request, "resolver_match", None)
+                view = getattr(match, "url_name", None) or "unresolved"
+                code = _reject_token(data.get("error"))
+                details = data.get("details")
+                first = details[0] if isinstance(details, list) and details and isinstance(details[0], dict) else {}
+                reject_type = _reject_token(first.get("type"))
+                loc = None
+                raw_loc = first.get("loc")
+                if isinstance(raw_loc, list) and raw_loc:
+                    parts = []
+                    for part in raw_loc:
+                        if isinstance(part, int) and not isinstance(part, bool):
+                            token = str(part)
+                        elif isinstance(part, str):
+                            token = part if part in _REJECT_LOC_ALLOWLIST else "_"
+                            if not _REJECT_LOC_PART_RE.fullmatch(token):
+                                token = "_"
+                        else:
+                            break
+                        parts.append(token)
+                    else:
+                        loc = "/".join(parts)
+                suffix = f" loc={loc}" if loc else ""
+                logger.warning(
+                    "fuel_runtime_reject view=%s status=400 code=%s type=%s%s",
+                    view,
+                    code,
+                    reject_type,
+                    suffix,
+                )
+        except Exception:
+            pass
         from .authoring import logged_actuals_paths, restore_logged_actuals
 
         refs: list[tuple[tuple[str | int, ...], dict]] = []
