@@ -51,7 +51,7 @@ from apps.router.inbound_media import (
     store_inbound_document,
     store_inbound_image,
 )
-from apps.router.models import AppChatMessage, ChatThread, PendingMessage
+from apps.router.models import AppChatMessage, ChatThread, PendingMessage, RuntimeWriteActivity
 from apps.router.panels import rehydrate_panels
 from apps.router.pending_queue import _within_boot_grace, enqueue_message_for_tenant, placeholder_redactions
 from apps.router.reply_text import clamp_reply_text
@@ -1384,7 +1384,18 @@ class ChatMessageDetailView(APIView):
         # Filtering by tenant= does not fill the FK cache; without this every
         # poll's serializer msg.tenant access refetches the whole Tenant row.
         turn.tenant = tenant
-        return _no_store(Response(_serialize_message(turn)))
+        # Cards refill mid-turn: the tenant's latest runtime write is bumped on
+        # (almost) every assistant write, so the poll can tell the client to
+        # refetch its data before the whole reply lands. Detail poll only —
+        # adding this to the list/since feeds would cost a query per row.
+        last_write_at = (
+            RuntimeWriteActivity.objects.filter(tenant_id=tenant.id)
+            .values_list("last_runtime_write_at", flat=True)
+            .first()
+        )
+        payload = _serialize_message(turn)
+        payload["last_write_at"] = last_write_at.isoformat() if last_write_at else None
+        return _no_store(Response(payload))
 
 
 # Prewarm's strict serving probe. Only a 2xx from the gateway's own /health
