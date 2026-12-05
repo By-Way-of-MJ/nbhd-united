@@ -21,15 +21,17 @@ from __future__ import annotations
 
 import base64
 import secrets
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.router.inbound_media import MAX_APP_DOCUMENT_BYTES, MAX_APP_IMAGE_BYTES, attachment_marker
-from apps.router.models import AppChatMessage, ChatThread, PendingMessage
+from apps.router.models import AppChatMessage, ChatThread, PendingMessage, RuntimeWriteActivity
 from apps.tenants.models import Tenant, User, UserSituation
 from apps.tenants.throttling import ChatMessageSendHourThrottle
 
@@ -538,6 +540,75 @@ class IOSChatRoutingTest(TestCase):
         anon = APIClient()
         resp = anon.post("/api/v1/chat/messages/", {"text": "hi"}, format="json")
         self.assertIn(resp.status_code, (401, 403))
+
+
+@override_settings(NBHD_INTERNAL_API_KEY="test-key")
+class ChatMessageDetailWriteActivityTest(TestCase):
+    """The detail poll carries the tenant's latest runtime write time.
+
+    iOS cards use it to refill mid-turn, before the whole reply lands. It is
+    deliberately detail-only: the list/since feed serializes many rows and
+    must not pay one extra query per row.
+    """
+
+    def setUp(self):
+        self.user = _make_user()
+        self.tenant = _make_tenant(self.user)
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+        self.thread = ChatThread.objects.create(tenant=self.tenant, user=self.user, is_main=True, title="Main")
+        self.turn = AppChatMessage.objects.create(
+            tenant=self.tenant,
+            user=self.user,
+            thread=self.thread,
+            client_msg_id="last-write",
+            user_text="save my notes",
+            status=AppChatMessage.Status.PENDING,
+        )
+
+    def _detail(self):
+        resp = self.client.get("/api/v1/chat/messages/last-write/")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp
+
+    def test_no_activity_row_returns_null(self):
+        resp = self._detail()
+        self.assertIn("last_write_at", resp.data)
+        self.assertIsNone(resp.data["last_write_at"])
+
+    def test_activity_row_timestamp_is_returned_as_isoformat(self):
+        stamped_at = timezone.now() - timedelta(minutes=3)
+        RuntimeWriteActivity.objects.create(tenant=self.tenant, last_runtime_write_at=stamped_at)
+        AppChatMessage.objects.filter(id=self.turn.id).update(
+            status=AppChatMessage.Status.READY,
+            reply_text="saved",
+        )
+
+        resp = self._detail()
+        self.assertEqual(resp.data["last_write_at"], stamped_at.isoformat())
+
+    def test_another_tenants_newer_activity_is_not_returned(self):
+        mine = timezone.now() - timedelta(hours=1)
+        RuntimeWriteActivity.objects.create(tenant=self.tenant, last_runtime_write_at=mine)
+
+        other_user = _make_user()
+        other_tenant = _make_tenant(other_user)
+        RuntimeWriteActivity.objects.create(tenant=other_tenant, last_runtime_write_at=timezone.now())
+
+        resp = self._detail()
+        self.assertEqual(resp.data["last_write_at"], mine.isoformat())
+
+    def test_key_is_absent_from_the_since_feed(self):
+        RuntimeWriteActivity.objects.create(tenant=self.tenant, last_runtime_write_at=timezone.now())
+
+        # Detail carries it...
+        self.assertIn("last_write_at", self._detail().data)
+        # ...but the multi-row feed must not.
+        feed = self.client.get("/api/v1/chat/messages/")
+        self.assertEqual(feed.status_code, 200, feed.content)
+        self.assertTrue(feed.data["messages"])
+        for row in feed.data["messages"]:
+            self.assertNotIn("last_write_at", row)
 
 
 @override_settings(NBHD_INTERNAL_API_KEY="test-key")
