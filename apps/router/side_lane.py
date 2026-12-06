@@ -379,8 +379,16 @@ def store_handoff_reply(tenant, batch, ai_text, *, user_text_enc=_UNPREPARED_ENC
 
     visible, _ = extract_panels(visible)
     visible, _ = extract_card(visible)
+    safety = None
+    if visible:
+        from apps.router.chat_safety import reply_verdict
+
+        safety = reply_verdict(tenant, visible, channel="ios_side")
     text, push_text, redactions, quick, link = _clean_assistant_text_for_app(
-        tenant, visible, artifact_dedup_key=client_id
+        tenant,
+        visible,
+        artifact_dedup_key=client_id,
+        safety=safety,
     )
     from apps.router import enc_columns
     from apps.router.chat_views import _encrypt_chat_value

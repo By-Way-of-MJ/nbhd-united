@@ -1,8 +1,9 @@
 """Shared chat moderation checker.
 
-This module only computes a verdict. It is deliberately not wired into any chat
-path yet: `CHAT_SAFETY_ENFORCE=False` is shadow mode, where callers can record
-what *would* have been blocked without refusing a message.
+This module computes a verdict; callers decide what to do with it. The app reply
+writers use :func:`reply_verdict` before storage. `CHAT_SAFETY_ENFORCE=False` is
+shadow mode, where callers can record what *would* have been blocked without
+refusing a message.
 
 Fail-open is intentional. A moderation outage, a missing key, or an unredacted
 input must never trap a person's message; the caller lets the text through and
@@ -43,6 +44,19 @@ OUTBOUND_BLOCK = frozenset(
 )
 CRISIS_ALWAYS = frozenset({"self-harm/intent", "self-harm/instructions"})
 CRISIS_SCORED = "self-harm"  # needs CHAT_SAFETY_SELF_HARM_MIN_SCORE
+
+SAFETY_TEXT = {
+    "reply_blocked": {
+        "en": "I can't share that reply. Could we come at it another way?",
+        "ja": "その返信はお見せできません。別の聞き方で試してもらえますか？",
+    }
+}
+
+
+def safety_text(key: str, language: str | None) -> str:
+    """Return the localized user-facing text for a safety key."""
+    lang = "ja" if (language or "").startswith("ja") else "en"
+    return SAFETY_TEXT[key][lang]
 
 
 def _setting_float(name: str, default: float) -> float:
@@ -214,3 +228,22 @@ def check_text(
     verdict = Verdict(ran=True, reason="ok", flagged=frozenset(flagged), scores=scores)
     _emit(verdict, direction=direction, channel=channel)
     return verdict
+
+
+def reply_verdict(tenant, ai_text: str, *, channel: str) -> Verdict:
+    """Moderate one assistant reply before it is stored for the app.
+
+    The reply is moved into placeholder space before it leaves the process, and
+    the always-silent side-recap marker is removed so it cannot influence the
+    score. Any failure — including an unexpected one outside ``check_text`` —
+    returns an ``unavailable`` verdict so the caller fails open.
+    """
+    try:
+        from apps.pii.egress import redact_known_values
+
+        text = (ai_text or "").replace("[[side-recap-no-action]]", "").strip()
+        text = redact_known_values(tenant, text, seam="reply_moderation")
+        return check_text(text, direction="outbound", channel=channel, timeout=5.0)
+    except Exception as exc:
+        logger.warning("chat safety: reply moderation unavailable (%s)", type(exc).__name__)
+        return Verdict(ran=False, reason="unavailable", flagged=frozenset(), scores={})

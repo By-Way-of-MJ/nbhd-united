@@ -61,6 +61,7 @@ from apps.billing.services import (
 from apps.common.eval_sink import blocks_real_transport_for_identifier, suppresses_real_transport
 from apps.orchestrator.gateway_url import gateway_base_url
 from apps.pii.authoring import placeholder_redactions
+from apps.router.chat_safety import Verdict
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage, RuntimeWriteActivity
 from apps.router.reply_text import clamp_reply_text
 from apps.router.side_lane import LeaseLost, save_owned_row
@@ -3236,6 +3237,12 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
         # Measure-only: AGENTS.md bans character drawings; count how often it slips.
         logger.info("chat_reply_character_drawing tenant=%s chars=%d", tenant.id, len(ai_text))
     if ai_text or panels or a2ui:
+        from apps.router.chat_safety import reply_verdict
+
+        safety = reply_verdict(tenant, ai_text, channel="ios")
+        if safety.blocks_outbound():
+            panels = []
+            a2ui = []
         # A coalesced batch (N>1) yields ONE combined reply. Attach it to a single
         # representative row (the last message in the batch) so the since-feed,
         # thread history, and the USER.md digest each emit exactly one assistant
@@ -3263,6 +3270,7 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
                 tenant,
                 ai_text,
                 artifact_dedup_key=rep_id,
+                safety=safety,
             )
             # Clear partial_text: the final reply supersedes any pseudo-streamed
             # text-so-far, and the row is leaving 'pending' where the partial is
@@ -3403,6 +3411,7 @@ def _clean_assistant_text_for_app(
     ai_text: str,
     *,
     artifact_dedup_key: str,
+    safety: Verdict | None = None,
 ) -> tuple[str, str, list[dict], list[str] | None, dict | None]:
     """Split one agent reply into its at-rest form, its lock-screen form, its
     PII-transparency metadata, any quick-reply button labels, and any journal
@@ -3433,8 +3442,18 @@ def _clean_assistant_text_for_app(
     parts of ``relay_ai_response_to_telegram``."""
     from apps.insights.markers import INSIGHT_MARKER_RE
     from apps.pii.egress import redact_known_values
+    from apps.router.chat_safety import safety_text
     from apps.router.journal_link import extract_journal_link
     from apps.router.quick_replies import extract_quick_replies
+
+    # An enforced block replaces the reply before any marker extraction, insight
+    # recording, externalization, or storage, so the flagged copy cannot leak into
+    # an artifact, a button, a journal link, or an insight row.
+    if safety is not None and safety.blocks_outbound():
+        ai_text = safety_text(
+            "reply_blocked",
+            getattr(getattr(tenant, "user", None), "language", None),
+        )
 
     # Re-establish placeholder-space before any persistence-derived metadata or
     # marker extraction. This catches a model echo of a value it learned from a
