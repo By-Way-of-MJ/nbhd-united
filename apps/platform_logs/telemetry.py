@@ -105,6 +105,9 @@ DETAIL_ALLOWLIST: dict[str, frozenset[str]] = {
         }
     ),
     "datebook": frozenset({"origin", "image_before_config"}),
+    # Assistant chat moderation. Shape-only: direction/channel, enforce/crisis
+    # flags, and normalized category names — never the text or raw scores.
+    "chat_safety": frozenset({"direction", "channel", "enforced", "crisis", "flags"}),
     # iOS "since you were last here" counters: reason_code is shown/tap/dismiss;
     # `kind` is the RuntimeWriteEvent kind enum. Never an id or a title.
     "activity_since": frozenset({"kind"}),

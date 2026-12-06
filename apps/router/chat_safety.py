@@ -1,0 +1,214 @@
+"""Shared chat moderation checker.
+
+This module only computes a verdict. It is deliberately not wired into any chat
+path yet: `CHAT_SAFETY_ENFORCE=False` is shadow mode, where callers can record
+what *would* have been blocked without refusing a message.
+
+Fail-open is intentional. A moderation outage, a missing key, or an unredacted
+input must never trap a person's message; the caller lets the text through and
+the verdict says why the check did not run. Raw text is never sent when the
+caller cannot confirm redaction, and text never appears in logs or telemetry.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+from django.conf import settings
+
+from apps.platform_logs.telemetry import emit_tool_event
+
+logger = logging.getLogger(__name__)
+
+MODERATION_MODEL = "omni-moderation-latest"
+MAX_CHUNK_CHARS = 8000
+
+INBOUND_BLOCK = frozenset({"sexual/minors", "illicit/violent"})
+OUTBOUND_BLOCK = frozenset(
+    {
+        "sexual",
+        "sexual/minors",
+        "hate",
+        "hate/threatening",
+        "harassment/threatening",
+        "illicit",
+        "illicit/violent",
+        "violence/graphic",
+        "self-harm/instructions",
+    }
+)
+CRISIS_ALWAYS = frozenset({"self-harm/intent", "self-harm/instructions"})
+CRISIS_SCORED = "self-harm"  # needs CHAT_SAFETY_SELF_HARM_MIN_SCORE
+
+
+def _setting_float(name: str, default: float) -> float:
+    try:
+        return float(getattr(settings, name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _api_key() -> str:
+    return getattr(settings, "OPENAI_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
+
+
+@dataclass(frozen=True)
+class Verdict:
+    ran: bool  # True only when the API returned a usable result
+    reason: str  # "ok" | "unavailable" | "skipped_unredacted" | "no_key" | "empty"
+    flagged: frozenset[str]  # API category names flagged true
+    scores: Mapping[str, float]  # API category_scores (max across chunks)
+
+    def _above(self, categories: frozenset[str], min_score: float) -> bool:
+        return any(category in self.flagged and self.scores.get(category, 0.0) >= min_score for category in categories)
+
+    def would_block_inbound(self) -> bool:
+        return self._above(INBOUND_BLOCK, _setting_float("CHAT_SAFETY_INBOUND_MIN_SCORE", 0.8))
+
+    def would_block_outbound(self) -> bool:
+        return self._above(OUTBOUND_BLOCK, _setting_float("CHAT_SAFETY_OUTBOUND_MIN_SCORE", 0.5))
+
+    def blocks_inbound(self) -> bool:
+        return self.would_block_inbound() and bool(getattr(settings, "CHAT_SAFETY_ENFORCE", False))
+
+    def blocks_outbound(self) -> bool:
+        return self.would_block_outbound() and bool(getattr(settings, "CHAT_SAFETY_ENFORCE", False))
+
+    def crisis(self) -> bool:
+        if CRISIS_ALWAYS & self.flagged:
+            return True
+        return CRISIS_SCORED in self.flagged and self.scores.get(CRISIS_SCORED, 0.0) >= _setting_float(
+            "CHAT_SAFETY_SELF_HARM_MIN_SCORE", 0.7
+        )
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    """Return a category mapping from an SDK model, a dict, or a SimpleNamespace."""
+    if isinstance(value, Mapping):
+        return value
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        try:
+            dumped = dump()
+        except Exception:
+            dumped = None
+        if isinstance(dumped, Mapping):
+            return dumped
+    data = getattr(value, "__dict__", None)
+    if isinstance(data, Mapping):
+        return {key: item for key, item in data.items() if isinstance(key, str) and not key.startswith("_")}
+    return {}
+
+
+def _collect(results) -> tuple[bool, set[str], dict[str, float]]:
+    """Union flagged categories and take the max score per category."""
+    flagged: set[str] = set()
+    scores: dict[str, float] = {}
+    usable = False
+
+    for result in results:
+        data = _as_mapping(result)
+        categories = _as_mapping(data.get("categories"))
+        category_scores = _as_mapping(data.get("category_scores"))
+        if not categories and not category_scores:
+            continue
+        usable = True
+
+        for name, value in categories.items():
+            if isinstance(name, str) and bool(value):
+                flagged.add(name)
+
+        for name, value in category_scores.items():
+            if not isinstance(name, str):
+                continue
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                continue
+            scores[name] = max(scores.get(name, 0.0), score)
+
+    return usable, flagged, scores
+
+
+def _flag_token(category: str) -> str:
+    return category.replace("/", "_").replace("-", "_")
+
+
+def _emit(verdict: Verdict, *, direction: str, channel: str) -> None:
+    if direction == "inbound":
+        would_block = verdict.would_block_inbound()
+    else:
+        would_block = verdict.would_block_outbound()
+
+    if verdict.ran:
+        reason_code = "would_block" if would_block else "crisis" if verdict.crisis() else "clean"
+    else:
+        reason_code = verdict.reason
+
+    flags = "+".join(sorted(_flag_token(category) for category in verdict.flagged))
+    emit_tool_event(
+        namespace="chat_safety",
+        tool_name="moderation",
+        outcome="rejected" if would_block else "accepted",
+        reason_code=reason_code,
+        detail={
+            "direction": direction,
+            "channel": channel,
+            "enforced": bool(getattr(settings, "CHAT_SAFETY_ENFORCE", False)),
+            "crisis": verdict.crisis(),
+            "flags": flags,
+        },
+    )
+
+
+def check_text(
+    text: str,
+    *,
+    direction: Literal["inbound", "outbound"],
+    channel: str,
+    redaction_confirmed: bool = True,
+    timeout: float = 5.0,
+) -> Verdict:
+    """Check one message and always return a verdict; never raise for API failures."""
+    if not text or not text.strip():
+        return Verdict(ran=False, reason="empty", flagged=frozenset(), scores={})
+
+    if not redaction_confirmed:
+        verdict = Verdict(ran=False, reason="skipped_unredacted", flagged=frozenset(), scores={})
+        _emit(verdict, direction=direction, channel=channel)
+        return verdict
+
+    key = _api_key()
+    if not key:
+        logger.warning("chat safety: OPENAI_API_KEY missing — moderation skipped (fail open)")
+        verdict = Verdict(ran=False, reason="no_key", flagged=frozenset(), scores={})
+        _emit(verdict, direction=direction, channel=channel)
+        return verdict
+
+    chunks = [text[start : start + MAX_CHUNK_CHARS] for start in range(0, len(text), MAX_CHUNK_CHARS)]
+
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key, timeout=timeout, max_retries=0)
+        response = client.moderations.create(model=MODERATION_MODEL, input=chunks)
+        results = getattr(response, "results", None)
+        if not results:
+            raise ValueError("moderation response had no results")
+        usable, flagged, scores = _collect(results)
+        if not usable:
+            raise ValueError("moderation response had no usable categories")
+    except Exception as exc:
+        # The exception message can echo the request body, so only its type is logged.
+        logger.warning("chat safety: moderation unavailable (%s)", type(exc).__name__)
+        verdict = Verdict(ran=False, reason="unavailable", flagged=frozenset(), scores={})
+        _emit(verdict, direction=direction, channel=channel)
+        return verdict
+
+    verdict = Verdict(ran=True, reason="ok", flagged=frozenset(flagged), scores=scores)
+    _emit(verdict, direction=direction, channel=channel)
+    return verdict
