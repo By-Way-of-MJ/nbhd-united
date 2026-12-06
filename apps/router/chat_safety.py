@@ -87,20 +87,22 @@ class Verdict:
 
 
 def _as_mapping(value: object) -> Mapping[str, object]:
-    """Return a category mapping from an SDK model, a dict, or a SimpleNamespace."""
+    """Return a category mapping from an SDK model or a plain dict.
+
+    The SDK's moderation models expose Python names (`self_harm_intent`) with the
+    API names only as aliases, so the dump must use `by_alias=True` to keep the
+    names this module compares against ("self-harm/intent").
+    """
     if isinstance(value, Mapping):
         return value
     dump = getattr(value, "model_dump", None)
     if callable(dump):
         try:
-            dumped = dump()
+            dumped = dump(by_alias=True)
         except Exception:
             dumped = None
         if isinstance(dumped, Mapping):
             return dumped
-    data = getattr(value, "__dict__", None)
-    if isinstance(data, Mapping):
-        return {key: item for key, item in data.items() if isinstance(key, str) and not key.startswith("_")}
     return {}
 
 

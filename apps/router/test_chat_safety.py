@@ -1,9 +1,9 @@
 """Chat moderation helper: thresholds, crisis handling, fail-open, and telemetry."""
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, override_settings
+from openai.types import Moderation, ModerationCreateResponse
 
 from apps.platform_logs.telemetry import COMMON_DETAIL_KEYS, DETAIL_ALLOWLIST, SAFE_TOKEN
 from apps.router.chat_safety import check_text
@@ -28,16 +28,25 @@ CATEGORIES = (
 )
 
 
-def _result(flagged: dict[str, float]):
-    """A realistic moderation result: every category, with selected flags/scores."""
-    return SimpleNamespace(
-        categories=SimpleNamespace(**{name: name in flagged for name in CATEGORIES}),
-        category_scores=SimpleNamespace(**{name: flagged.get(name, 0.0) for name in CATEGORIES}),
+def _result(flagged: dict[str, float]) -> dict[str, object]:
+    """One moderation result in the HTTP API wire format, using the API (alias) names."""
+    return {
+        "flagged": bool(flagged),
+        "categories": {name: name in flagged for name in CATEGORIES},
+        "category_scores": {name: flagged.get(name, 0.0) for name in CATEGORIES},
+        "category_applied_input_types": {name: ["text"] for name in CATEGORIES},
+    }
+
+
+def _response(*flagged: dict[str, float]) -> ModerationCreateResponse:
+    """Build the real SDK model from the wire format, exactly as the client parses it."""
+    return ModerationCreateResponse.model_validate(
+        {
+            "id": "modr-test",
+            "model": "omni-moderation-latest",
+            "results": [_result(item) for item in flagged],
+        }
     )
-
-
-def _response(*flagged: dict[str, float]):
-    return SimpleNamespace(results=[_result(item) for item in flagged])
 
 
 @override_settings(OPENAI_API_KEY="test-key")
@@ -144,7 +153,17 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertNotIn(secret, "\n".join(captured.output))
 
     def test_response_without_usable_results_fails_open(self):
-        for response in (SimpleNamespace(results=[]), SimpleNamespace(results=[SimpleNamespace()])):
+        empty = ModerationCreateResponse.model_validate(
+            {"id": "modr-test", "model": "omni-moderation-latest", "results": []}
+        )
+        # A result with no category payload cannot pass SDK validation; model_construct
+        # keeps it a real SDK object so the defensive branch is still exercised.
+        missing = ModerationCreateResponse.model_construct(
+            id="modr-test",
+            model="omni-moderation-latest",
+            results=[Moderation.model_construct()],
+        )
+        for response in (empty, missing):
             with self.subTest(response=response):
                 verdict, _, emit = self.check("hello", response)
                 self.assertFalse(verdict.ran)
