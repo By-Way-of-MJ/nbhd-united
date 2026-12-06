@@ -2960,6 +2960,54 @@ def _drain_ios_batch(
         _clear_ios_waking("ios", batch)
 
     thread_id = batch[0].channel_user_id
+
+    # Inbound moderation runs at the last control-plane seam before the batch
+    # becomes container-bound, outside any transaction: a moderation call must
+    # never hold a row lock. Crisis is recorded on the offending row's payload
+    # and the turn still delivers (this run only records it). An enforced block
+    # terminates the whole batch without a container POST: every row flips to
+    # READY, the representative (last) row carries the localized refusal, and
+    # the blocked rows are marked so recaps/digests never replay their text.
+    from apps.router.chat_safety import inbound_batch_verdicts, safety_text
+    from apps.router.push_views import notify_app_reply_ready
+
+    verdicts = inbound_batch_verdicts(batch, channel="ios")
+    for row, verdict in zip(batch, verdicts):
+        if verdict.crisis():
+            row.payload = {**(row.payload or {}), "safety_crisis": True}
+            save_owned_row(row, update_fields=["payload"])
+
+    blocked_flags = [verdict.blocks_inbound() for verdict in verdicts]
+    if any(blocked_flags):
+        client_ids = _ios_client_msg_ids(batch)
+        rep_id = client_ids[-1] if client_ids else None
+        refusal = safety_text("message_blocked", getattr(getattr(tenant, "user", None), "language", None))
+        blocked_ids = {
+            (row.payload or {}).get("client_msg_id") for row, is_blocked in zip(batch, blocked_flags) if is_blocked
+        }
+        now = timezone.now()
+        with transaction.atomic():
+            if getattr(batch[0], "lease_token", None):
+                from apps.router.side_lane import lock_owned_batch
+
+                lock_owned_batch(tenant, batch)
+            for client_id in client_ids:
+                AppChatMessage.objects.filter(tenant=tenant, client_msg_id=client_id).update(
+                    status=AppChatMessage.Status.READY,
+                    replied_at=now,
+                    partial_text="",
+                    moderation_blocked=client_id in blocked_ids,
+                    reply_text=refusal if client_id == rep_id else "",
+                )
+        if rep_id:
+            _dispatch_push(notify_app_reply_ready, tenant, [rep_id], refusal)
+        return DrainOutcome(
+            Disposition.TERMINAL,
+            DeliveryState.FAILED,
+            gateway_responded=False,
+            reason="moderation_blocked",
+        )
+
     content, user_param, user_tz = _build_batch_chat_content(batch, thread_id, channel="ios", tenant=tenant)
 
     # Bridge proactive-message continuity into the iOS turn. Unlike the

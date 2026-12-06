@@ -821,6 +821,10 @@ def enqueue_tenant_turn(
             "confirmed": redaction.confirmed,
             "reason": redaction.reason,
         },
+        # Top-level receipt for the drain's inbound moderation gate. Missing or
+        # false means "redaction not confirmed" and the checker must skip the
+        # text rather than risk sending raw values to the moderation API.
+        "redaction_confirmed": bool(redaction.confirmed),
     }
     if has_image:
         # Force a singleton batch: a coalesced batch (cold-start burst) rebuilds

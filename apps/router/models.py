@@ -986,6 +986,11 @@ class AppChatMessage(models.Model):
     # never source text or detector output.
     redaction_confirmed = models.BooleanField(null=True)
     redaction_reason = models.CharField(max_length=32, blank=True, default="")
+    # True when the INBOUND moderation check blocked this app turn before it
+    # reached the tenant container. The row still flips READY (the user gets the
+    # localized refusal) but its user text must never be replayed into a recap or
+    # the USER.md conversation digest. Model-bound readers exclude these rows.
+    moderation_blocked = models.BooleanField(default=False)
     # Up to 3 short tappable choice labels parsed from a trailing
     # ``[[quick-replies: A | B | C]]`` marker on the assistant reply (see
     # ``apps.router.quick_replies.extract_quick_replies``). Rides the SAME

@@ -49,7 +49,11 @@ SAFETY_TEXT = {
     "reply_blocked": {
         "en": "I can't share that reply. Could we come at it another way?",
         "ja": "その返信はお見せできません。別の聞き方で試してもらえますか？",
-    }
+    },
+    "message_blocked": {
+        "en": "I can't help with that one. If something else is on your mind, I'm here.",
+        "ja": "その内容にはお手伝いできません。ほかに話したいことがあれば、いつでもどうぞ。",
+    },
 }
 
 
@@ -228,6 +232,26 @@ def check_text(
     verdict = Verdict(ran=True, reason="ok", flagged=frozenset(flagged), scores=scores)
     _emit(verdict, direction=direction, channel=channel)
     return verdict
+
+
+def inbound_batch_verdicts(batch, *, channel: str) -> list[Verdict]:
+    """Moderate every queued app row before the batch becomes container-bound.
+
+    The queue excerpt is already redacted, and the ingress receipt (carried on
+    the payload) is the ONLY proof of that. A row without a confirmed receipt is
+    skipped, so raw text never leaves the process. ``check_text`` itself never
+    raises; one verdict per row, in order.
+    """
+    return [
+        check_text(
+            row.user_text,
+            direction="inbound",
+            channel=channel,
+            redaction_confirmed=bool((row.payload or {}).get("redaction_confirmed", False)),
+            timeout=5.0,
+        )
+        for row in batch
+    ]
 
 
 def reply_verdict(tenant, ai_text: str, *, channel: str) -> Verdict:
