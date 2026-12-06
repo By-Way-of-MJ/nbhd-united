@@ -122,6 +122,24 @@ class InboundModerationTest(TestCase):
     def _inbound_events(self, emit):
         return [call for call in emit.call_args_list if call.kwargs.get("detail", {}).get("direction") == "inbound"]
 
+    def _enable_recall_capture(self):
+        from apps.crypto.keys import mint_and_wrap_dek
+        from apps.orchestrator.azure_client import _MOCK_KEK_REGISTRY
+        from apps.tenants.models import Tenant
+
+        mock_kek = patch("apps.orchestrator.azure_client._is_mock", return_value=True)
+        mock_kek.start()
+        self.addCleanup(mock_kek.stop)
+        self.addCleanup(_MOCK_KEK_REGISTRY.clear)
+        Tenant.objects.filter(pk=self.tenant.pk).update(recall_capture_enabled=True)
+        self.tenant.refresh_from_db()
+        mint_and_wrap_dek(self.tenant)
+
+    @staticmethod
+    def _confirm_redaction(row):
+        row.payload = {**(row.payload or {}), "redaction": {"confirmed": True, "reason": "redacted"}}
+        row.save(update_fields=["payload"])
+
     # --- ingress -------------------------------------------------------------
 
     @patch("apps.router.pending_queue.httpx.post")
@@ -294,6 +312,60 @@ class InboundModerationTest(TestCase):
         self.assertIn("here is the old reply", recap)
         self.assertNotIn("blocked user words", recap)
         self.assertNotIn("blocked container reply", recap)
+
+    # --- recall capture ----------------------------------------------------------
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(MODERATION_CREATE)
+    def test_blocked_turn_is_not_captured_into_recall(self, create, mock_post, _push):
+        from apps.transcripts.models import TranscriptCaptureQuarantine, TranscriptEvent
+
+        self._enable_recall_capture()
+        create.return_value = _response({"sexual/minors": 0.95})
+        turn, row = self._turn("blocked-recall", "something forbidden")
+        self._confirm_redaction(row)
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            result = self._drain()
+
+        mock_post.assert_not_called()
+        self.assertEqual(result.get("terminal"), "moderation_blocked")
+        turn.refresh_from_db()
+        self.assertTrue(turn.moderation_blocked)
+        self.assertEqual(TranscriptEvent.objects.filter(tenant=self.tenant).count(), 0)
+        self.assertEqual(TranscriptCaptureQuarantine.objects.filter(tenant=self.tenant).count(), 0)
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue._handle_openrouter_credit_limit", return_value="hibernated")
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(MODERATION_CREATE)
+    def test_unflagged_terminal_container_failure_still_captures_the_user_turn(self, create, mock_post, _credit, _push):
+        from apps.crypto import box
+        from apps.transcripts.enc_columns import TRANSCRIPT_EVENT_TEXT
+        from apps.transcripts.models import TranscriptEvent
+
+        self._enable_recall_capture()
+        create.return_value = _response({})
+        _turn, row = self._turn("terminal-recall", "a normal question")
+        self._confirm_redaction(row)
+        credit_limit = _ok_chat_response()
+        credit_limit.status_code = 402
+        credit_limit.is_success = False
+        mock_post.return_value = credit_limit
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            result = self._drain()
+
+        self.assertEqual(result.get("terminal"), "budget_exhausted")
+        mock_post.assert_called_once()
+        events = list(TranscriptEvent.objects.filter(tenant=self.tenant, role=TranscriptEvent.Role.USER))
+        self.assertEqual(len(events), 1)
+        table, column = TRANSCRIPT_EVENT_TEXT
+        self.assertEqual(
+            box.decrypt(self.tenant.id, table, column, events[0].text_enc).reveal(),
+            "a normal question",
+        )
 
     # --- coalesced ---------------------------------------------------------------
 

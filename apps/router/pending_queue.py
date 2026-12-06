@@ -1363,7 +1363,9 @@ def _terminalize_failed_queue_rows(
         from apps.router.side_lane import store_handoff_reply
 
         for row in terminalized_rows:
-            if row.payload.get("side_handoff"):
+            # A moderation-blocked side handoff already got its refusal from
+            # _drain_ios_batch; the retry notice would be a second, wrong one.
+            if row.payload.get("side_handoff") and error != "moderation_blocked":
                 store_handoff_reply(
                     locked_tenant,
                     [row],
@@ -1931,11 +1933,18 @@ def drain_pending_messages_for_tenant_task(
                 )
             failed = batch_size
         else:
-            transcript_capture = _prepare_pending_transcript(
-                tenant,
-                batch,
-                outcome,
-                include_assistant=False,
+            # A moderation-blocked turn was refused before the model, so its
+            # text must never enter the recall ledger. Other terminal failures
+            # still capture the user turn.
+            transcript_capture = (
+                None
+                if outcome.reason == "moderation_blocked"
+                else _prepare_pending_transcript(
+                    tenant,
+                    batch,
+                    outcome,
+                    include_assistant=False,
+                )
             )
             _, terminalized_rows, _ = _terminalize_failed_queue_rows(
                 tenant=tenant,
