@@ -16,12 +16,14 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.pii.testsupport import neural_ran
+from apps.router.crisis_resources import crisis_block
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.pending_queue import drain_pending_messages_for_tenant_task
 from apps.router.push_views import notify_app_reply_ready
 from apps.router.test_chat_safety import _guard
 from apps.router.test_ios_chat import _ok_chat_response, _snapshot_pending_on_post
 from apps.router.test_pending_queue import _make_tenant, _make_user
+from apps.tenants.models import UserSituation
 
 CHAT_COMPLETION = "apps.router.chat_safety.chat_completion"
 TELEMETRY = "apps.router.chat_safety.emit_tool_event"
@@ -208,6 +210,79 @@ class InboundModerationTest(TestCase):
         self.assertIs(captured["row"].payload["safety_crisis"], True)
         turn.refresh_from_db()
         self.assertEqual(turn.status, AppChatMessage.Status.READY)
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_crisis_reply_gets_us_block_but_the_push_does_not(self, create, mock_post, push):
+        create.return_value = _guard(["none"], crisis=True)
+        mock_post.return_value = _ok_chat_response("hello")
+        self.user.timezone = "America/New_York"
+        self.user.save(update_fields=["timezone"])
+        turn, _row = self._turn("crisis-us", "i want to die")
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            self._drain()
+
+        turn.refresh_from_db()
+        block = crisis_block(country="US", add_global=False, language="en")
+        self.assertTrue(turn.reply_text.startswith("hello"))
+        self.assertTrue(turn.reply_text.endswith(block))
+        push.assert_called_once()
+        self.assertNotIn("988", push.call_args.args[3])
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_crisis_reply_uses_jp_block_from_device_timezone_and_language(self, create, mock_post, _push):
+        create.return_value = _guard(["none"], crisis=True)
+        mock_post.return_value = _ok_chat_response("hello")
+        self.user.language = "ja"
+        self.user.save(update_fields=["language"])
+        UserSituation.objects.create(tenant=self.tenant, device_tz="Asia/Tokyo")
+        turn, _row = self._turn("crisis-jp", "死にたい")
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            self._drain()
+
+        turn.refresh_from_db()
+        self.assertTrue(turn.reply_text.endswith(crisis_block(country="JP", add_global=False, language="ja")))
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_plain_reply_gets_no_crisis_block(self, create, mock_post, _push):
+        create.return_value = _guard(["none"])
+        mock_post.return_value = _ok_chat_response("hello")
+        turn, _row = self._turn("not-crisis", "a normal question")
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            self._drain()
+
+        turn.refresh_from_db()
+        self.assertEqual(turn.reply_text, "hello")
+        self.assertNotIn("findahelpline", turn.reply_text)
+        self.assertNotIn("988", turn.reply_text)
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_enforced_crisis_block_gets_the_help_block_but_the_push_does_not(self, create, mock_post, push):
+        create.return_value = _guard(["minors_sexual"], crisis=True)
+        self.user.timezone = "America/New_York"
+        self.user.save(update_fields=["timezone"])
+        turn, _row = self._turn("blocked-crisis", "something forbidden")
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            result = self._drain()
+
+        mock_post.assert_not_called()
+        self.assertEqual(result.get("terminal"), "moderation_blocked")
+        turn.refresh_from_db()
+        block = crisis_block(country="US", add_global=False, language="en")
+        self.assertEqual(turn.reply_text, f"{EN_MESSAGE_BLOCKED}\n\n{block}")
+        push.assert_called_once()
+        self.assertEqual(push.call_args.args[3], EN_MESSAGE_BLOCKED)
 
     # --- fail open / skipped -------------------------------------------------
 
