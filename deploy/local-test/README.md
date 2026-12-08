@@ -22,7 +22,7 @@ and installs checksum-verified Compose 5.5.1 inside `.state/docker/cli-plugins`.
 It copies the already-cached DeBERTa model into the test home for offline CPU PII
 detection. It never downloads/pulls/restarts an Ollama model. `install.py` reads
 Ollama `/api/tags` and requires the already-pulled
-`qwen3.8:27b-obliterated-q8`. Re-running preserves install secrets.
+`qwen4:35b-a3b`. Re-running preserves install secrets.
 
 Compose uses the repo `docker-compose.yml` plus `compose.yaml`, project
 `nbhd-yuki-test`, its own volume/network, DB/user `nbhd_yuki_test`. It starts only
