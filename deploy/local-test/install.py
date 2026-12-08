@@ -29,7 +29,7 @@ def main():
         with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=5) as response:
             tags = json.load(response)["models"]
         names = [item["name"] for item in tags]
-        preferred = "qwen3.8:27b-obliterated-q8"
+        preferred = "qwen4:35b-a3b"
         if preferred not in names:
             raise RuntimeError("Preferred pre-pulled model absent; choose explicitly before install")
         values = {}
