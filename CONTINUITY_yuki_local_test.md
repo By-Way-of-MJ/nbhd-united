@@ -25,7 +25,7 @@ an account to bypass that requirement or read the password from Keychain.
   actual gateway startup guard was verified to refuse startup.
 - Generated secrets exist only in ignored env/application persistence as detailed
   in REPORT-S2.md. Never print values. SAUTAI_PLATFORM_SECRET is blank on disk.
-- OpenClaw 2026.9.1 and existing Ollama model qwen4:35b-a3b verified.
+- OpenClaw 2026.9.1 and existing Ollama model qwen3.8:27b-obliterated-q8 verified.
   No inference/pull/restart. Native config and sandboxed gateway boot pass.
 - Canonical persona: `/Users/mjjones/Projects/harness/core/personas/yuki.md` v3.
   All 26 facts match sibling `sautai-yuki-lane/sim/persona/yuki.json`, digest
