@@ -554,12 +554,9 @@ ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
 OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
 BRAVE_API_KEY = env("BRAVE_API_KEY", default="")
 
-# Assistant chat moderation. Enforce is off by default: verdicts are computed and
-# logged, but nothing is blocked until shadow-mode data says the thresholds are safe.
+# Assistant chat safety. Enforce is off by default: verdicts are computed and
+# logged, but nothing is blocked until shadow-mode data says the categories are safe.
 CHAT_SAFETY_ENFORCE = env.bool("CHAT_SAFETY_ENFORCE", default=False)
-CHAT_SAFETY_INBOUND_MIN_SCORE = env.float("CHAT_SAFETY_INBOUND_MIN_SCORE", default=0.8)
-CHAT_SAFETY_OUTBOUND_MIN_SCORE = env.float("CHAT_SAFETY_OUTBOUND_MIN_SCORE", default=0.5)
-CHAT_SAFETY_SELF_HARM_MIN_SCORE = env.float("CHAT_SAFETY_SELF_HARM_MIN_SCORE", default=0.7)
 
 # Gemini TTS — Core pillar meditation render (server-side, key stays here).
 # Secret lives in Key Vault; set GEMINI_API_KEY on the Container App. Never echo it.

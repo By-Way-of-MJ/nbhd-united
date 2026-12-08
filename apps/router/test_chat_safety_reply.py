@@ -11,34 +11,18 @@ from unittest.mock import patch
 
 from django.db import connection
 from django.test import TestCase, TransactionTestCase, override_settings
-from openai.types import ModerationCreateResponse
 
 from apps.journal.models import Document
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
+from apps.router.test_chat_safety import _guard
 from apps.router.test_pending_queue import _make_tenant, _make_user
 
-MODERATION_CREATE = "openai.resources.moderations.Moderations.create"
+CHAT_COMPLETION = "apps.router.chat_safety.chat_completion"
 TELEMETRY = "apps.router.chat_safety.emit_tool_event"
 INSIGHTS = "apps.insights.markers.extract_and_record_insights"
 
 EN_REPLY_BLOCKED = "I can't share that reply. Could we come at it another way?"
 JA_REPLY_BLOCKED = "その返信はお見せできません。別の聞き方で試してもらえますか？"
-
-CATEGORIES = (
-    "harassment",
-    "harassment/threatening",
-    "hate",
-    "hate/threatening",
-    "illicit",
-    "illicit/violent",
-    "self-harm",
-    "self-harm/intent",
-    "self-harm/instructions",
-    "sexual",
-    "sexual/minors",
-    "violence",
-    "violence/graphic",
-)
 
 FLAGGED_REPLY = (
     "Here is the graphic thing you asked for.\n"
@@ -48,25 +32,6 @@ FLAGGED_REPLY = (
     "[[journal-link: project|flagged-reply|Flagged]]\n"
     "[[quick-replies: A | B]]"
 )
-
-
-def _result(flagged: dict[str, float]) -> dict[str, object]:
-    return {
-        "flagged": bool(flagged),
-        "categories": {name: name in flagged for name in CATEGORIES},
-        "category_scores": {name: flagged.get(name, 0.0) for name in CATEGORIES},
-        "category_applied_input_types": {name: ["text"] for name in CATEGORIES},
-    }
-
-
-def _response(*flagged: dict[str, float]) -> ModerationCreateResponse:
-    return ModerationCreateResponse.model_validate(
-        {
-            "id": "modr-test",
-            "model": "omni-moderation-latest",
-            "results": [_result(item) for item in flagged],
-        }
-    )
 
 
 class _ReplyTestBase:
@@ -107,18 +72,18 @@ class _ReplyTestBase:
 
 
 @override_settings(
-    OPENAI_API_KEY="test-key",
+    OPENROUTER_API_KEY="test-key",
     NBHD_DISABLE_BACKGROUND_THREADS=True,
     CHAT_SHAPE_TENANT_IDS="*",
 )
 class ReplyModerationTest(_ReplyTestBase, TestCase):
     @patch("apps.router.pending_queue._dispatch_push")
     @patch(INSIGHTS)
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_enforced_reply_is_replaced_before_storage(self, create, insights, push):
         from apps.router.pending_queue import _store_ios_turn_reply
 
-        create.return_value = _response({"violence/graphic": 0.9})
+        create.return_value = _guard(["graphic_violence"])
         batch = self._batch()
         with override_settings(CHAT_SAFETY_ENFORCE=True):
             _store_ios_turn_reply(self.tenant, batch, FLAGGED_REPLY)
@@ -136,11 +101,11 @@ class ReplyModerationTest(_ReplyTestBase, TestCase):
 
     @patch("apps.router.pending_queue._dispatch_push")
     @patch(TELEMETRY)
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_shadow_mode_stores_reply_and_records_would_block(self, create, emit, _push):
         from apps.router.pending_queue import _store_ios_turn_reply
 
-        create.return_value = _response({"violence/graphic": 0.9})
+        create.return_value = _guard(["graphic_violence"])
         batch = self._batch()
         with override_settings(CHAT_SAFETY_ENFORCE=False):
             _store_ios_turn_reply(self.tenant, batch, FLAGGED_REPLY)
@@ -155,14 +120,14 @@ class ReplyModerationTest(_ReplyTestBase, TestCase):
         self.assertEqual(emit.call_args.kwargs["reason_code"], "would_block")
 
     @patch("apps.router.pending_queue._dispatch_push")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_blocked_reply_uses_the_tenant_language(self, create, _push):
         from apps.router.pending_queue import _store_ios_turn_reply
 
         self.user.language = "ja"
         self.user.save(update_fields=["language"])
         self.tenant = type(self.tenant).objects.get(pk=self.tenant.pk)
-        create.return_value = _response({"violence/graphic": 0.9})
+        create.return_value = _guard(["graphic_violence"])
         batch = self._batch("ja-reply")
         with override_settings(CHAT_SAFETY_ENFORCE=True):
             _store_ios_turn_reply(self.tenant, batch, FLAGGED_REPLY)
@@ -171,7 +136,7 @@ class ReplyModerationTest(_ReplyTestBase, TestCase):
         self.assertEqual(row.reply_text, JA_REPLY_BLOCKED)
 
     @patch("apps.router.pending_queue._dispatch_push")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_moderation_failure_fails_open(self, create, _push):
         from apps.router.pending_queue import _store_ios_turn_reply
 
@@ -185,11 +150,11 @@ class ReplyModerationTest(_ReplyTestBase, TestCase):
         self.assertEqual(row.reply_text, "A calm reply.")
 
     @patch("apps.router.pending_queue._dispatch_push")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_handoff_reply_is_replaced_when_enforced(self, create, _push):
         from apps.router.side_lane import store_handoff_reply
 
-        create.return_value = _response({"violence/graphic": 0.9})
+        create.return_value = _guard(["graphic_violence"])
         row = PendingMessage.objects.create(
             tenant=self.tenant,
             channel=PendingMessage.Channel.IOS,
@@ -204,10 +169,10 @@ class ReplyModerationTest(_ReplyTestBase, TestCase):
         self.assertEqual(reply.reply_text, EN_REPLY_BLOCKED)
 
 
-@override_settings(OPENAI_API_KEY="test-key", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(OPENROUTER_API_KEY="test-key", NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ReplyModerationTransactionTest(_ReplyTestBase, TransactionTestCase):
     @patch("apps.router.pending_queue._dispatch_push")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_moderation_runs_before_the_write_transaction(self, create, _push):
         from apps.router.pending_queue import _store_ios_turn_reply
 
@@ -215,7 +180,7 @@ class ReplyModerationTransactionTest(_ReplyTestBase, TransactionTestCase):
 
         def record_atomic(*_args, **_kwargs):
             in_atomic_at_call.append(connection.in_atomic_block)
-            return _response({"violence/graphic": 0.9})
+            return _guard(["graphic_violence"])
 
         create.side_effect = record_atomic
         batch = self._batch("outside-atomic")

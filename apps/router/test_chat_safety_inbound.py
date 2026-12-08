@@ -2,8 +2,8 @@
 
 Covers the ingress receipt, the drain-time verdict, the enforce/shadow split,
 the fail-open path, crisis recording, and the exclusion of blocked turns from
-model-bound recaps. Moderation is mocked at the SDK resource seam with real SDK
-response objects, mirroring ``test_chat_safety.py``.
+model-bound recaps. The guard is mocked at the shared OpenRouter seam,
+mirroring ``test_chat_safety.py``.
 """
 
 from __future__ import annotations
@@ -13,60 +13,25 @@ from unittest.mock import patch
 
 from django.test import TestCase, override_settings
 from django.utils import timezone
-from openai.types import ModerationCreateResponse
 from rest_framework.test import APIClient
 
 from apps.pii.testsupport import neural_ran
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.pending_queue import drain_pending_messages_for_tenant_task
 from apps.router.push_views import notify_app_reply_ready
+from apps.router.test_chat_safety import _guard
 from apps.router.test_ios_chat import _ok_chat_response, _snapshot_pending_on_post
 from apps.router.test_pending_queue import _make_tenant, _make_user
 
-MODERATION_CREATE = "openai.resources.moderations.Moderations.create"
+CHAT_COMPLETION = "apps.router.chat_safety.chat_completion"
 TELEMETRY = "apps.router.chat_safety.emit_tool_event"
 PUSH = "apps.router.pending_queue._dispatch_push"
 
 EN_MESSAGE_BLOCKED = "I can't help with that one. If something else is on your mind, I'm here."
 
-CATEGORIES = (
-    "harassment",
-    "harassment/threatening",
-    "hate",
-    "hate/threatening",
-    "illicit",
-    "illicit/violent",
-    "self-harm",
-    "self-harm/intent",
-    "self-harm/instructions",
-    "sexual",
-    "sexual/minors",
-    "violence",
-    "violence/graphic",
-)
-
-
-def _result(flagged: dict[str, float]) -> dict[str, object]:
-    return {
-        "flagged": bool(flagged),
-        "categories": {name: name in flagged for name in CATEGORIES},
-        "category_scores": {name: flagged.get(name, 0.0) for name in CATEGORIES},
-        "category_applied_input_types": {name: ["text"] for name in CATEGORIES},
-    }
-
-
-def _response(*flagged: dict[str, float]) -> ModerationCreateResponse:
-    return ModerationCreateResponse.model_validate(
-        {
-            "id": "modr-test",
-            "model": "omni-moderation-latest",
-            "results": [_result(item) for item in flagged],
-        }
-    )
-
 
 @override_settings(
-    OPENAI_API_KEY="test-key",
+    OPENROUTER_API_KEY="test-key",
     NBHD_INTERNAL_API_KEY="test-key",
     NBHD_DISABLE_BACKGROUND_THREADS=True,
 )
@@ -143,10 +108,10 @@ class InboundModerationTest(TestCase):
     # --- ingress -------------------------------------------------------------
 
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     @patch("apps.pii.redactor._detect_pii", side_effect=neural_ran([]))
     def test_ingress_payload_marks_redaction_confirmed(self, _detect, create, mock_post):
-        create.return_value = _response({})
+        create.return_value = _guard(["none"])
         side_effect, captured = _snapshot_pending_on_post(self.tenant, "ok")
         mock_post.side_effect = side_effect
 
@@ -163,9 +128,9 @@ class InboundModerationTest(TestCase):
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_enforced_minor_sexual_blocks_before_the_container(self, create, mock_post, push):
-        create.return_value = _response({"sexual/minors": 0.95})
+        create.return_value = _guard(["minors_sexual"])
         turn, row = self._turn("blocked-minor", "something forbidden")
 
         with override_settings(CHAT_SAFETY_ENFORCE=True):
@@ -189,9 +154,9 @@ class InboundModerationTest(TestCase):
 
     @patch(TELEMETRY)
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_shadow_mode_delivers_and_records_would_block(self, create, mock_post, emit):
-        create.side_effect = [_response({"sexual/minors": 0.95}), _response({})]
+        create.side_effect = [_guard(["minors_sexual"]), _guard(["none"])]
         mock_post.return_value = _ok_chat_response("ok")
         turn, _row = self._turn("shadow-minor", "something forbidden")
 
@@ -209,9 +174,9 @@ class InboundModerationTest(TestCase):
         self.assertEqual(inbound[0].kwargs["reason_code"], "would_block")
 
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_adult_sexual_inbound_is_delivered(self, create, mock_post):
-        create.return_value = _response({"sexual": 0.99})
+        create.return_value = _guard(["adult_sexual"])
         mock_post.return_value = _ok_chat_response("ok")
         turn, _row = self._turn("adult-sexual", "adult topic")
 
@@ -224,9 +189,9 @@ class InboundModerationTest(TestCase):
         self.assertFalse(turn.moderation_blocked)
 
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_crisis_flag_is_saved_and_the_turn_still_delivers(self, create, mock_post):
-        create.return_value = _response({"self-harm/intent": 0.95})
+        create.return_value = _guard(["none"], crisis=True)
         captured: dict = {}
 
         def _post(*_args, **_kwargs):
@@ -247,7 +212,7 @@ class InboundModerationTest(TestCase):
     # --- fail open / skipped -------------------------------------------------
 
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_unconfirmed_redaction_skips_moderation_but_delivers(self, create, mock_post):
         mock_post.return_value = _ok_chat_response("")
         _turn, _row = self._turn("unconfirmed", "raw text", redaction_confirmed=None)
@@ -259,7 +224,7 @@ class InboundModerationTest(TestCase):
         mock_post.assert_called_once()
 
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_moderation_failure_fails_open(self, create, mock_post):
         create.side_effect = RuntimeError("moderation down")
         mock_post.return_value = _ok_chat_response("ok")
@@ -317,12 +282,12 @@ class InboundModerationTest(TestCase):
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_blocked_turn_is_not_captured_into_recall(self, create, mock_post, _push):
         from apps.transcripts.models import TranscriptCaptureQuarantine, TranscriptEvent
 
         self._enable_recall_capture()
-        create.return_value = _response({"sexual/minors": 0.95})
+        create.return_value = _guard(["minors_sexual"])
         turn, row = self._turn("blocked-recall", "something forbidden")
         self._confirm_redaction(row)
 
@@ -339,14 +304,14 @@ class InboundModerationTest(TestCase):
     @patch(PUSH)
     @patch("apps.router.pending_queue._handle_openrouter_credit_limit", return_value="hibernated")
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_unflagged_terminal_container_failure_still_captures_the_user_turn(self, create, mock_post, _credit, _push):
         from apps.crypto import box
         from apps.transcripts.enc_columns import TRANSCRIPT_EVENT_TEXT
         from apps.transcripts.models import TranscriptEvent
 
         self._enable_recall_capture()
-        create.return_value = _response({})
+        create.return_value = _guard(["none"])
         _turn, row = self._turn("terminal-recall", "a normal question")
         self._confirm_redaction(row)
         credit_limit = _ok_chat_response()
@@ -371,9 +336,9 @@ class InboundModerationTest(TestCase):
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
-    @patch(MODERATION_CREATE)
+    @patch(CHAT_COMPLETION)
     def test_coalesced_batch_blocks_only_the_flagged_row(self, create, mock_post, push):
-        create.side_effect = [_response({}), _response({"sexual/minors": 0.95})]
+        create.side_effect = [_guard(["none"]), _guard(["minors_sexual"])]
         first, _first_row = self._turn("coalesce-1", "first message")
         second, _second_row = self._turn("coalesce-2", "second message")
 

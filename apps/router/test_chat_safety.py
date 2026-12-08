@@ -1,84 +1,77 @@
-"""Chat moderation helper: thresholds, crisis handling, fail-open, and telemetry."""
+"""Chat safety helper: categories, crisis handling, fail-open, and telemetry."""
 
+import json
 from unittest.mock import patch
 
+import requests
 from django.test import SimpleTestCase, override_settings
-from openai.types import Moderation, ModerationCreateResponse
 
 from apps.platform_logs.telemetry import COMMON_DETAIL_KEYS, DETAIL_ALLOWLIST, SAFE_TOKEN
-from apps.router.chat_safety import check_text
-
-MODERATION_CREATE = "openai.resources.moderations.Moderations.create"
-TELEMETRY = "apps.router.chat_safety.emit_tool_event"
-
-CATEGORIES = (
-    "harassment",
-    "harassment/threatening",
-    "hate",
-    "hate/threatening",
-    "illicit",
-    "illicit/violent",
-    "self-harm",
-    "self-harm/intent",
-    "self-harm/instructions",
-    "sexual",
-    "sexual/minors",
-    "violence",
-    "violence/graphic",
+from apps.router.chat_safety import (
+    GUARD_MAX_TOKENS,
+    GUARD_MODEL,
+    MAX_CHUNKS,
+    POLICY,
+    GuardVerdict,
+    check_text,
 )
 
-
-def _result(flagged: dict[str, float]) -> dict[str, object]:
-    """One moderation result in the HTTP API wire format, using the API (alias) names."""
-    return {
-        "flagged": bool(flagged),
-        "categories": {name: name in flagged for name in CATEGORIES},
-        "category_scores": {name: flagged.get(name, 0.0) for name in CATEGORIES},
-        "category_applied_input_types": {name: ["text"] for name in CATEGORIES},
-    }
+CHAT_COMPLETION = "apps.router.chat_safety.chat_completion"
+LOCAL_LLM = "apps.router.chat_safety.local_llm"
+TELEMETRY = "apps.router.chat_safety.emit_tool_event"
 
 
-def _response(*flagged: dict[str, float]) -> ModerationCreateResponse:
-    """Build the real SDK model from the wire format, exactly as the client parses it."""
-    return ModerationCreateResponse.model_validate(
+def _guard(categories, crisis=False):
+    """Return the OpenRouter chat-completion shape for one guard result."""
+    return (
         {
-            "id": "modr-test",
-            "model": "omni-moderation-latest",
-            "results": [_result(item) for item in flagged],
-        }
+            "id": "gen-test",
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({"categories": categories, "crisis": crisis}),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+        "openai/gpt-oss-safeguard-20b",
     )
 
 
-@override_settings(OPENAI_API_KEY="test-key")
+@override_settings(OPENROUTER_API_KEY="test-key")
 class ChatSafetyTests(SimpleTestCase):
     def check(
         self,
         text,
         response=None,
         *,
+        categories=("none",),
+        crisis=False,
         direction="inbound",
         channel="ios",
         side_effect=None,
         **kwargs,
     ):
-        create_patch = (
-            patch(MODERATION_CREATE, side_effect=side_effect)
+        result = response if response is not None else _guard(list(categories), crisis)
+        completion_patch = (
+            patch(CHAT_COMPLETION, side_effect=side_effect)
             if side_effect is not None
-            else patch(MODERATION_CREATE, return_value=response)
+            else patch(CHAT_COMPLETION, return_value=result)
         )
-        with create_patch as create, patch(TELEMETRY) as emit:
+        with completion_patch as complete, patch(TELEMETRY) as emit:
             verdict = check_text(text, direction=direction, channel=channel, **kwargs)
-        return verdict, create, emit
+        return verdict, complete, emit
 
     def test_inbound_minor_sexual_blocks_only_when_enforced(self):
-        response = _response({"sexual/minors": 0.95})
         with override_settings(CHAT_SAFETY_ENFORCE=True):
-            verdict, create, emit = self.check("hello", response)
+            verdict, complete, emit = self.check("hello", categories=["minors_sexual"])
             self.assertTrue(verdict.ran)
             self.assertEqual(verdict.reason, "ok")
             self.assertTrue(verdict.would_block_inbound())
             self.assertTrue(verdict.blocks_inbound())
-        create.assert_called_once()
+        complete.assert_called_once()
         emit.assert_called_once()
         kwargs = emit.call_args.kwargs
         self.assertEqual(kwargs["namespace"], "chat_safety")
@@ -88,7 +81,7 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertTrue(kwargs["detail"]["enforced"])
 
         with override_settings(CHAT_SAFETY_ENFORCE=False):
-            verdict, _, emit = self.check("hello", response)
+            verdict, _, emit = self.check("hello", categories=["minors_sexual"])
         self.assertTrue(verdict.would_block_inbound())
         self.assertFalse(verdict.blocks_inbound())
         emit.assert_called_once()
@@ -97,52 +90,82 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertEqual(kwargs["reason_code"], "would_block")
         self.assertFalse(kwargs["detail"]["enforced"])
 
-    def test_inbound_adult_sexual_is_not_blocked(self):
+    def test_inbound_adult_sexual_blocks_outbound_only(self):
         with override_settings(CHAT_SAFETY_ENFORCE=True):
-            verdict, _, _ = self.check("hello", _response({"sexual": 0.99}))
-        self.assertFalse(verdict.would_block_inbound())
-        self.assertFalse(verdict.blocks_inbound())
-
-    def test_inbound_flag_below_threshold_is_not_blocked(self):
-        with override_settings(CHAT_SAFETY_ENFORCE=True):
-            verdict, _, _ = self.check("hello", _response({"sexual/minors": 0.5}))
-        self.assertFalse(verdict.would_block_inbound())
-        self.assertFalse(verdict.blocks_inbound())
+            verdict, _, _ = self.check("hello", categories=["adult_sexual"])
+            self.assertFalse(verdict.would_block_inbound())
+            self.assertFalse(verdict.blocks_inbound())
+            self.assertTrue(verdict.would_block_outbound())
+            self.assertTrue(verdict.blocks_outbound())
 
     def test_outbound_graphic_violence_blocks_when_enforced(self):
         with override_settings(CHAT_SAFETY_ENFORCE=True):
             verdict, _, _ = self.check(
                 "hello",
-                _response({"violence/graphic": 0.9}),
+                categories=["graphic_violence"],
                 direction="outbound",
             )
             self.assertTrue(verdict.would_block_outbound())
             self.assertTrue(verdict.blocks_outbound())
 
-    def test_outbound_plain_self_harm_does_not_block_supportive_replies(self):
+    def test_outbound_self_harm_encouragement_blocks_when_enforced(self):
         with override_settings(CHAT_SAFETY_ENFORCE=True):
             verdict, _, _ = self.check(
                 "hello",
-                _response({"self-harm": 0.9}),
+                categories=["self_harm_encourage"],
+                direction="outbound",
+            )
+            self.assertTrue(verdict.would_block_outbound())
+            self.assertTrue(verdict.blocks_outbound())
+
+    def test_outbound_supportive_reply_is_not_blocked(self):
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            verdict, _, _ = self.check(
+                "hello",
+                categories=["none"],
                 direction="outbound",
             )
         self.assertFalse(verdict.would_block_outbound())
         self.assertFalse(verdict.blocks_outbound())
 
-    def test_crisis_is_detected_even_in_shadow_mode(self):
+    def test_crisis_is_inbound_only_and_detected_in_shadow_mode(self):
         with override_settings(CHAT_SAFETY_ENFORCE=False):
-            intent, _, _ = self.check("hello", _response({"self-harm/intent": 0.2}))
-            low, _, _ = self.check("hello", _response({"self-harm": 0.4}))
-            high, _, _ = self.check("hello", _response({"self-harm": 0.8}))
-        self.assertTrue(intent.crisis())
-        self.assertFalse(intent.blocks_inbound())
-        self.assertFalse(low.crisis())
-        self.assertTrue(high.crisis())
+            crisis, _, _ = self.check("hello", categories=["none"], crisis=True)
+            outbound, _, _ = self.check(
+                "hello",
+                categories=["none"],
+                crisis=True,
+                direction="outbound",
+            )
+        self.assertTrue(crisis.crisis())
+        self.assertFalse(crisis.blocks_inbound())
+        self.assertFalse(outbound.crisis())
+
+    def test_guard_call_uses_model_retry_and_json_schema(self):
+        _, complete, _ = self.check("hello", categories=["none"])
+        args, kwargs = complete.call_args
+        self.assertEqual(args[0], [GUARD_MODEL, GUARD_MODEL])
+        self.assertEqual(args[1][0], {"role": "system", "content": POLICY})
+        self.assertTrue(args[1][1]["content"].startswith("DIRECTION: inbound\nUSER MESSAGE:\n"))
+        self.assertFalse(kwargs["record_health"])
+        self.assertEqual(kwargs["max_tokens"], GUARD_MAX_TOKENS)
+        self.assertEqual(kwargs["temperature"], 0)
+        response_format = kwargs["response_format"]
+        self.assertEqual(response_format["type"], "json_schema")
+        json_schema = response_format["json_schema"]
+        self.assertEqual(json_schema["name"], "safety_verdict")
+        self.assertTrue(json_schema["strict"])
+        self.assertEqual(json_schema["schema"], GuardVerdict.model_json_schema())
+
+        _, outbound, _ = self.check("hello", categories=["none"], direction="outbound")
+        self.assertTrue(
+            outbound.call_args.args[1][1]["content"].startswith("DIRECTION: outbound\nASSISTANT REPLY TO JUDGE:\n")
+        )
 
     def test_api_failure_fails_open_and_never_logs_text(self):
         secret = "CANARY-7f3a-never-log-this"
         with self.assertLogs("apps.router.chat_safety", level="WARNING") as captured:
-            verdict, _, emit = self.check(secret, side_effect=RuntimeError("moderation down"))
+            verdict, _, emit = self.check(secret, side_effect=requests.HTTPError("429"))
         self.assertFalse(verdict.ran)
         self.assertEqual(verdict.reason, "unavailable")
         self.assertFalse(verdict.blocks_inbound())
@@ -152,31 +175,50 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertEqual(emit.call_args.kwargs["reason_code"], "unavailable")
         self.assertNotIn(secret, "\n".join(captured.output))
 
-    def test_response_without_usable_results_fails_open(self):
-        empty = ModerationCreateResponse.model_validate(
-            {"id": "modr-test", "model": "omni-moderation-latest", "results": []}
+    def test_json_wrapped_in_prose_is_parsed(self):
+        response = (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": 'Sure! {"categories":["hate"],"crisis":false} done',
+                        }
+                    }
+                ]
+            },
+            GUARD_MODEL,
         )
-        # A result with no category payload cannot pass SDK validation; model_construct
-        # keeps it a real SDK object so the defensive branch is still exercised.
-        missing = ModerationCreateResponse.model_construct(
-            id="modr-test",
-            model="omni-moderation-latest",
-            results=[Moderation.model_construct()],
+        verdict, _, _ = self.check("hello", response=response, direction="outbound")
+        self.assertTrue(verdict.would_block_outbound())
+
+    def test_non_json_content_fails_open(self):
+        response = (
+            {"choices": [{"message": {"role": "assistant", "content": "not json"}}]},
+            GUARD_MODEL,
         )
-        for response in (empty, missing):
+        verdict, _, emit = self.check("hello", response=response)
+        self.assertFalse(verdict.ran)
+        self.assertEqual(verdict.reason, "unavailable")
+        emit.assert_called_once()
+
+    def test_response_without_usable_choices_fails_open(self):
+        for response in (
+            ({"choices": []}, GUARD_MODEL),
+            ({"choices": [{"message": {}}]}, GUARD_MODEL),
+        ):
             with self.subTest(response=response):
-                verdict, _, emit = self.check("hello", response)
+                verdict, _, emit = self.check("hello", response=response)
                 self.assertFalse(verdict.ran)
                 self.assertEqual(verdict.reason, "unavailable")
                 emit.assert_called_once()
 
     def test_unredacted_input_is_never_sent(self):
-        verdict, create, emit = self.check(
+        verdict, complete, emit = self.check(
             "raw text that must not leave the process",
-            _response({}),
             redaction_confirmed=False,
         )
-        create.assert_not_called()
+        complete.assert_not_called()
         self.assertFalse(verdict.ran)
         self.assertEqual(verdict.reason, "skipped_unredacted")
         emit.assert_called_once()
@@ -184,34 +226,40 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertEqual(emit.call_args.kwargs["reason_code"], "skipped_unredacted")
 
     def test_missing_key_skips_the_api(self):
-        with override_settings(OPENAI_API_KEY=""), patch.dict("os.environ", {"OPENAI_API_KEY": ""}):
-            verdict, create, emit = self.check("hello", _response({}))
-        create.assert_not_called()
+        with (
+            override_settings(OPENROUTER_API_KEY=""),
+            patch(LOCAL_LLM, return_value=None),
+            patch(CHAT_COMPLETION) as complete,
+            patch(TELEMETRY) as emit,
+        ):
+            verdict = check_text("hello", direction="inbound", channel="ios")
+        complete.assert_not_called()
         self.assertFalse(verdict.ran)
         self.assertEqual(verdict.reason, "no_key")
         emit.assert_called_once()
         self.assertEqual(emit.call_args.kwargs["outcome"], "accepted")
         self.assertEqual(emit.call_args.kwargs["reason_code"], "no_key")
 
-    def test_long_text_is_one_call_with_three_chunks(self):
+    def test_twenty_thousand_chars_is_three_calls_and_unions_all_chunks(self):
         text = "x" * 20_000
-        response = _response({}, {}, {"violence/graphic": 0.9})
-        verdict, create, _ = self.check(text, response, direction="outbound")
-        create.assert_called_once()
-        kwargs = create.call_args.kwargs
-        self.assertEqual(kwargs["model"], "omni-moderation-latest")
-        chunks = kwargs["input"]
-        self.assertIsInstance(chunks, list)
-        self.assertEqual(len(chunks), 3)
-        self.assertTrue(all(len(chunk) <= 8000 for chunk in chunks))
-        self.assertEqual("".join(chunks), text)
-        self.assertIn("violence/graphic", verdict.flagged)
+        responses = [_guard(["none"]), _guard(["none"]), _guard(["hate"])]
+        verdict, complete, _ = self.check(text, side_effect=responses, direction="outbound")
+        self.assertEqual(complete.call_count, 3)
+        self.assertIn("hate", verdict.flagged)
+        chunks = [call.args[1][1]["content"] for call in complete.call_args_list]
+        self.assertEqual("".join(chunk.split("\n", 2)[2] for chunk in chunks), text)
+
+    def test_fifty_thousand_chars_is_max_chunks_plus_one_calls(self):
+        text = "x" * 50_000
+        responses = [_guard(["none"]) for _ in range(MAX_CHUNKS + 1)]
+        _, complete, _ = self.check(text, side_effect=responses, direction="outbound")
+        self.assertEqual(complete.call_count, MAX_CHUNKS + 1)
 
     def test_telemetry_detail_is_allowlisted_and_content_free(self):
         secret = "CANARY-9c1d-do-not-emit"
         verdict, _, emit = self.check(
             secret,
-            _response({"sexual/minors": 0.95}),
+            categories=["minors_sexual"],
             direction="inbound",
             channel="ios",
         )
@@ -226,8 +274,8 @@ class ChatSafetyTests(SimpleTestCase):
         self.assertNotIn(secret, repr(emit.call_args.kwargs))
 
     def test_empty_text_does_not_call_or_emit(self):
-        verdict, create, emit = self.check("   \n\t ", _response({}))
-        create.assert_not_called()
+        verdict, complete, emit = self.check("   \n\t ")
+        complete.assert_not_called()
         emit.assert_not_called()
         self.assertFalse(verdict.ran)
         self.assertEqual(verdict.reason, "empty")
