@@ -214,7 +214,7 @@ class InboundModerationTest(TestCase):
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
-    def test_crisis_reply_gets_us_block_but_the_push_does_not(self, create, mock_post, push):
+    def test_crisis_reply_posts_us_help_as_its_own_assistant_message(self, create, mock_post, push):
         create.return_value = _guard(["none"], crisis=True)
         mock_post.return_value = _ok_chat_response("hello")
         self.user.timezone = "America/New_York"
@@ -226,15 +226,21 @@ class InboundModerationTest(TestCase):
 
         turn.refresh_from_db()
         block = crisis_block(country="US", add_global=False, language="en")
-        self.assertTrue(turn.reply_text.startswith("hello"))
-        self.assertTrue(turn.reply_text.endswith(block))
-        push.assert_called_once()
-        self.assertNotIn("988", push.call_args.args[3])
+        help_row = AppChatMessage.objects.get(tenant=self.tenant, client_msg_id="crisis-help-crisis-us")
+        self.assertEqual(help_row.user_text, "")
+        self.assertEqual(help_row.status, AppChatMessage.Status.READY)
+        self.assertEqual(help_row.thread_id, self.thread.id)
+        self.assertEqual(help_row.reply_text, block)
+        self.assertEqual(turn.reply_text, "hello")
+        for call in push.call_args_list:
+            for arg in call.args:
+                self.assertNotIn("988", str(arg))
+                self.assertNotIn("findahelpline", str(arg))
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
-    def test_crisis_reply_uses_jp_block_from_device_timezone_and_language(self, create, mock_post, _push):
+    def test_crisis_help_uses_jp_block_from_device_timezone_and_language(self, create, mock_post, _push):
         create.return_value = _guard(["none"], crisis=True)
         mock_post.return_value = _ok_chat_response("hello")
         self.user.language = "ja"
@@ -246,12 +252,14 @@ class InboundModerationTest(TestCase):
             self._drain()
 
         turn.refresh_from_db()
-        self.assertTrue(turn.reply_text.endswith(crisis_block(country="JP", add_global=False, language="ja")))
+        help_row = AppChatMessage.objects.get(tenant=self.tenant, client_msg_id="crisis-help-crisis-jp")
+        self.assertEqual(help_row.reply_text, crisis_block(country="JP", add_global=False, language="ja"))
+        self.assertEqual(turn.reply_text, "hello")
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
-    def test_plain_reply_gets_no_crisis_block(self, create, mock_post, _push):
+    def test_plain_reply_gets_no_crisis_help_message(self, create, mock_post, _push):
         create.return_value = _guard(["none"])
         mock_post.return_value = _ok_chat_response("hello")
         turn, _row = self._turn("not-crisis", "a normal question")
@@ -261,13 +269,17 @@ class InboundModerationTest(TestCase):
 
         turn.refresh_from_db()
         self.assertEqual(turn.reply_text, "hello")
-        self.assertNotIn("findahelpline", turn.reply_text)
-        self.assertNotIn("988", turn.reply_text)
+        self.assertFalse(
+            AppChatMessage.objects.filter(
+                tenant=self.tenant,
+                client_msg_id__startswith="crisis-help-",
+            ).exists()
+        )
 
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
-    def test_enforced_crisis_block_gets_the_help_block_but_the_push_does_not(self, create, mock_post, push):
+    def test_enforced_crisis_block_still_posts_the_help_message(self, create, mock_post, push):
         create.return_value = _guard(["minors_sexual"], crisis=True)
         self.user.timezone = "America/New_York"
         self.user.save(update_fields=["timezone"])
@@ -279,10 +291,81 @@ class InboundModerationTest(TestCase):
         mock_post.assert_not_called()
         self.assertEqual(result.get("terminal"), "moderation_blocked")
         turn.refresh_from_db()
-        block = crisis_block(country="US", add_global=False, language="en")
-        self.assertEqual(turn.reply_text, f"{EN_MESSAGE_BLOCKED}\n\n{block}")
+        self.assertEqual(turn.reply_text, EN_MESSAGE_BLOCKED)
+        help_row = AppChatMessage.objects.get(tenant=self.tenant, client_msg_id="crisis-help-blocked-crisis")
+        self.assertEqual(help_row.reply_text, crisis_block(country="US", add_global=False, language="en"))
         push.assert_called_once()
         self.assertEqual(push.call_args.args[3], EN_MESSAGE_BLOCKED)
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_crisis_help_survives_an_empty_model_reply(self, create, mock_post, _push):
+        create.return_value = _guard(["none"], crisis=True)
+        mock_post.return_value = _ok_chat_response("")
+        self.user.timezone = "America/New_York"
+        self.user.save(update_fields=["timezone"])
+        turn, _row = self._turn("crisis-empty", "i want to die")
+
+        with override_settings(CHAT_SAFETY_ENFORCE=True):
+            self._drain()
+
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.ERROR)
+        self.assertEqual(turn.error, "empty_response")
+        help_row = AppChatMessage.objects.get(tenant=self.tenant, client_msg_id="crisis-help-crisis-empty")
+        self.assertEqual(help_row.reply_text, crisis_block(country="US", add_global=False, language="en"))
+
+    def test_post_crisis_help_is_idempotent(self):
+        from apps.router.crisis_resources import post_crisis_help
+
+        _turn, row = self._turn("crisis-idem", "i want to die")
+        row.payload = {**(row.payload or {}), "safety_crisis": True}
+        row.save(update_fields=["payload"])
+
+        first = post_crisis_help(self.tenant, [row])
+        second = post_crisis_help(self.tenant, [row])
+
+        self.assertEqual(first, "crisis-help-crisis-idem")
+        self.assertEqual(second, "crisis-help-crisis-idem")
+        self.assertEqual(
+            AppChatMessage.objects.filter(
+                tenant=self.tenant,
+                client_msg_id="crisis-help-crisis-idem",
+            ).count(),
+            1,
+        )
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_crisis_help_failure_never_breaks_the_turn(self, create, mock_post, _push):
+        create.return_value = _guard(["none"], crisis=True)
+        mock_post.return_value = _ok_chat_response("hello")
+        turn, _row = self._turn("crisis-fails", "i want to die")
+
+        with (
+            patch(
+                "apps.router.crisis_resources.crisis_block_for",
+                side_effect=RuntimeError("boom"),
+            ),
+            override_settings(CHAT_SAFETY_ENFORCE=True),
+            self.assertLogs("apps.router.pending_queue", "ERROR") as logs,
+        ):
+            self._drain()
+
+        turn.refresh_from_db()
+        self.assertEqual(turn.reply_text, "hello")
+        self.assertFalse(
+            AppChatMessage.objects.filter(
+                tenant=self.tenant,
+                client_msg_id__startswith="crisis-help-",
+            ).exists()
+        )
+        self.assertTrue(
+            any("chat_safety_crisis_help_failed error=RuntimeError" in line for line in logs.output),
+            logs.output,
+        )
 
     # --- fail open / skipped -------------------------------------------------
 

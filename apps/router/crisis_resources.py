@@ -179,3 +179,61 @@ def crisis_block_for(tenant, rows) -> str:
         add_global,
     )
     return crisis_block(country=country, add_global=add_global, language=lang)
+
+
+def post_crisis_help(tenant, rows) -> str | None:
+    """Persist the crisis help as its own assistant-only app message.
+
+    The help must not wait on the model: this is called from the drain the
+    moment the inbound check flags a crisis, before the container is called.
+    An empty ``user_text`` plus a READY ``reply_text`` is the native shape for
+    a control-plane-authored assistant delivery (see
+    ``create_delivered_app_assistant_message``). Idempotent on the crisis
+    row's ``client_msg_id``. Never pushes: the lock screen must not show it.
+    """
+    block = crisis_block_for(tenant, rows)
+    if not block:
+        return None
+
+    crisis_row = next(
+        (row for row in reversed(rows) if (row.payload or {}).get("safety_crisis")),
+        None,
+    )
+    if crisis_row is None:
+        return None
+    source_id = (crisis_row.payload or {}).get("client_msg_id")
+    if not source_id:
+        return None
+    help_id = f"crisis-help-{source_id}"
+    thread_id = rows[0].channel_user_id
+
+    # Encryption may reach the key broker on a cold cache; compute the sidecar
+    # before opening the transaction (no network inside ``atomic``).
+    from apps.router import enc_columns
+    from apps.router.chat_views import _encrypt_chat_value
+
+    user_text_enc = _encrypt_chat_value(tenant, enc_columns.APP_CHAT_MESSAGE_USER_TEXT, "")
+
+    from django.db import connection, transaction
+    from django.utils import timezone
+
+    from apps.router.models import AppChatMessage
+
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('app.tenant_id', %s, true)", [str(tenant.id)])
+        AppChatMessage.objects.get_or_create(
+            tenant=tenant,
+            client_msg_id=help_id,
+            defaults={
+                "user": tenant.user,
+                "thread_id": thread_id,
+                "user_text": "",
+                "user_text_enc": user_text_enc,
+                "reply_text": block,
+                "status": AppChatMessage.Status.READY,
+                "source": AppChatMessage.Source.TENANT,
+                "replied_at": timezone.now(),
+            },
+        )
+    return help_id

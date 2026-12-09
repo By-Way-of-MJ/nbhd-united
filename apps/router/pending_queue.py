@@ -2978,7 +2978,7 @@ def _drain_ios_batch(
     # READY, the representative (last) row carries the localized refusal, and
     # the blocked rows are marked so recaps/digests never replay their text.
     from apps.router.chat_safety import inbound_batch_verdicts, safety_text
-    from apps.router.crisis_resources import crisis_block_for
+    from apps.router.crisis_resources import post_crisis_help
     from apps.router.push_views import notify_app_reply_ready
 
     verdicts = inbound_batch_verdicts(batch, channel="ios")
@@ -2986,6 +2986,11 @@ def _drain_ios_batch(
         if verdict.crisis():
             row.payload = {**(row.payload or {}), "safety_crisis": True}
             save_owned_row(row, update_fields=["payload"])
+
+    try:
+        post_crisis_help(tenant, batch)
+    except Exception as exc:  # help must never break the turn
+        logger.error("chat_safety_crisis_help_failed error=%s", type(exc).__name__)
 
     blocked_flags = [verdict.blocks_inbound() for verdict in verdicts]
     if any(blocked_flags):
@@ -2996,7 +3001,6 @@ def _drain_ios_batch(
             (row.payload or {}).get("client_msg_id") for row, is_blocked in zip(batch, blocked_flags) if is_blocked
         }
         now = timezone.now()
-        crisis_suffix = crisis_block_for(tenant, batch)
         with transaction.atomic():
             if getattr(batch[0], "lease_token", None):
                 from apps.router.side_lane import lock_owned_batch
@@ -3008,9 +3012,7 @@ def _drain_ios_batch(
                     replied_at=now,
                     partial_text="",
                     moderation_blocked=client_id in blocked_ids,
-                    reply_text=(
-                        (f"{refusal}\n\n{crisis_suffix}" if crisis_suffix else refusal) if client_id == rep_id else ""
-                    ),
+                    reply_text=refusal if client_id == rep_id else "",
                 )
         if rep_id:
             _dispatch_push(notify_app_reply_ready, tenant, [rep_id], refusal)
@@ -3299,7 +3301,6 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
         logger.info("chat_reply_character_drawing tenant=%s chars=%d", tenant.id, len(ai_text))
     if ai_text or panels or a2ui:
         from apps.router.chat_safety import reply_verdict
-        from apps.router.crisis_resources import crisis_block_for
 
         safety = reply_verdict(tenant, ai_text, channel="ios")
         if safety.blocks_outbound():
@@ -3315,7 +3316,6 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
         # `_app_rows` / the digest both suppress an assistant row when reply_text
         # is empty, so no duplicate is rendered.
         rep_id = client_ids[-1]
-        crisis_suffix = crisis_block_for(tenant, batch)
         with transaction.atomic():
             if getattr(batch[0], "lease_token", None):
                 from apps.router.side_lane import lock_owned_batch
@@ -3335,8 +3335,6 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
                 artifact_dedup_key=rep_id,
                 safety=safety,
             )
-            if crisis_suffix:
-                text = f"{text}\n\n{crisis_suffix}" if text else crisis_suffix
             # Clear partial_text: the final reply supersedes any pseudo-streamed
             # text-so-far, and the row is leaving 'pending' where the partial is
             # meaningful.
