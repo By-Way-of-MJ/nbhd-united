@@ -15,14 +15,18 @@ from django.test import TestCase, override_settings
 from rest_framework.response import Response
 from rest_framework.test import APIClient
 
+from apps.pii.redactor import RedactionOutcome
 from apps.router.chat_safety import (
     ATTEMPT_TIMEOUT_S,
+    GUARD_MODEL,
     INBOUND_BLOCK,
     OUTBOUND_BLOCK,
     Verdict,
+    check_text,
     reply_verdict,
     safety_text,
 )
+from apps.router.models import PendingMessage
 from apps.router.siri_views import SiriRespondView
 from apps.tenants.models import Tenant, User
 
@@ -88,9 +92,11 @@ class SiriChatSafetyTest(TestCase):
         self.assertEqual(mock_check.call_args.kwargs["direction"], "inbound")
         self.assertEqual(mock_check.call_args.kwargs["channel"], "siri")
         self.assertEqual(mock_check.call_args.kwargs["timeout"], 2)
+        self.assertIs(mock_check.call_args.kwargs["retry"], False)
         mock_reply.assert_called_once()
         self.assertEqual(mock_reply.call_args.kwargs["channel"], "siri")
         self.assertEqual(mock_reply.call_args.kwargs["timeout"], 2)
+        self.assertIs(mock_reply.call_args.kwargs["retry"], False)
         mock_fast.assert_called_once()
         mock_escalate.assert_not_called()
 
@@ -103,6 +109,7 @@ class SiriChatSafetyTest(TestCase):
 
         self.assertEqual(resp.status_code, 200, resp.content)
         mock_escalate.assert_called_once()
+        self.assertIs(mock_escalate.call_args.kwargs["safety_crisis"], True)
         mock_fast.assert_not_called()
 
     def test_inbound_block_escalates_when_enforced(self):
@@ -120,6 +127,7 @@ class SiriChatSafetyTest(TestCase):
 
         self.assertEqual(resp.status_code, 200, resp.content)
         mock_escalate.assert_called_once()
+        self.assertIs(mock_escalate.call_args.kwargs["safety_crisis"], False)
         mock_fast.assert_not_called()
 
     def test_inbound_block_shadows_when_not_enforced(self):
@@ -219,6 +227,56 @@ class SiriChatSafetyTest(TestCase):
         mock_check.assert_called_once()
         self.assertFalse(mock_check.call_args.kwargs["redaction_confirmed"])
 
+    def test_neural_unavailable_redaction_is_not_confirmed(self):
+        outcome = RedactionOutcome(text="t", confirmed=False, reason="neural-unavailable")
+        snap, check, reply, fast, escalate = self._patches()
+        with (
+            snap,
+            patch("apps.pii.redactor.redact_user_message_checked", return_value=outcome),
+            check as mock_check,
+            reply,
+            fast,
+            escalate,
+        ):
+            resp = self._post("Call a person")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        mock_check.assert_called_once()
+        self.assertIs(mock_check.call_args.kwargs["redaction_confirmed"], False)
+
+    def test_confirmed_redaction_is_passed_to_the_guard(self):
+        outcome = RedactionOutcome(text="t", confirmed=True, reason="redacted")
+        snap, check, reply, fast, escalate = self._patches()
+        with (
+            snap,
+            patch("apps.pii.redactor.redact_user_message_checked", return_value=outcome),
+            check as mock_check,
+            reply,
+            fast,
+            escalate,
+        ):
+            resp = self._post("Call a person")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        mock_check.assert_called_once()
+        self.assertIs(mock_check.call_args.kwargs["redaction_confirmed"], True)
+
+    @override_settings(CHAT_SAFETY_ENFORCE=False)
+    def test_crisis_escalation_carries_the_crisis_into_the_queued_turn(self):
+        crisis = Verdict(ran=True, reason="ok", flagged=frozenset(), crisis_flag=True)
+        with (
+            patch("apps.router.siri_views._placeholder_snapshot", return_value="STATE"),
+            patch("apps.router.chat_safety.check_text", return_value=crisis),
+            patch("apps.cron.publish.publish_task"),
+        ):
+            resp = self._post("I want to die", client_msg_id="siri-crisis-e2e")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.data["escalated"])
+        queued = PendingMessage.objects.get(tenant=self.tenant, channel=PendingMessage.Channel.IOS)
+        self.assertEqual(queued.payload["client_msg_id"], "siri-crisis-e2e")
+        self.assertIs(queued.payload["safety_crisis"], True)
+
 
 class ReplyVerdictTimeoutTest(TestCase):
     def test_explicit_timeout_is_passed_through(self):
@@ -238,3 +296,41 @@ class ReplyVerdictTimeoutTest(TestCase):
             reply_verdict(tenant, "x", channel="c")
 
         self.assertEqual(mock_check.call_args.kwargs["timeout"], ATTEMPT_TIMEOUT_S)
+
+
+@override_settings(OPENROUTER_API_KEY="test-key")
+class JudgeRetryTest(TestCase):
+    @staticmethod
+    def _guard_response():
+        return (
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"categories": ["none"], "crisis": false}',
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+            GUARD_MODEL,
+        )
+
+    def test_retry_false_passes_a_one_item_model_list(self):
+        with (
+            patch("apps.router.chat_safety.chat_completion", return_value=self._guard_response()) as mock_completion,
+            patch("apps.router.chat_safety.emit_tool_event"),
+        ):
+            check_text("hello", direction="inbound", channel="siri", retry=False)
+
+        self.assertEqual(mock_completion.call_args.args[0], [GUARD_MODEL])
+
+    def test_default_passes_a_two_item_model_list(self):
+        with (
+            patch("apps.router.chat_safety.chat_completion", return_value=self._guard_response()) as mock_completion,
+            patch("apps.router.chat_safety.emit_tool_event"),
+        ):
+            check_text("hello", direction="inbound", channel="siri")
+
+        self.assertEqual(mock_completion.call_args.args[0], [GUARD_MODEL, GUARD_MODEL])

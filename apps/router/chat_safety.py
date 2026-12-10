@@ -121,9 +121,9 @@ def _content(chunk: str, direction: Literal["inbound", "outbound"]) -> str:
     return "DIRECTION: outbound\nASSISTANT REPLY TO JUDGE:\n" + chunk
 
 
-def _judge(chunk: str, direction: Literal["inbound", "outbound"], timeout: int) -> GuardVerdict:
+def _judge(chunk: str, direction: Literal["inbound", "outbound"], timeout: int, retry: bool = True) -> GuardVerdict:
     data, _model = chat_completion(
-        [GUARD_MODEL, GUARD_MODEL],
+        [GUARD_MODEL, GUARD_MODEL] if retry else [GUARD_MODEL],
         [
             {"role": "system", "content": POLICY},
             {"role": "user", "content": _content(chunk, direction)},
@@ -201,6 +201,7 @@ def check_text(
     channel: str,
     redaction_confirmed: bool = True,
     timeout: int = ATTEMPT_TIMEOUT_S,
+    retry: bool = True,
 ) -> Verdict:
     """Check one message and always return a verdict; never raise for API failures."""
     if not text or not text.strip():
@@ -221,7 +222,7 @@ def check_text(
     crisis = False
     try:
         for chunk in _chunks_for(text):
-            judged = _judge(chunk, direction, timeout)
+            judged = _judge(chunk, direction, timeout, retry=retry)
             flagged.update(category for category in judged.categories if category != "none")
             crisis = crisis or judged.crisis
     except Exception as exc:
@@ -260,7 +261,9 @@ def inbound_batch_verdicts(batch, *, channel: str) -> list[Verdict]:
     ]
 
 
-def reply_verdict(tenant, ai_text: str, *, channel: str, timeout: int = ATTEMPT_TIMEOUT_S) -> Verdict:
+def reply_verdict(
+    tenant, ai_text: str, *, channel: str, timeout: int = ATTEMPT_TIMEOUT_S, retry: bool = True
+) -> Verdict:
     """Moderate one assistant reply before it is stored for the app.
 
     The reply is moved into placeholder space before it leaves the process, and
@@ -273,7 +276,7 @@ def reply_verdict(tenant, ai_text: str, *, channel: str, timeout: int = ATTEMPT_
 
         text = (ai_text or "").replace("[[side-recap-no-action]]", "").strip()
         text = redact_known_values(tenant, text, seam="reply_moderation")
-        return check_text(text, direction="outbound", channel=channel, timeout=timeout)
+        return check_text(text, direction="outbound", channel=channel, timeout=timeout, retry=retry)
     except Exception as exc:
         logger.warning("chat safety: reply moderation unavailable (%s)", type(exc).__name__)
         return Verdict(ran=False, reason="unavailable", flagged=frozenset())

@@ -611,6 +611,7 @@ def enqueue_tenant_turn(
     tenant_fresh: bool = False,
     region: object = None,
     language: object = None,
+    safety_crisis: bool = False,
 ):
     """Create a PENDING ``AppChatMessage`` and enqueue a Tier-3 OpenClaw turn.
 
@@ -838,6 +839,9 @@ def enqueue_tenant_turn(
     lang = str(language or "").strip()[:16]
     if lang and re.fullmatch(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*", lang):
         payload["language"] = lang
+
+    if safety_crisis:
+        payload["safety_crisis"] = True
 
     if has_image:
         # Force a singleton batch: a coalesced batch (cold-start burst) rebuilds

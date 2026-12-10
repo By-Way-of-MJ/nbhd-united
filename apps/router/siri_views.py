@@ -144,7 +144,7 @@ def _placeholder_intent_checked(tenant, intent: str, ingress=None) -> tuple[str,
         logger.warning("siri respond: intent redaction failed; using known-values guard", exc_info=True)
     else:
         if outcome.reason != "redaction-error":
-            return outcome.text, True
+            return outcome.text, bool(outcome.confirmed)
         logger.warning("siri respond: intent redaction unconfirmed; using known-values guard")
 
     return redact_known_values(tenant, intent, seam="siri_intent"), False
@@ -261,15 +261,16 @@ class SiriRespondView(APIView):
             channel="siri",
             redaction_confirmed=intent_confirmed,
             timeout=_SIRI_GUARD_TIMEOUT_S,
+            retry=False,
         )
         if inbound.crisis() or inbound.blocks_inbound():
             # The full path already gives crisis help and refusals; never answer these fast.
             logger.info("chat_safety_siri_escalate reason=%s", "crisis" if inbound.crisis() else "blocked")
-            return self._escalate(request, tenant, intent)
+            return self._escalate(request, tenant, intent, safety_crisis=inbound.crisis())
 
         answer = self._fast_answer(tenant, model_intent, snapshot)
         if answer is not None:
-            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S)
+            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S, retry=False)
             if safety.blocks_outbound():
                 blocked = safety_text("reply_blocked", getattr(request.user, "language", None))
                 return _no_store(Response({"answered": True, "escalated": False, "text": blocked}))
@@ -352,7 +353,7 @@ class SiriRespondView(APIView):
         existing.tenant = tenant
         return cls._escalated(existing)
 
-    def _escalate(self, request, tenant, intent: str) -> Response:
+    def _escalate(self, request, tenant, intent: str, *, safety_crisis: bool = False) -> Response:
         client_msg_id = str(request.data.get("client_msg_id") or "").strip() or uuid.uuid4().hex
         if len(client_msg_id) > 64:
             return Response({"error": "invalid_client_msg_id"}, status=status.HTTP_400_BAD_REQUEST)
@@ -364,5 +365,6 @@ class SiriRespondView(APIView):
             thread=thread,
             client_msg_id=client_msg_id,
             ingress_origin="siri",
+            safety_crisis=safety_crisis,
         )
         return self._escalated(turn)

@@ -300,6 +300,25 @@ class InboundModerationTest(TestCase):
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
+    def test_queued_crisis_flag_posts_help_when_the_guard_is_unavailable(self, create, mock_post, _push):
+        create.side_effect = RuntimeError("moderation down")
+        mock_post.return_value = _ok_chat_response("ok")
+        _turn, row = self._turn("queued-crisis", "i want to die")
+        self.assertIs(row.payload["redaction_confirmed"], True)
+        row.payload = {**(row.payload or {}), "safety_crisis": True}
+        row.save(update_fields=["payload"])
+
+        with override_settings(CHAT_SAFETY_ENFORCE=False):
+            self._drain()
+
+        mock_post.assert_called_once()
+        help_row = AppChatMessage.objects.get(tenant=self.tenant, client_msg_id="crisis-help-queued-crisis")
+        self.assertEqual(help_row.user_text, "")
+        self.assertEqual(help_row.status, AppChatMessage.Status.READY)
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
     def test_crisis_help_survives_an_empty_model_reply(self, create, mock_post, _push):
         create.return_value = _guard(["none"], crisis=True)
         mock_post.return_value = _ok_chat_response("")
