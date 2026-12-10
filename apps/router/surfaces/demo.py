@@ -357,6 +357,7 @@ def post_demo_surface(tenant_id: str, scenario: str, mission_id: str | None = No
         message_text=message_text,
         job_name=JOB_NAME,
         a2ui=[envelope],
+        safety_check=False,
     )
     if row is None:
         return {"status": "error"}

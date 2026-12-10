@@ -79,4 +79,5 @@ def seed_first_session_welcome(tenant):
         message_text=message_text,
         job_name=FIRST_SESSION_WELCOME_JOB_NAME,
         quick_replies=FIRST_SESSION_WELCOME_QUICK_REPLIES,
+        safety_check=False,
     )

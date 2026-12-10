@@ -20,6 +20,7 @@ from apps.router.chat_views import (
     ChatThreadSetMainView,
     TranscriptionVocabView,
 )
+from apps.router.report_views import AssistantReportView
 from apps.router.talk_route_views import TalkRouteView
 
 urlpatterns = [
@@ -28,6 +29,7 @@ urlpatterns = [
     path("prewarm/", ChatPrewarmView.as_view(), name="chat-prewarm"),
     path("readiness/", ChatReadinessView.as_view(), name="chat-readiness"),
     path("messages/", ChatMessageView.as_view(), name="chat-message-create"),
+    path("report/", AssistantReportView.as_view(), name="chat-report"),
     path("read/", ChatReadView.as_view(), name="chat-read"),
     path("context/", ChatContextView.as_view(), name="chat-context"),
     path("turns/", ChatLocalTurnView.as_view(), name="chat-local-turn"),
