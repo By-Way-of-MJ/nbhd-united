@@ -56,6 +56,11 @@ _MAX_ASK_CHARS = 1000
 # the prompt (and latency) tight for a sub-5s spoken turn.
 _SIRI_CONTEXT_CHARS = 4000
 
+# Bound on the chat-safety guard for a spoken turn. Siri's fast path is
+# latency-sensitive, so a slow/unavailable guard fails open rather than stalling
+# the answer.
+_SIRI_GUARD_TIMEOUT_S = 2
+
 # The fast model returns EXACTLY this sentinel when it cannot answer from the
 # snapshot and the ask needs the full agent. A sentinel (not brittle JSON
 # parsing) keeps the contract robust across small models.
@@ -124,8 +129,12 @@ def _placeholder_snapshot(tenant, *, max_chars: int) -> str:
     )
 
 
-def _placeholder_intent(tenant, intent: str, ingress=None) -> str:
-    """Redact a spoken ask for model egress, with a deterministic fallback."""
+def _placeholder_intent_checked(tenant, intent: str, ingress=None) -> tuple[str, bool]:
+    """Redact a spoken ask for model egress, with a deterministic fallback.
+
+    The second value is whether redaction was confirmed. ``False`` (either fallback
+    branch) means the text must never be sent to the safety guard.
+    """
     from apps.pii.egress import redact_known_values
     from apps.pii.redactor import redact_user_message_checked
 
@@ -135,10 +144,15 @@ def _placeholder_intent(tenant, intent: str, ingress=None) -> str:
         logger.warning("siri respond: intent redaction failed; using known-values guard", exc_info=True)
     else:
         if outcome.reason != "redaction-error":
-            return outcome.text
+            return outcome.text, True
         logger.warning("siri respond: intent redaction unconfirmed; using known-values guard")
 
-    return redact_known_values(tenant, intent, seam="siri_intent")
+    return redact_known_values(tenant, intent, seam="siri_intent"), False
+
+
+def _placeholder_intent(tenant, intent: str, ingress=None) -> str:
+    """Redact a spoken ask for model egress, with a deterministic fallback."""
+    return _placeholder_intent_checked(tenant, intent, ingress=ingress)[0]
 
 
 class SiriQuickStatusView(APIView):
@@ -237,10 +251,29 @@ class SiriRespondView(APIView):
 
         ingress = PiiIngress(channel="siri", provider_event_id=None, occurred_at=timezone.now())
         snapshot = _placeholder_snapshot(tenant, max_chars=_SIRI_CONTEXT_CHARS)
-        model_intent = _placeholder_intent(tenant, intent, ingress=ingress)
+        model_intent, intent_confirmed = _placeholder_intent_checked(tenant, intent, ingress=ingress)
+
+        from apps.router.chat_safety import check_text, reply_verdict, safety_text
+
+        inbound = check_text(
+            model_intent,
+            direction="inbound",
+            channel="siri",
+            redaction_confirmed=intent_confirmed,
+            timeout=_SIRI_GUARD_TIMEOUT_S,
+        )
+        if inbound.crisis() or inbound.blocks_inbound():
+            # The full path already gives crisis help and refusals; never answer these fast.
+            logger.info("chat_safety_siri_escalate reason=%s", "crisis" if inbound.crisis() else "blocked")
+            return self._escalate(request, tenant, intent)
 
         answer = self._fast_answer(tenant, model_intent, snapshot)
         if answer is not None:
+            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S)
+            if safety.blocks_outbound():
+                blocked = safety_text("reply_blocked", getattr(request.user, "language", None))
+                return _no_store(Response({"answered": True, "escalated": False, "text": blocked}))
+
             from apps.pii.redactor import rehydrate_for_tenant
 
             owner_answer = rehydrate_for_tenant(tenant, answer)

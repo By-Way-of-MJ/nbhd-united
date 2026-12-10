@@ -260,7 +260,7 @@ def inbound_batch_verdicts(batch, *, channel: str) -> list[Verdict]:
     ]
 
 
-def reply_verdict(tenant, ai_text: str, *, channel: str) -> Verdict:
+def reply_verdict(tenant, ai_text: str, *, channel: str, timeout: int = ATTEMPT_TIMEOUT_S) -> Verdict:
     """Moderate one assistant reply before it is stored for the app.
 
     The reply is moved into placeholder space before it leaves the process, and
@@ -273,7 +273,7 @@ def reply_verdict(tenant, ai_text: str, *, channel: str) -> Verdict:
 
         text = (ai_text or "").replace("[[side-recap-no-action]]", "").strip()
         text = redact_known_values(tenant, text, seam="reply_moderation")
-        return check_text(text, direction="outbound", channel=channel)
+        return check_text(text, direction="outbound", channel=channel, timeout=timeout)
     except Exception as exc:
         logger.warning("chat safety: reply moderation unavailable (%s)", type(exc).__name__)
         return Verdict(ran=False, reason="unavailable", flagged=frozenset())
