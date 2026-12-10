@@ -103,6 +103,27 @@ def parse_markdown_items(text: str) -> list[str]:
     return items if len(items) >= 2 else []
 
 
+_PROACTIVE_CONTENT_KEYS = ("panels", "a2ui", "quick_replies", "journal_link")
+
+
+def apply_proactive_safety(tenant, message_text: str, content: dict) -> tuple[str, dict]:
+    """Run the chat safety guard on an app-channel proactive message.
+
+    Makes a network call: never call it inside ``transaction.atomic()``.
+    Returns ``(message_text, content)``; on an enforced block the text is the
+    localized ``reply_blocked`` line and every content key is set to None, so the
+    flagged copy cannot leak into panels, surfaces, buttons or links. Fails open.
+    """
+    from apps.router.chat_safety import reply_verdict, safety_text
+
+    safety = reply_verdict(tenant, message_text, channel="app_proactive")
+    if not safety.blocks_outbound():
+        return message_text, content
+    logger.info("chat_safety_proactive_blocked")
+    blocked = safety_text("reply_blocked", getattr(getattr(tenant, "user", None), "language", None))
+    return blocked, {**content, **{key: None for key in _PROACTIVE_CONTENT_KEYS}}
+
+
 def record_proactive_outbound(
     *,
     tenant,
@@ -138,7 +159,7 @@ def record_proactive_outbound(
     Paused, closing, and deleted tenants get no row (eval-sink tenants are
     exempt: their rows are internal evidence).
 
-    safety_check=False only for fixed, server-authored text (no model output).
+    safety_check=False only for fixed, server-authored text, or when the caller already ran apply_proactive_safety outside its transaction.
     """
     if tenant.status in _NO_PROACTIVE_STATUSES and not getattr(tenant, "is_eval_sink", False):
         logger.info(
@@ -154,21 +175,15 @@ def record_proactive_outbound(
 
         message_text = redact_known_values(tenant, message_text, seam="proactive_outbound_storage")
         if channel == ProactiveOutbound.Channel.APP and safety_check:
-            from apps.router.chat_safety import reply_verdict, safety_text
-
-            safety = reply_verdict(tenant, message_text, channel="app_proactive")
-            if safety.blocks_outbound():
-                # Replace before panels, artifacts, buttons or links are built, so the
-                # flagged copy cannot leak into any of them (same rule as app replies).
-                message_text = safety_text(
-                    "reply_blocked",
-                    getattr(getattr(tenant, "user", None), "language", None),
-                )
-                panels = None
-                a2ui = None
-                quick_replies = None
-                journal_link = None
-                logger.info("chat_safety_proactive_blocked job=%s", "set" if job_name else "empty")
+            message_text, checked = apply_proactive_safety(
+                tenant,
+                message_text,
+                {"panels": panels, "a2ui": a2ui, "quick_replies": quick_replies, "journal_link": journal_link},
+            )
+            panels = checked["panels"]
+            a2ui = checked["a2ui"]
+            quick_replies = checked["quick_replies"]
+            journal_link = checked["journal_link"]
         from apps.router.panels import prepare_panels
 
         panels = prepare_panels(tenant, panels, tool=True)
