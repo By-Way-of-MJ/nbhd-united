@@ -117,6 +117,7 @@ def record_proactive_outbound(
     artifact_dedup_key: str | None = None,
     thread_id=None,
     defer_push: bool = False,
+    safety_check: bool = True,
 ) -> ProactiveOutbound | None:
     """Persist a row describing one proactive delivery or eval evidence event.
 
@@ -136,6 +137,8 @@ def record_proactive_outbound(
 
     Paused, closing, and deleted tenants get no row (eval-sink tenants are
     exempt: their rows are internal evidence).
+
+    safety_check=False only for fixed, server-authored text (no model output).
     """
     if tenant.status in _NO_PROACTIVE_STATUSES and not getattr(tenant, "is_eval_sink", False):
         logger.info(
@@ -150,6 +153,22 @@ def record_proactive_outbound(
         from apps.pii.egress import redact_known_values
 
         message_text = redact_known_values(tenant, message_text, seam="proactive_outbound_storage")
+        if channel == ProactiveOutbound.Channel.APP and safety_check:
+            from apps.router.chat_safety import reply_verdict, safety_text
+
+            safety = reply_verdict(tenant, message_text, channel="app_proactive")
+            if safety.blocks_outbound():
+                # Replace before panels, artifacts, buttons or links are built, so the
+                # flagged copy cannot leak into any of them (same rule as app replies).
+                message_text = safety_text(
+                    "reply_blocked",
+                    getattr(getattr(tenant, "user", None), "language", None),
+                )
+                panels = None
+                a2ui = None
+                quick_replies = None
+                journal_link = None
+                logger.info("chat_safety_proactive_blocked job=%s", "set" if job_name else "empty")
         from apps.router.panels import prepare_panels
 
         panels = prepare_panels(tenant, panels, tool=True)
