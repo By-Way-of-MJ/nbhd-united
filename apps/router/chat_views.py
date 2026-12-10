@@ -21,6 +21,7 @@ here — pointing them at the shared main thread is a follow-up PR.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import timedelta
 
@@ -608,6 +609,8 @@ def enqueue_tenant_turn(
     ingress_origin: str = "ios",
     idempotency_prechecked: bool = False,
     tenant_fresh: bool = False,
+    region: object = None,
+    language: object = None,
 ):
     """Create a PENDING ``AppChatMessage`` and enqueue a Tier-3 OpenClaw turn.
 
@@ -826,6 +829,16 @@ def enqueue_tenant_turn(
         # text rather than risk sending raw values to the moderation API.
         "redaction_confirmed": bool(redaction.confirmed),
     }
+
+    from apps.router.crisis_resources import clean_region
+
+    clean = clean_region(region)
+    if clean:
+        payload["region"] = clean
+    lang = str(language or "").strip()[:16]
+    if lang and re.fullmatch(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*", lang):
+        payload["language"] = lang
+
     if has_image:
         # Force a singleton batch: a coalesced batch (cold-start burst) rebuilds
         # content from row.user_text, which carries no [Photo attached] marker —
@@ -1168,6 +1181,8 @@ class ChatMessageView(APIView):
             idempotency_prechecked=True,
             # request.user.tenant was loaded by auth in this request.
             tenant_fresh=True,
+            region=request.data.get("region"),
+            language=request.data.get("language"),
         )
         http = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return Response(_serialize_message(turn), status=http)
