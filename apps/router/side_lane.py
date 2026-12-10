@@ -276,6 +276,7 @@ def _exchanges(tenant, rows, *, handoff=False):
         f"user: {_excerpt(tenant, row.user_text, None if handoff else 400, required=handoff)}\n"
         f"you: {_excerpt(tenant, row.reply_text, 400)}"
         for row in rows
+        if not getattr(row, "moderation_blocked", False)
     )
 
 
@@ -380,7 +381,7 @@ def store_handoff_reply(tenant, batch, ai_text, *, user_text_enc=_UNPREPARED_ENC
     visible, _ = extract_panels(visible)
     visible, _ = extract_card(visible)
     safety = None
-    if visible:
+    if visible and not terminal_notice:
         from apps.router.chat_safety import reply_verdict
 
         safety = reply_verdict(tenant, visible, channel="ios_side")

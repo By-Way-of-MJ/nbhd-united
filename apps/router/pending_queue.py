@@ -299,6 +299,11 @@ def _prepare_pending_transcript(
     include_assistant: bool,
 ) -> _PreparedPendingTranscript | None:
     """Confirm and encrypt a queue turn before its durable write transaction."""
+    # A blocked inbound turn was refused before the model, so its text must
+    # never enter the recall ledger, regardless of which terminal branch the
+    # caller takes.
+    if outcome.reason == "moderation_blocked":
+        return None
     if not getattr(tenant, "recall_capture_enabled", False) or not batch or batch[0].payload.get("side_handoff"):
         return None
 
@@ -3174,10 +3179,11 @@ def _drain_ios_batch(
     ai_text = _extract_ai_response(result)
     from apps.router.side_lane import store_handoff_reply
 
+    reply_verdicts: list = []
     if (batch[0].payload or {}).get("side_handoff"):
         reply_write_ms = store_handoff_reply(tenant, batch, ai_text)
     else:
-        reply_write_ms = _store_ios_turn_reply(tenant, batch, ai_text)
+        reply_write_ms = _store_ios_turn_reply(tenant, batch, ai_text, verdict_out=reply_verdicts)
     # Latency attribution for the app chat path: everything the control plane
     # spends around the model turn. pre_post_ms = drain-task entry → gateway
     # POST (tenant load, claim, proactive/recap reads); post_ms = the model turn;
@@ -3207,13 +3213,22 @@ def _drain_ios_batch(
     # that raised (container down) — a stale digest must never be pushed off a
     # turn that didn't actually happen. Fail-open, off the delivery path.
     _schedule_ios_digest_refresh(tenant)
+    # The recall ledger must hold the text the user actually saw. An enforced
+    # reply block replaced the model output before storage, so mirror that
+    # replacement here instead of encrypting the raw flagged reply.
+    assistant_text = ai_text or ""
+    if reply_verdicts and reply_verdicts[0].blocks_outbound():
+        assistant_text = safety_text(
+            "reply_blocked",
+            getattr(getattr(tenant, "user", None), "language", None),
+        )
     return DrainOutcome(
         Disposition.DELIVER,
         DeliveryState.SENT,
         gateway_responded=True,
         delivered_chunks=1,
         total_chunks=1,
-        assistant_text=ai_text or "",
+        assistant_text=assistant_text,
         model_response_ref=_model_response_ref(result),
     )
 
@@ -3265,14 +3280,22 @@ def _dispatch_push(target, *args) -> None:
         logger.warning("ios: push dispatch failed (non-fatal)", exc_info=True)
 
 
-def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: str | None) -> float | None:
+def _store_ios_turn_reply(
+    tenant: Tenant,
+    batch: list[PendingMessage],
+    ai_text: str | None,
+    *,
+    verdict_out: list | None = None,
+) -> float | None:
     """Persist the assistant reply onto the AppChatMessage rows for this
     batch so the polling client can read it. Empty / gateway-error replies
     flip the turn to ``error`` so the client doesn't poll forever.
 
     Returns the milliseconds spent getting a non-empty reply committed (the
     span a polling client waits on), for the drain timing log; ``None`` when no
-    reply row was written."""
+    reply row was written. ``verdict_out``, when given, receives the reply
+    verdict so the drain can record the text the user actually saw without
+    running the guard twice."""
     from apps.router.models import AppChatMessage
     from apps.router.push_views import notify_app_reply_error, notify_app_reply_ready
 
@@ -3303,6 +3326,8 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
         from apps.router.chat_safety import reply_verdict
 
         safety = reply_verdict(tenant, ai_text, channel="ios")
+        if verdict_out is not None:
+            verdict_out.append(safety)
         if safety.blocks_outbound():
             panels = []
             a2ui = []
