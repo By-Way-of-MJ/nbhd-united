@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,17 @@ def resolve_region(
     tzc = tz_country(device_tz) or tz_country(profile_tz)
     if pr and tzc and pr != tzc:
         return (tzc, True)
+    if pr and tzc is None:
+        # A real, non-UTC device/profile zone of an unmapped country means the
+        # payload country may be wrong; keep its resources but add the global line.
+        tz = device_tz or profile_tz
+        if tz and tz != "UTC" and not tz.startswith("Etc/"):
+            try:
+                ZoneInfo(tz)
+            except (ZoneInfoNotFoundError, ValueError):
+                pass
+            else:
+                return (pr, True)
     if pr:
         return (pr, False)
     if tzc:

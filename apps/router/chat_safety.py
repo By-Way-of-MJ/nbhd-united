@@ -248,17 +248,32 @@ def inbound_batch_verdicts(batch, *, channel: str) -> list[Verdict]:
     The queue excerpt is already redacted, and the ingress receipt (carried on
     the payload) is the ONLY proof of that. A row without a confirmed receipt is
     skipped, so raw text never leaves the process. ``check_text`` itself never
-    raises; one verdict per row, in order.
+    raises; one verdict per row, in order. A verdict already stored on the row
+    (by a prior drain attempt) is reused without a network call or telemetry.
     """
-    return [
-        check_text(
-            row.user_text,
-            direction="inbound",
-            channel=channel,
-            redaction_confirmed=bool((row.payload or {}).get("redaction_confirmed", False)),
-        )
-        for row in batch
-    ]
+    verdicts = []
+    for row in batch:
+        payload = row.payload or {}
+        stored = payload.get("safety_verdict")
+        if isinstance(stored, dict):
+            verdicts.append(
+                Verdict(
+                    ran=True,
+                    reason="ok",
+                    flagged=frozenset(stored.get("flagged", [])),
+                    crisis_flag=bool(stored.get("crisis")),
+                )
+            )
+        else:
+            verdicts.append(
+                check_text(
+                    row.user_text,
+                    direction="inbound",
+                    channel=channel,
+                    redaction_confirmed=bool(payload.get("redaction_confirmed", False)),
+                )
+            )
+    return verdicts
 
 
 def reply_verdict(

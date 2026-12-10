@@ -42,7 +42,11 @@ class CrisisResourceTests(SimpleTestCase):
             (("US", "Asia/Tokyo", None), ("JP", True)),
             ((None, "America/Chicago", None), ("US", False)),
             ((None, "", "America/Denver"), ("US", False)),
-            (("fr", "Europe/Paris", None), ("FR", False)),
+            (("fr", "Europe/Paris", None), ("FR", True)),
+            (("US", "Europe/London", None), ("US", True)),
+            (("US", "UTC", None), ("US", False)),
+            (("US", None, None), ("US", False)),
+            (("US", "Etc/GMT+5", None), ("US", False)),
             ((" jp ", None, None), ("JP", False)),
             (("JPN", None, None), (None, False)),
             ((12, None, None), (None, False)),
@@ -95,6 +99,11 @@ class CrisisResourceTests(SimpleTestCase):
         self.assertNotIn("988", fr_en)
         self.assertNotIn("119", fr_en)
         self.assertNotIn("0120", fr_en)
+
+        self.assertEqual(
+            crisis_block(country="FR", add_global=True, language="en"),
+            crisis_block(country="FR", add_global=False, language="en"),
+        )
 
         self.assertIn("地域の緊急通報番号", crisis_block(country=None, add_global=False, language="ja"))
 

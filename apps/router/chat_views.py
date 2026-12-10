@@ -1769,6 +1769,9 @@ class ChatProgressEventView(APIView):
         # NEITHER (preserves the empty-phase 400 for the phase-narration path).
         partial_text, partial_seq = _parse_partial(request.data)
         has_partial = partial_text is not None and partial_seq is not None
+        if has_partial and getattr(settings, "CHAT_SAFETY_ENFORCE", False):
+            # partial text has no safety check; never store it while blocking is on
+            has_partial = False
         if has_partial:
             from apps.pii.egress import redact_known_values
 

@@ -2988,8 +2988,21 @@ def _drain_ios_batch(
 
     verdicts = inbound_batch_verdicts(batch, channel="ios")
     for row, verdict in zip(batch, verdicts):
-        if verdict.crisis():
-            row.payload = {**(row.payload or {}), "safety_crisis": True}
+        payload = {**(row.payload or {})}
+        changed = False
+        if verdict.crisis() and not payload.get("safety_crisis"):
+            payload["safety_crisis"] = True
+            changed = True
+        # Store the verdict once so a RETRY reuses it instead of re-running the
+        # network guard (and double-counting its shadow telemetry).
+        if verdict.ran and "safety_verdict" not in payload:
+            payload["safety_verdict"] = {
+                "flagged": sorted(verdict.flagged),
+                "crisis": verdict.crisis(),
+            }
+            changed = True
+        if changed:
+            row.payload = payload
             save_owned_row(row, update_fields=["payload"])
 
     try:
