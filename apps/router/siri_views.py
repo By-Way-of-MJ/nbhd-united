@@ -56,9 +56,9 @@ _MAX_ASK_CHARS = 1000
 # the prompt (and latency) tight for a sub-5s spoken turn.
 _SIRI_CONTEXT_CHARS = 4000
 
-# Bound on the chat-safety guard for a spoken turn. Siri's fast path is
-# latency-sensitive, so a slow/unavailable guard fails open rather than stalling
-# the answer.
+# Bound on the chat-safety guard for a spoken turn. The guard tries twice (a 429
+# is common and fast), so the worst case is about 2 x 2 s per direction. Siri's
+# fast path is latency-sensitive, but safety wins: a skipped check fails open.
 _SIRI_GUARD_TIMEOUT_S = 2
 
 # The fast model returns EXACTLY this sentinel when it cannot answer from the
@@ -261,7 +261,6 @@ class SiriRespondView(APIView):
             channel="siri",
             redaction_confirmed=intent_confirmed,
             timeout=_SIRI_GUARD_TIMEOUT_S,
-            retry=False,
         )
         if inbound.crisis() or inbound.blocks_inbound():
             # The full path already gives crisis help and refusals; never answer these fast.
@@ -270,7 +269,7 @@ class SiriRespondView(APIView):
 
         answer = self._fast_answer(tenant, model_intent, snapshot)
         if answer is not None:
-            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S, retry=False)
+            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S)
             if safety.blocks_outbound():
                 blocked = safety_text("reply_blocked", getattr(request.user, "language", None))
                 return _no_store(Response({"answered": True, "escalated": False, "text": blocked}))

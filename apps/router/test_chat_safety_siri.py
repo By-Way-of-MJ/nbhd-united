@@ -92,11 +92,11 @@ class SiriChatSafetyTest(TestCase):
         self.assertEqual(mock_check.call_args.kwargs["direction"], "inbound")
         self.assertEqual(mock_check.call_args.kwargs["channel"], "siri")
         self.assertEqual(mock_check.call_args.kwargs["timeout"], 2)
-        self.assertIs(mock_check.call_args.kwargs["retry"], False)
+        self.assertNotIn("retry", mock_check.call_args.kwargs)
         mock_reply.assert_called_once()
         self.assertEqual(mock_reply.call_args.kwargs["channel"], "siri")
         self.assertEqual(mock_reply.call_args.kwargs["timeout"], 2)
-        self.assertIs(mock_reply.call_args.kwargs["retry"], False)
+        self.assertNotIn("retry", mock_reply.call_args.kwargs)
         mock_fast.assert_called_once()
         mock_escalate.assert_not_called()
 
