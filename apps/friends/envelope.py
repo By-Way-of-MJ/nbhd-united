@@ -27,7 +27,7 @@ from django.db.models.signals import post_delete, post_save
 from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.models import Tenant
 
-from . import access
+from . import access, services
 from .models import (
     AbsorbedItem,
     CircleMembership,
@@ -71,11 +71,9 @@ def render_neighborhood(tenant: Tenant) -> str:
             h for h in NeighborProfile.objects.filter(tenant_id__in=other_ids).values_list("handle", flat=True) if h
         )
         sparks = list(
-            AbsorbedItem.objects.filter(
-                tenant=tenant,
-                purged_at__isnull=True,
-                source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
-            ).order_by("-absorbed_at")[:_MAX_SPARKS]
+            services.visible_absorbed_items(tenant)
+            .filter(source_kind=AbsorbedItem.SourceKind.SHARED_LESSON)
+            .order_by("-absorbed_at")[:_MAX_SPARKS]
         )
         # This renders in a background USER.md push thread (no tenant GUC), so
         # the friend_messages read needs service-role under the FORCE-RLS policy.

@@ -327,4 +327,21 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
             raise NotFound("No such photo.")
         report.photo_profile = profile
     report.save()
+    # A report must tombstone the reporter's ledger rows for the same source, so
+    # every AbsorbedItem reader agrees with the source-level hide (same intent as
+    # a block's purge). Only this reporter's rows move; the other party's stay.
+    if target_kind == "shared_lesson":
+        AbsorbedItem.objects.filter(
+            tenant=tenant,
+            source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
+            source_id=shared_lesson.id,
+            purged_at__isnull=True,
+        ).update(purged_at=timezone.now())
+    elif target_kind == "friend_message":
+        AbsorbedItem.objects.filter(
+            tenant=tenant,
+            source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
+            source_id=message.public_id,
+            purged_at__isnull=True,
+        ).update(purged_at=timezone.now())
     return {"report_id": str(report.id), "hidden": is_content}

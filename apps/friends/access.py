@@ -259,6 +259,7 @@ def direct_thread_state(viewer_tenant) -> dict:
             thread=OuterRef("thread"), deleted_at__isnull=True, seq__gt=OuterRef("last_read_seq")
         )
         .exclude(sender_tenant_id=viewer_id)
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
         .values("pk")
     )
     memberships = (
@@ -1583,11 +1584,6 @@ def project_notes_visible(goal, viewer):
             reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
         ).values("project_note_id")
     )
-
-
-def project_notes(goal):
-    """Deprecated alias of project_notes_all (unfiltered; write/existence checks only)."""
-    return project_notes_all(goal)
 
 
 def project_note_report_target(tenant, note_id):

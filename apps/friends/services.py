@@ -1479,13 +1479,14 @@ def _absorbed_group_key(tenant_id, source_kind, from_tenant_id, circle_id) -> st
     return f"{source_kind}-{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
 
 
-def list_absorbed(tenant) -> list[dict]:
-    """The transparency ledger — what the assistant absorbed (un-purged).
+def visible_absorbed_items(tenant):
+    """Un-purged ``AbsorbedItem`` rows for ``tenant``, minus reported sources.
 
-    Sources the viewer reported are hidden: a reported spark or chat message must
-    not keep showing its label in the reporter's ledger.
+    A report now tombstones the matching rows, but reports made before that
+    change have no tombstone. Every reader shares this read-time filter so the
+    ledger, the envelope count, and any future reader agree.
     """
-    items = list(
+    return (
         AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True)
         .exclude(
             source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
@@ -1495,8 +1496,16 @@ def list_absorbed(tenant) -> list[dict]:
             source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
             source_id__in=access._reported_message_public_ids(tenant.id),
         )
-        .order_by("-absorbed_at")
     )
+
+
+def list_absorbed(tenant) -> list[dict]:
+    """The transparency ledger — what the assistant absorbed (un-purged).
+
+    Sources the viewer reported are hidden: a reported spark or chat message must
+    not keep showing its label in the reporter's ledger.
+    """
+    items = list(visible_absorbed_items(tenant).order_by("-absorbed_at"))
     handles = dict(
         NeighborProfile.objects.filter(tenant_id__in={i.from_tenant_id for i in items}).values_list(
             "tenant_id", "handle"
@@ -1600,7 +1609,7 @@ def list_threads(tenant) -> list[dict]:
                 "photo_url": access.photo_url(profile),
                 "unread": access.unread_count(thread, membership.last_read_seq, tenant.id),
                 "last_message": (last.text[:80] if last else ""),
-                "last_message_at": thread.last_message_at,
+                "last_message_at": last.created_at if last else None,
                 "muted": membership.muted,
                 "agent_absorb_enabled": membership.agent_absorb_enabled,
             }

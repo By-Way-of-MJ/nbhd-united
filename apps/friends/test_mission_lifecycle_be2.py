@@ -408,13 +408,13 @@ class MissionLifecycleTests(TestCase):
             self.finish()
             return result
 
-        before = access.project_notes(self.goal).count()
+        before = access.project_notes_all(self.goal).count()
         with patch.object(project_notes, "prepare", side_effect=finish_while_preparing):
             response = self.jwt(self.owner).post(
                 self.base + f"steps/{self.step.id}/notes/", {"text": "Too late"}, format="json"
             )
         self.assertEqual((response.status_code, response.json()), (409, FINISHED))
-        self.assertEqual(access.project_notes(self.goal).count(), before)
+        self.assertEqual(access.project_notes_all(self.goal).count(), before)
 
     def test_finish_between_step_acceptance_preparation_and_commit_refuses_private_task(self):
         projects.ask(self.owner, self.owner.user, self.goal.id, self.step.id, [str(self.members[self.member.id].id)])
