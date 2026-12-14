@@ -1574,7 +1574,7 @@ def list_threads(tenant) -> list[dict]:
         thread = membership.thread
         other_id = access._thread_other_party_id(thread, tenant.id)
         profile = NeighborProfile.objects.filter(tenant_id=other_id).first() if other_id else None
-        last = access.latest_message(thread)
+        last = access.latest_visible_message(thread, tenant.id)
         out.append(
             {
                 "thread_id": str(thread.id),
@@ -1633,8 +1633,7 @@ def get_thread_messages(tenant, thread_id, cursor, limit) -> dict:
 
 def mark_thread_read(tenant, thread_id) -> dict:
     thread = access.assert_participant(tenant, thread_id)
-    last = access.latest_message(thread)
-    last_seq = last.seq if last else 0
+    last_seq = access.latest_seq(thread)
     if last_seq:
         FriendThreadMembership.objects.filter(thread=thread, tenant=tenant).update(last_read_seq=last_seq)
     return {"thread_id": str(thread.id), "last_read_seq": last_seq}

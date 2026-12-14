@@ -29,7 +29,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Window
+from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 
@@ -749,22 +749,33 @@ def assert_participant(viewer_tenant, thread_id) -> FriendThread:
     return thread
 
 
-def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id=None) -> list[FriendMessage]:
+def _reported_message_seqs(viewer_id) -> QuerySet:
+    """Message seqs this viewer reported and whose report hides the message."""
+    return ContentReport.objects.filter(
+        reporter_tenant_id=viewer_id, status="hidden", friend_message__isnull=False
+    ).values_list("friend_message_id", flat=True)
+
+
+def visible_messages(thread, viewer_tenant) -> QuerySet[FriendMessage]:
+    """The ONLY reader's view of a thread's live messages: hides messages the
+    viewer reported (reporter-side moderation) and a blocked counterpart's
+    messages (history included, both directions, PR10). The viewer argument is
+    required — a forgotten viewer is a ``TypeError``, never a leak."""
+    viewer_id = _tenant_id(viewer_tenant)
+    qs = FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).exclude(
+        seq__in=_reported_message_seqs(viewer_id)
+    )
+    blocked = blocked_counterpart_ids(viewer_id)
+    if blocked:
+        qs = qs.exclude(sender_tenant_id__in=blocked)
+    return qs
+
+
+def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id) -> list[FriendMessage]:
     """Ascending page of live messages with ``seq > after_seq`` (the caller has
-    already run :func:`assert_participant`). Messages the viewer has reported are
-    hidden (reporter-side moderation)."""
-    qs = FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True, seq__gt=after_seq)
-    if viewer_tenant_id is not None:
-        hidden = ContentReport.objects.filter(
-            reporter_tenant_id=viewer_tenant_id, status="hidden", friend_message__isnull=False
-        ).values_list("friend_message_id", flat=True)
-        qs = qs.exclude(seq__in=hidden)
-        # PR10: quietly hide a blocked counterpart's messages (history included,
-        # both directions). The composer stays open — others still see you.
-        blocked = blocked_counterpart_ids(viewer_tenant_id)
-        if blocked:
-            qs = qs.exclude(sender_tenant_id__in=blocked)
-    return list(qs.order_by("seq")[:limit])
+    already run :func:`assert_participant`). Messages the viewer has reported and
+    a blocked counterpart's messages are hidden."""
+    return list(visible_messages(thread, viewer_tenant_id).filter(seq__gt=after_seq).order_by("seq")[:limit])
 
 
 def get_friend_message_by_public_id(public_id) -> FriendMessage | None:
@@ -849,14 +860,23 @@ def claim_message_notified(message) -> bool:
 
 def unread_count(thread, last_read_seq: int, viewer_tenant_id) -> int:
     return (
-        FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True, seq__gt=last_read_seq)
+        visible_messages(thread, viewer_tenant_id)
+        .filter(seq__gt=last_read_seq)
         .exclude(sender_tenant_id=viewer_tenant_id)
         .count()
     )
 
 
-def latest_message(thread) -> FriendMessage | None:
-    return FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).order_by("-seq").first()
+def latest_visible_message(thread, viewer_tenant) -> FriendMessage | None:
+    return visible_messages(thread, viewer_tenant).order_by("-seq").first()
+
+
+def latest_seq(thread) -> int:
+    """True highest live seq (or 0) — read cursors only, never display."""
+    return (
+        FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).aggregate(max_seq=Max("seq"))["max_seq"]
+        or 0
+    )
 
 
 def _thread_other_party_id(thread, viewer_id):
@@ -882,6 +902,7 @@ def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
+            .exclude(seq__in=_reported_message_seqs(viewer_id))
             .count()
         )
         if count:
@@ -913,6 +934,7 @@ def absorb_pending_chat(viewer_tenant) -> list[dict]:
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
+            .exclude(seq__in=_reported_message_seqs(viewer_id))
             .order_by("seq")[:20]
         )
         if not messages:
@@ -941,6 +963,7 @@ def claim_absorbed_chat(viewer_tenant, entry) -> list[FriendMessage]:
     messages = list(
         FriendMessage.objects.filter(seq__in=[message.seq for message in entry["messages"]], deleted_at__isnull=True)
         .exclude(sender_tenant_id__in=blocked_counterpart_ids(viewer_id) | {viewer_id})
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
         .order_by("seq")
     )
     if not messages:
