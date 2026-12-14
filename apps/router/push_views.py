@@ -121,17 +121,9 @@ class PushRegisterView(APIView):
         # install) atomically — no cross-user delete, no delete+create race.
         # update_or_create absorbs the same-token concurrent retry via the unique
         # constraint (it re-fetches on IntegrityError).
-        # A token's APNs host never changes, so the server's verified label wins.
         DeviceToken.objects.update_or_create(
             token=token,
             defaults={
-                "user": request.user,
-                "tenant": tenant,
-                "bundle_id": bundle_id,
-                "installation_id": installation_id,
-                "revoked_at": None,
-            },
-            create_defaults={
                 "user": request.user,
                 "tenant": tenant,
                 "environment": environment,

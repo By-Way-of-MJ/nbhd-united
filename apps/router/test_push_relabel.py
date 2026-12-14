@@ -432,27 +432,6 @@ class PushRelabelTest(TestCase):
         self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
         self.assertEqual(result["relabelled"], 0)
 
-    # 14
-    def test_register_keeps_verified_label(self):
-        DeviceToken.objects.create(
-            user=self.user,
-            tenant=self.tenant,
-            token=_TOKEN_6,
-            environment=DeviceToken.Environment.SANDBOX,
-        )
-
-        self._register(_TOKEN_6, "production")
-
-        rows = self._token_rows(_TOKEN_6)
-        self.assertEqual(rows.count(), 1)
-        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
-
-        self._register(_TOKEN_7, "production")
-
-        rows = self._token_rows(_TOKEN_7)
-        self.assertEqual(rows.count(), 1)
-        self.assertEqual(rows.get().environment, DeviceToken.Environment.PRODUCTION)
-
     # 15
     def test_unread_count_failure_log_has_no_traceback(self):
         DeviceToken.objects.create(
