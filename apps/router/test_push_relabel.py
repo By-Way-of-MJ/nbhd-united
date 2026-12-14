@@ -1,4 +1,4 @@
-"""Wrong-host APNs token relabelling and fixed-code APNs logs.
+"""Wrong-host APNs token relabelling, honest counts, and fixed-code APNs logs.
 
 A device token is valid on exactly ONE Apple push host. A ``BadDeviceToken``
 answer on the stored host usually means the stored ``environment`` label is
@@ -14,26 +14,32 @@ throwaway P-256 key, so every ``apps.`` function runs for real.
 from __future__ import annotations
 
 import json
-import secrets
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.common import apns
 from apps.common.apns import send_push
 from apps.router.models import DeviceToken
-from apps.router.push_views import _push_to_user_devices
+from apps.router.push_views import _notify_turn, _push_to_user_devices, _send_by_environment, notify_proactive_ready
 from apps.tenants.models import Tenant, User
 
 _RAW = "RAWTEXT-SHOULD-NOT-APPEAR"
+_USERNAME = "relabel-test-user"
+_EMAIL = "relabel-test-user@example.com"
 _TOKEN_1 = "a" * 64
 _TOKEN_2 = "b" * 64
 _TOKEN_3 = "c" * 64
 _TOKEN_4 = "d" * 64
 _TOKEN_5 = "e" * 64
+_TOKEN_6 = "f" * 64
+_TOKEN_7 = "1" * 64
+_TOKEN_8 = "2" * 64
+_TOKEN_9 = "3" * 64
 
 
 class _FakeResponse:
@@ -67,6 +73,9 @@ class _FakeClient:
     def __exit__(self, *exc_info):
         return False
 
+    def close(self):
+        return None
+
     def post(self, path, json=None, headers=None):
         token = path.rsplit("/", 1)[-1]
         self._hub.calls.append((self._sandbox, token))
@@ -82,16 +91,18 @@ class _FakeAPNs:
     def __init__(self, answers: dict):
         self.answers = answers
         self.calls: list[tuple[bool, str]] = []
+        # Hosts for which the fake returns ``None``, exercising the real
+        # ``http2_unavailable`` skip path.
+        self.unavailable: set[bool] = set()
 
     def __call__(self, sandbox: bool):
+        if sandbox in self.unavailable:
+            return None
         return _FakeClient(self, sandbox)
 
 
 def _make_user() -> User:
-    return User.objects.create_user(
-        username=f"relabel_{secrets.token_hex(4)}",
-        email=f"{secrets.token_hex(4)}@example.com",
-    )
+    return User.objects.create_user(username=_USERNAME, email=_EMAIL)
 
 
 def _make_tenant(user: User) -> Tenant:
@@ -149,6 +160,15 @@ class PushRelabelTest(TestCase):
 
     def _token_rows(self, token):
         return DeviceToken.objects.filter(user=self.user, token=token)
+
+    def _register(self, token, environment):
+        resp = self.client.post(
+            "/api/v1/push/register/",
+            {"device_token": token, "environment": environment},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp
 
     # 1
     def test_mislabelled_production_token_is_kept_and_relabelled_to_sandbox(self):
@@ -219,41 +239,6 @@ class PushRelabelTest(TestCase):
         self.assertEqual([sandbox for sandbox, _token in self.fake.calls], [False])
 
     # 5
-    def test_repeated_relabel_and_concurrent_relabel_end_as_one_correct_row(self):
-        self.answers[(False, _TOKEN_5)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
-        self.answers[(True, _TOKEN_5)] = _FakeResponse(200, {"ok": True})
-        DeviceToken.objects.create(
-            user=self.user,
-            tenant=self.tenant,
-            token=_TOKEN_5,
-            environment=DeviceToken.Environment.PRODUCTION,
-        )
-
-        # First run: production is the wrong host → relabel to sandbox.
-        self._push()
-        # Second run: the row now starts on sandbox, which answers 200.
-        self._push()
-
-        rows = self._token_rows(_TOKEN_5)
-        self.assertEqual(rows.count(), 1)
-        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
-        self.assertEqual(self.fake.calls.count((True, _TOKEN_5)), 2)
-
-        # Race: another worker already relabelled the row while this caller holds
-        # a stale snapshot saying "production". The update must affect 0 rows and
-        # must not insert or delete anything.
-        stale_rows = [{"token": _TOKEN_5, "environment": DeviceToken.Environment.PRODUCTION}]
-        DeviceToken.objects.filter(user=self.user, token=_TOKEN_5).update(environment=DeviceToken.Environment.SANDBOX)
-
-        from apps.router.push_views import _send_by_environment
-
-        _send_by_environment(self.user, stale_rows, title="NBHD", body="x")
-
-        rows = self._token_rows(_TOKEN_5)
-        self.assertEqual(rows.count(), 1)
-        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
-
-    # 6
     def test_test_push_view_relabels_instead_of_deleting(self):
         self.answers[(False, _TOKEN_1)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
         self.answers[(True, _TOKEN_1)] = _FakeResponse(200, {"ok": True})
@@ -274,7 +259,7 @@ class PushRelabelTest(TestCase):
         self.assertEqual(set(body), {"sent", "failed", "unregistered"})
         self.assertEqual(body, {"sent": 1, "failed": 0, "unregistered": 0})
 
-    # 7
+    # 6
     def test_logs_carry_fixed_codes_only(self):
         self.answers[(False, _TOKEN_1)] = _FakeResponse(400, {"reason": "PayloadTooLarge", "secret": _RAW})
         self.answers[(False, _TOKEN_2)] = _FakeResponse(400, text=_RAW, json_error=True)
@@ -295,3 +280,243 @@ class PushRelabelTest(TestCase):
         self.assertIn("reason=PayloadTooLarge", output)
         self.assertIn("reason=other", output)
         self.assertIn("transport_error type=RuntimeError", output)
+
+    # 7
+    def test_view_counts_bad_on_both_hosts_once(self):
+        self.answers[(False, _TOKEN_6)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_6)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_6,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 0, "failed": 1, "unregistered": 1})
+        self.assertFalse(self._token_rows(_TOKEN_6).exists())
+
+    # 8
+    def test_view_retry_skip_keeps_row_and_counts_failure(self):
+        self.answers[(False, _TOKEN_7)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.fake.unavailable.add(True)
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_7,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 0, "failed": 1, "unregistered": 0})
+        rows = self._token_rows(_TOKEN_7)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.PRODUCTION)
+
+    # 9
+    def test_retry_transport_error_keeps_row(self):
+        self.answers[(False, _TOKEN_8)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_8)] = RuntimeError(_RAW)
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_8,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 0, "failed": 1, "unregistered": 0})
+        rows = self._token_rows(_TOKEN_8)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.PRODUCTION)
+
+    # 10
+    def test_retry_other_rejection_keeps_row(self):
+        self.answers[(False, _TOKEN_9)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_9)] = _FakeResponse(400, {"reason": "BadTopic"})
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_9,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 0, "failed": 1, "unregistered": 0})
+        rows = self._token_rows(_TOKEN_9)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.PRODUCTION)
+
+    # 11
+    def test_410_on_retry_deletes_row(self):
+        self.answers[(False, _TOKEN_5)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_5)] = _FakeResponse(410, {"reason": "Unregistered"})
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_5,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 0, "failed": 1, "unregistered": 1})
+        self.assertFalse(self._token_rows(_TOKEN_5).exists())
+        self.assertEqual([sandbox for sandbox, _token in self.fake.calls], [False, True])
+
+    # 12
+    def test_two_devices_mixed_relabels_only_wrong_one(self):
+        self.answers[(False, _TOKEN_1)] = _FakeResponse(200, {"ok": True})
+        self.answers[(False, _TOKEN_2)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_2)] = _FakeResponse(200, {"ok": True})
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_1,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_2,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        resp = self.client.post("/api/v1/push/test/", {}, format="json")
+
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json(), {"sent": 2, "failed": 0, "unregistered": 0})
+        self.assertEqual(self._token_rows(_TOKEN_1).get().environment, DeviceToken.Environment.PRODUCTION)
+        self.assertEqual(self._token_rows(_TOKEN_2).get().environment, DeviceToken.Environment.SANDBOX)
+
+    # 13
+    def test_repeated_relabel_and_stale_snapshot_relabel_count_is_zero(self):
+        self.answers[(False, _TOKEN_5)] = _FakeResponse(400, {"reason": "BadDeviceToken"})
+        self.answers[(True, _TOKEN_5)] = _FakeResponse(200, {"ok": True})
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_5,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+
+        # First run: production is the wrong host → relabel to sandbox.
+        self._push()
+        # Second run: the row now starts on sandbox, which answers 200.
+        self._push()
+
+        rows = self._token_rows(_TOKEN_5)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
+        self.assertEqual(self.fake.calls.count((True, _TOKEN_5)), 2)
+
+        # Stale snapshot: another worker already relabelled the row while this
+        # caller still thinks it is production. The conditional update must touch
+        # zero rows, and the return value must report zero relabels — proving
+        # only that this call changed nothing, not that it won a race.
+        stale_rows = [{"token": _TOKEN_5, "environment": DeviceToken.Environment.PRODUCTION}]
+
+        result = _send_by_environment(self.user, stale_rows, title="NBHD", body="x")
+
+        rows = self._token_rows(_TOKEN_5)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
+        self.assertEqual(result["relabelled"], 0)
+
+    # 14
+    def test_register_keeps_verified_label(self):
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_6,
+            environment=DeviceToken.Environment.SANDBOX,
+        )
+
+        self._register(_TOKEN_6, "production")
+
+        rows = self._token_rows(_TOKEN_6)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.SANDBOX)
+
+        self._register(_TOKEN_7, "production")
+
+        rows = self._token_rows(_TOKEN_7)
+        self.assertEqual(rows.count(), 1)
+        self.assertEqual(rows.get().environment, DeviceToken.Environment.PRODUCTION)
+
+    # 15
+    def test_unread_count_failure_log_has_no_traceback(self):
+        DeviceToken.objects.create(
+            user=self.user,
+            tenant=self.tenant,
+            token=_TOKEN_8,
+            environment=DeviceToken.Environment.PRODUCTION,
+        )
+        self.user.chat_last_read_at = timezone.now()
+        self.user.save(update_fields=["chat_last_read_at"])
+
+        with (
+            patch("apps.router.models.AppChatMessage.objects.filter", side_effect=RuntimeError(_RAW)),
+            self.assertLogs("apps.router.push_views", level="WARNING") as logs,
+        ):
+            self._push()
+
+        for record in logs.records:
+            self.assertIsNone(record.exc_info)
+            self.assertNotIn(_RAW, record.getMessage())
+        self.assertIn("push: unread_count_failed type=RuntimeError", "\n".join(logs.output))
+
+    # 16
+    def test_notify_turn_failure_log_has_no_traceback(self):
+        with (
+            patch("apps.router.models.AppChatMessage.objects.filter", side_effect=RuntimeError(_RAW)),
+            self.assertLogs("apps.router.push_views", level="WARNING") as logs,
+        ):
+            _notify_turn(self.tenant, ["client-msg-1"], body="x", content_available=False)
+
+        for record in logs.records:
+            self.assertIsNone(record.exc_info)
+            self.assertNotIn(_RAW, record.getMessage())
+        self.assertIn("push: notify_turn_failed type=RuntimeError", "\n".join(logs.output))
+
+    # 17
+    def test_notify_proactive_failure_log_has_no_traceback(self):
+        with (
+            patch("apps.router.models.ProactiveOutbound.objects.filter", side_effect=RuntimeError(_RAW)),
+            self.assertLogs("apps.router.push_views", level="WARNING") as logs,
+        ):
+            notify_proactive_ready(self.tenant, "proactive-1", "source")
+
+        for record in logs.records:
+            self.assertIsNone(record.exc_info)
+            self.assertNotIn(_RAW, record.getMessage())
+        self.assertIn("push: notify_proactive_failed type=RuntimeError", "\n".join(logs.output))
+
+    # 18
+    def test_jwt_error_log_has_no_traceback(self):
+        with (
+            override_settings(
+                APNS_AUTH_KEY="not-a-key",
+                APNS_KEY_ID="TESTKEY123",
+                APNS_TEAM_ID="TESTTEAM12",
+                APNS_BUNDLE_ID="org.hoodunited.nbhd",
+            ),
+            self.assertLogs("apps.common.apns", level="WARNING") as logs,
+        ):
+            result = send_push([_TOKEN_9], title="t", body="b", sandbox=False)
+
+        self.assertEqual(result["skipped"], "jwt_error")
+        message = "\n".join(logs.output)
+        self.assertIn("jwt_error type=", message)
+        for record in logs.records:
+            self.assertIsNone(record.exc_info)
+            self.assertNotIn(_RAW, record.getMessage())
