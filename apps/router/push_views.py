@@ -121,9 +121,17 @@ class PushRegisterView(APIView):
         # install) atomically — no cross-user delete, no delete+create race.
         # update_or_create absorbs the same-token concurrent retry via the unique
         # constraint (it re-fetches on IntegrityError).
+        # A token's APNs host never changes, so the server's verified label wins.
         DeviceToken.objects.update_or_create(
             token=token,
             defaults={
+                "user": request.user,
+                "tenant": tenant,
+                "bundle_id": bundle_id,
+                "installation_id": installation_id,
+                "revoked_at": None,
+            },
+            create_defaults={
                 "user": request.user,
                 "tenant": tenant,
                 "environment": environment,
@@ -204,16 +212,17 @@ def _send_by_environment(user, rows, **push_kwargs) -> dict:
         if res.get("sent"):
             # Conditional on the stale label: a concurrent relabel wins (0 rows),
             # leaving exactly one row on the correct host.
-            DeviceToken.objects.filter(user=user, token=token).exclude(environment=other).update(environment=other)
+            relabelled += (
+                DeviceToken.objects.filter(user=user, token=token).exclude(environment=other).update(environment=other)
+            )
             sent += res.get("sent", 0)
-            relabelled += 1
         elif (res.get("wrong_env") or []) or (res.get("unregistered") or []):
             # Wrong on both hosts (or stale now): prune, and never retry again.
             stale.append(token)
-            failed += max(res.get("failed", 0) - len(res.get("wrong_env") or []), 0)
+            failed += 1
         else:
             # A transport/other failure proves nothing about the token; keep it.
-            failed += res.get("failed", 0)
+            failed += res.get("failed", 0) or 1
 
     n_pruned = len(stale)
     if stale:
@@ -329,8 +338,8 @@ def _notify_turn(tenant, client_msg_ids, *, body: str, content_available: bool) 
             content_available=content_available,
             extra={"client_msg_id": msg.client_msg_id},
         )
-    except Exception:
-        logger.warning("push: notify turn failed (non-fatal)", exc_info=True)
+    except Exception as exc:
+        logger.warning("push: notify_turn_failed type=%s", type(exc).__name__)
 
 
 def _compute_unread_count(user) -> int | None:
@@ -387,8 +396,8 @@ def _compute_unread_count(user) -> int | None:
             .count()
         )
         return replies + proactive
-    except Exception:
-        logger.warning("push: unread count failed (non-fatal)", exc_info=True)
+    except Exception as exc:
+        logger.warning("push: unread_count_failed type=%s", type(exc).__name__)
         return None
 
 
@@ -531,5 +540,5 @@ def notify_proactive_ready(tenant, proactive_id, body_source: str | None) -> Non
             content_available=True,
             extra={"id": collapse, "source": "cron"},
         )
-    except Exception:
-        logger.warning("push: notify proactive failed (non-fatal)", exc_info=True)
+    except Exception as exc:
+        logger.warning("push: notify_proactive_failed type=%s", type(exc).__name__)
