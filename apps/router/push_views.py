@@ -160,6 +160,69 @@ class PushStatusView(APIView):
         return Response({"registered": registered}, status=status.HTTP_200_OK)
 
 
+def _send_by_environment(user, rows, **push_kwargs) -> dict:
+    """Route rows by stored environment and repair wrong-host tokens once.
+
+    A ``BadDeviceToken`` on the stored host usually means the label is wrong, not
+    that the token is dead: retry that token ONCE on the other host and relabel
+    its row when it lands. A token wrong on both hosts, or a 410 Unregistered, is
+    stale and pruned. The relabel is a conditional update, so a concurrent worker
+    that already fixed the row simply updates zero rows — the end state is always
+    one row with the correct environment.
+    """
+    from apps.common.apns import send_push
+
+    by_env: dict[str, list[str]] = {}
+    for row in rows:
+        by_env.setdefault(row["environment"], []).append(row["token"])
+
+    sent = failed = relabelled = 0
+    stale: list[str] = []
+    wrong_env: list[tuple[str, str]] = []
+
+    for env_name, env_tokens in by_env.items():
+        res = send_push(
+            env_tokens,
+            sandbox=(env_name == DeviceToken.Environment.SANDBOX),
+            **push_kwargs,
+        )
+        misplaced = res.get("wrong_env") or []
+        sent += res.get("sent", 0)
+        # send_push counts a BadDeviceToken as failed; the one retry below decides
+        # the token's real outcome, so it is not a final failure yet.
+        failed += max(res.get("failed", 0) - len(misplaced), 0)
+        stale.extend(res.get("unregistered") or [])
+        wrong_env.extend((env_name, token) for token in misplaced)
+
+    for env_name, token in wrong_env:
+        other = (
+            DeviceToken.Environment.PRODUCTION
+            if env_name == DeviceToken.Environment.SANDBOX
+            else DeviceToken.Environment.SANDBOX
+        )
+        res = send_push([token], sandbox=(other == DeviceToken.Environment.SANDBOX), **push_kwargs)
+        if res.get("sent"):
+            # Conditional on the stale label: a concurrent relabel wins (0 rows),
+            # leaving exactly one row on the correct host.
+            DeviceToken.objects.filter(user=user, token=token).exclude(environment=other).update(environment=other)
+            sent += res.get("sent", 0)
+            relabelled += 1
+        elif (res.get("wrong_env") or []) or (res.get("unregistered") or []):
+            # Wrong on both hosts (or stale now): prune, and never retry again.
+            stale.append(token)
+            failed += max(res.get("failed", 0) - len(res.get("wrong_env") or []), 0)
+        else:
+            # A transport/other failure proves nothing about the token; keep it.
+            failed += res.get("failed", 0)
+
+    n_pruned = len(stale)
+    if stale:
+        DeviceToken.objects.filter(user=user, token__in=stale).delete()
+    if relabelled or n_pruned:
+        logger.info("apns: device fixups relabelled=%d pruned=%d", relabelled, n_pruned)
+    return {"sent": sent, "failed": failed, "unregistered": n_pruned, "relabelled": relabelled}
+
+
 class PushTestView(APIView):
     """POST: send a static, no-PII test push to the CALLER'S OWN device(s).
 
@@ -176,17 +239,17 @@ class PushTestView(APIView):
     * The response carries counts only — never the token or any PII.
     * Rate-limited so it can't be used to hammer APNs or spam a device.
 
-    Routes each device to the APNs host matching its stored ``environment`` and
-    prunes any token APNs reports as unregistered (410), exactly like the
-    reply-ready path, so a stale token self-heals (the app re-registers on next
-    launch).
+    Routes each device to the APNs host matching its stored ``environment``,
+    relabels one whose token is only valid on the other host, and prunes any
+    token APNs reports as unregistered (410), exactly like the reply-ready path,
+    so a stale token self-heals (the app re-registers on next launch).
     """
 
     permission_classes = [IsAuthenticated]
     throttle_classes = [PushTestMinuteThrottle]
 
     def post(self, request):
-        from apps.common.apns import apns_configured, send_push
+        from apps.common.apns import apns_configured
 
         tenant = getattr(request.user, "tenant", None)
         if suppresses_real_transport(tenant):
@@ -208,29 +271,14 @@ class PushTestView(APIView):
         if not rows:
             return Response({"sent": 0, "failed": 0, "skipped": "no_tokens"}, status=status.HTTP_200_OK)
 
-        # Route each device to the APNs host matching its environment (a sandbox
-        # Debug-build token and a production App Store token can coexist).
-        by_env: dict[str, list[str]] = {}
-        for r in rows:
-            by_env.setdefault(r["environment"], []).append(r["token"])
-
-        sent = failed = 0
-        stale: list[str] = []
-        for env_name, env_tokens in by_env.items():
-            res = send_push(
-                env_tokens,
-                title="NBHD",
-                body="Test push — notifications are working.",  # static; no user data
-                sandbox=(env_name == DeviceToken.Environment.SANDBOX),
-            )
-            sent += res.get("sent", 0)
-            failed += res.get("failed", 0)
-            stale.extend(res.get("unregistered") or [])
-        if stale:
-            DeviceToken.objects.filter(user=request.user, token__in=stale).delete()
-
+        res = _send_by_environment(
+            request.user,
+            rows,
+            title="NBHD",
+            body="Test push — notifications are working.",  # static; no user data
+        )
         return Response(
-            {"sent": sent, "failed": failed, "unregistered": len(stale)},
+            {"sent": res["sent"], "failed": res["failed"], "unregistered": res["unregistered"]},
             status=status.HTTP_200_OK,
         )
 
@@ -370,14 +418,13 @@ def _push_to_user_devices(
     Routes each device to the APNs host matching its stored ``environment`` — a
     sandbox (Debug-build) token and a production (App Store) token can coexist
     for one user, and a token sent to the wrong host fails with BadDeviceToken —
-    and prunes any token APNs reports as unregistered (410) so the table
-    self-heals. Shared by the app-turn (``_notify_turn``) and cron / proactive
-    (``notify_proactive_ready``) push paths so the per-environment fan-out and
-    self-healing live in exactly one place. Installation-targeted callers may
-    disable the legacy all-device fallback when the target is authoritative.
+    relabels a token that only works on the other host, and prunes any token APNs
+    reports as unregistered (410) so the table self-heals. Shared by the app-turn
+    (``_notify_turn``) and cron / proactive (``notify_proactive_ready``) push
+    paths so the per-environment fan-out and self-healing live in exactly one
+    place. Installation-targeted callers may disable the legacy all-device
+    fallback when the target is authoritative.
     """
-    from apps.common.apns import send_push
-
     tenant = getattr(user, "tenant", None)
     if suppresses_real_transport(tenant):
         return {"token_count": 0, "used_fallback": False}
@@ -403,26 +450,17 @@ def _push_to_user_devices(
     # can't clear. Computed once per push, after the has-devices guard.
     badge = _compute_unread_count(user)
 
-    by_env: dict[str, list[str]] = {}
-    for r in rows:
-        by_env.setdefault(r["environment"], []).append(r["token"])
-
-    stale: list[str] = []
-    for env_name, env_tokens in by_env.items():
-        res = send_push(
-            env_tokens,
-            title="NBHD",
-            body=body,
-            sandbox=(env_name == DeviceToken.Environment.SANDBOX),
-            thread_id=thread_id,
-            collapse_id=collapse_id,
-            content_available=content_available,
-            extra=extra,
-            badge=badge,
-        )
-        stale.extend(res.get("unregistered") or [])
-    if stale:
-        DeviceToken.objects.filter(user=user, token__in=stale).delete()
+    _send_by_environment(
+        user,
+        rows,
+        title="NBHD",
+        body=body,
+        thread_id=thread_id,
+        collapse_id=collapse_id,
+        content_available=content_available,
+        extra=extra,
+        badge=badge,
+    )
     return {"token_count": len(rows), "used_fallback": used_fallback}
 
 
