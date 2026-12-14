@@ -1480,8 +1480,23 @@ def _absorbed_group_key(tenant_id, source_kind, from_tenant_id, circle_id) -> st
 
 
 def list_absorbed(tenant) -> list[dict]:
-    """The transparency ledger — what the assistant absorbed (un-purged)."""
-    items = list(AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True).order_by("-absorbed_at"))
+    """The transparency ledger — what the assistant absorbed (un-purged).
+
+    Sources the viewer reported are hidden: a reported spark or chat message must
+    not keep showing its label in the reporter's ledger.
+    """
+    items = list(
+        AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True)
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
+            source_id__in=access._reported_shared_lesson_ids(tenant.id),
+        )
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
+            source_id__in=access._reported_message_public_ids(tenant.id),
+        )
+        .order_by("-absorbed_at")
+    )
     handles = dict(
         NeighborProfile.objects.filter(tenant_id__in={i.from_tenant_id for i in items}).values_list(
             "tenant_id", "handle"
@@ -1898,7 +1913,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
     ]
 
 
-def _mission_learning_updates(mission, *, viewer=None):
+def _mission_learning_updates(mission, *, viewer):
     """Newest 50 written updates, resolving live note metadata in bounded batches."""
 
     def payload_id(update, key):
@@ -1922,7 +1937,7 @@ def _mission_learning_updates(mission, *, viewer=None):
         references = {u.id: (payload_id(u, "note_id"), payload_id(u, "step_id")) for u in page if u.kind == "step_note"}
         notes = {
             n["id"]: n
-            for n in access.project_notes(mission, viewer=viewer)
+            for n in access.project_notes_visible(mission, viewer)
             .filter(id__in={note_id for note_id, _ in references.values() if note_id})
             .annotate(photo_count=Count("photos"))
             .values("id", "text", "photo_count")

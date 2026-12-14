@@ -298,7 +298,7 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
         if note is None:
             raise NotFound("No such project note.")
         goal, member = access.lock_project(tenant, note.shared_goal_id, allow_finished=True)
-        note = access.project_notes(goal).filter(id=note.id).first()
+        note = access.project_notes_all(goal).filter(id=note.id).first()
         if note is None:
             raise NotFound("No such project note.")
         if note.author_id == member.id:
