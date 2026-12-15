@@ -249,9 +249,9 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
               <button type="button" onClick={() => onPerson(m)} className={clsx("os-focus flex min-h-[52px] w-full items-center gap-3 border-t border-os-hairline px-1 text-left", rowHoverCls)}>
                 <Initial name={m.is_me ? "You" : m.display_name} hue={m.avatar_hue} size={32} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[0.9375rem] text-os-ink">
-                    {m.is_me ? "You" : m.display_name}
-                    {m.blocked_by_me ? <span className="ml-1.5 rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[0.9375rem] text-os-ink">{m.is_me ? "You" : m.display_name}</span>
+                    {m.blocked_by_me ? <span className="shrink-0 rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
                   </span>
                   <span className="block truncate text-[0.75rem] text-os-faint">{memberRole(m)}</span>
                 </span>

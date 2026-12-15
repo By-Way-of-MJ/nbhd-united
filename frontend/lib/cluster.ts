@@ -86,7 +86,7 @@ export const BLOCKED_TAG = "Blocked";
 
 export function blockedNote(member: Pick<CircleMember, "handle" | "display_name">): string {
   const who = member.handle ? `@${member.handle}` : member.display_name;
-  return `You blocked ${who}. You won’t see their messages here, but they can still read what you post in this group.`;
+  return `You blocked ${who}. You won’t see each other’s messages here, but you’re both still in this group.`;
 }
 
 /** You first, then hosts, then everyone else A–Z. */
