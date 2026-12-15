@@ -82,10 +82,11 @@ export function memberRole(member: Pick<CircleMember, "role">): string {
   return member.role === "admin" ? "Cluster host" : "Cluster member";
 }
 
-export const BLOCKED_TAG = "";
+export const BLOCKED_TAG = "Blocked";
 
-export function blockedNote(_member: Pick<CircleMember, "handle" | "display_name">): string {
-  return "";
+export function blockedNote(member: Pick<CircleMember, "handle" | "display_name">): string {
+  const who = member.handle ? `@${member.handle}` : member.display_name;
+  return `You blocked ${who}. You won’t see their messages here, but they can still read what you post in this group.`;
 }
 
 /** You first, then hosts, then everyone else A–Z. */
@@ -98,8 +99,9 @@ export function sortedMembers<M extends Pick<CircleMember, "is_me" | "role" | "d
  * How a cluster member relates to you. Sharing a cluster is not the same as
  * being neighbors: a direct connection begins when two people choose it.
  */
-export function memberRelation(member: Pick<CircleMember, "is_me" | "handle">, neighbors: Pick<HomeNeighbor, "handle">[]): "me" | "neighbor" | "member" {
+export function memberRelation(member: Pick<CircleMember, "is_me" | "handle" | "blocked_by_me">, neighbors: Pick<HomeNeighbor, "handle">[]): "me" | "neighbor" | "member" | "blocked" {
   if (member.is_me) return "me";
+  if (member.blocked_by_me === true) return "blocked";
   const handle = member.handle?.toLowerCase();
   return handle && neighbors.some((n) => n.handle.toLowerCase() === handle) ? "neighbor" : "member";
 }
