@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { AID_INTENTS, aidIntent, clusterEyebrow, memberRelation, memberRole, messageAuthor, messageDay, messagesByDay, ringPoints, sortedMembers, withReply, withStarter } from "./cluster";
+import { BLOCKED_TAG, blockedNote } from "./cluster";
 
 test("starters: ask, offer, learn — the same three as the iPhone", () => {
   assert.deepEqual(AID_INTENTS.map((i) => i.title), ["Ask for support", "Offer a hand", "Learn together"]);
@@ -71,4 +72,29 @@ test("map: members sit evenly on a ring, the first at the top", () => {
     const ring = ringPoints(n, 0, 0, 100);
     for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) assert.ok(Math.hypot(ring[i].x - ring[j].x, ring[i].y - ring[j].y) > 50);
   }
+});
+
+test("blocked: the tag and note use the approved words", () => {
+  assert.equal(BLOCKED_TAG, "Blocked");
+  assert.equal(
+    blockedNote({ handle: "dogwood", display_name: "Dogwood" }),
+    "You blocked @dogwood. You won’t see their messages here, but they can still read what you post in this group.",
+  );
+  assert.equal(
+    blockedNote({ handle: null, display_name: "Dogwood" }),
+    "You blocked Dogwood. You won’t see their messages here, but they can still read what you post in this group.",
+    "no handle: the display name stands in with no @",
+  );
+});
+
+test("blocked: a person I blocked reads as blocked, not neighbor or member", () => {
+  const neighbors = [{ handle: "Kiho" }];
+  const blockedNeighbor = { is_me: false, handle: "Kiho", blocked_by_me: true };
+  const blockedMember = { is_me: false, handle: "Emi", blocked_by_me: true };
+  const notBlockedNeighbor = { is_me: false, handle: "Kiho", blocked_by_me: false };
+  const olderServerNeighbor = { is_me: false, handle: "Kiho" };
+  assert.equal(memberRelation(blockedNeighbor, neighbors), "blocked", "blocked wins over neighbor");
+  assert.equal(memberRelation(blockedMember, neighbors), "blocked", "a blocked non-neighbor is still blocked");
+  assert.equal(memberRelation(notBlockedNeighbor, neighbors), "neighbor", "blocked_by_me false is not blocked");
+  assert.equal(memberRelation(olderServerNeighbor, neighbors), "neighbor", "older server without the key is not blocked");
 });

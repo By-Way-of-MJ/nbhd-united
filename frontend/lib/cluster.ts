@@ -82,6 +82,12 @@ export function memberRole(member: Pick<CircleMember, "role">): string {
   return member.role === "admin" ? "Cluster host" : "Cluster member";
 }
 
+export const BLOCKED_TAG = "";
+
+export function blockedNote(_member: Pick<CircleMember, "handle" | "display_name">): string {
+  return "";
+}
+
 /** You first, then hosts, then everyone else A–Z. */
 export function sortedMembers<M extends Pick<CircleMember, "is_me" | "role" | "display_name">>(members: M[]): M[] {
   const rank = (m: M) => (m.is_me ? 0 : m.role === "admin" ? 1 : 2);
