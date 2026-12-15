@@ -177,6 +177,7 @@ def _send_by_environment(user, rows, **push_kwargs) -> dict:
         by_env.setdefault(row["environment"], []).append(row["token"])
 
     sent = failed = relabelled = 0
+    pruned_unregistered = pruned_bad_both = 0
     stale: list[str] = []
     wrong_env: list[tuple[str, str]] = []
 
@@ -187,11 +188,13 @@ def _send_by_environment(user, rows, **push_kwargs) -> dict:
             **push_kwargs,
         )
         misplaced = res.get("wrong_env") or []
+        unregistered = res.get("unregistered") or []
         sent += res.get("sent", 0)
         # send_push counts a BadDeviceToken as failed; the one retry below decides
         # the token's real outcome, so it is not a final failure yet.
         failed += max(res.get("failed", 0) - len(misplaced), 0)
-        stale.extend(res.get("unregistered") or [])
+        stale.extend(unregistered)
+        pruned_unregistered += len(unregistered)
         wrong_env.extend((env_name, token) for token in misplaced)
 
     for env_name, token in wrong_env:
@@ -212,6 +215,10 @@ def _send_by_environment(user, rows, **push_kwargs) -> dict:
             # Wrong on both hosts (or stale now): prune, and never retry again.
             stale.append(token)
             failed += 1
+            if res.get("unregistered"):
+                pruned_unregistered += 1
+            else:
+                pruned_bad_both += 1
         else:
             # A transport/other failure proves nothing about the token; keep it.
             failed += res.get("failed", 0) or 1
@@ -221,6 +228,12 @@ def _send_by_environment(user, rows, **push_kwargs) -> dict:
         DeviceToken.objects.filter(user=user, token__in=stale).delete()
     if relabelled or n_pruned:
         logger.info("apns: device fixups relabelled=%d pruned=%d", relabelled, n_pruned)
+    if n_pruned > 0:
+        logger.info(
+            "apns: prune reasons unregistered=%d bad_device_token_both_hosts=%d",
+            pruned_unregistered,
+            pruned_bad_both,
+        )
     return {"sent": sent, "failed": failed, "unregistered": n_pruned, "relabelled": relabelled}
 
 
