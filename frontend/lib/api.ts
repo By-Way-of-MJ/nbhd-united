@@ -1329,11 +1329,6 @@ export function fetchConstellation(): Promise<ConstellationData> {
   }));
 }
 
-/** GET /api/v1/lessons/galaxy/ — the game client's star map (auth handled by apiFetch). */
-export function fetchGalaxy(): Promise<import("@/lib/constellation-game/encounter-logic").GalaxyData> {
-  return apiFetch<import("@/lib/constellation-game/encounter-logic").GalaxyData>("/api/v1/lessons/galaxy/");
-}
-
 // ── Galaxy co-pilot ───────────────────────────────────────────────────────
 // The in-game line shown when the player lands on (or lingers near) a star.
 // The backend computes the spatial evidence; the LLM only phrases it. Always
