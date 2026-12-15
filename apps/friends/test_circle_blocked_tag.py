@@ -7,10 +7,8 @@ from django.test import TestCase
 
 from apps.tenants.models import Tenant, User
 
-from . import circles, services
-from . import feed
-from .models import Friendship, NeighborProfile
-from .models import FriendThread
+from . import circles, feed, services
+from .models import Friendship, FriendThread, NeighborProfile
 
 EXPECTED_MEMBER_KEYS = {
     "handle",
@@ -33,9 +31,7 @@ def _profile(tenant, handle):
 
 
 def _accepted(a, b) -> Friendship:
-    return Friendship.objects.create(
-        requester=a, addressee=b, status=Friendship.Status.ACCEPTED
-    )
+    return Friendship.objects.create(requester=a, addressee=b, status=Friendship.Status.ACCEPTED)
 
 
 class CircleBlockedTagTest(TestCase):
@@ -116,15 +112,9 @@ class CircleBlockedTagTest(TestCase):
         maple_text = "maple-only chat text 7f3a"
         dogwood_text = "dogwood-only chat text 9c2b"
         cedar_text = "cedar-only chat text 4d8e"
-        services.send_friend_message(
-            self.maple, self.maple.user, thread.id, "m1", maple_text
-        )
-        services.send_friend_message(
-            self.dogwood, self.dogwood.user, thread.id, "d1", dogwood_text
-        )
-        services.send_friend_message(
-            self.cedar, self.cedar.user, thread.id, "c1", cedar_text
-        )
+        services.send_friend_message(self.maple, self.maple.user, thread.id, "m1", maple_text)
+        services.send_friend_message(self.dogwood, self.dogwood.user, thread.id, "d1", dogwood_text)
+        services.send_friend_message(self.cedar, self.cedar.user, thread.id, "c1", cedar_text)
 
         def texts(viewer):
             items, _ = feed.build_thread_page(viewer, thread, cursor=None, limit=50)

@@ -24,9 +24,9 @@ from .models import (
     Circle,
     CircleMembership,
     ContentReport,
+    Friendship,
     FriendThread,
     FriendThreadMembership,
-    Friendship,
     NeighborProfile,
 )
 
