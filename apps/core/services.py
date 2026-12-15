@@ -14,7 +14,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from django.conf import settings
 from django.db import transaction
@@ -260,6 +260,30 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
     owner attribution and do not depend on chat recall being enabled.
     """
     from apps.common.tenant_tz import tenant_tz
+
+    if days < 1 or limit < 1 or cap < 12:
+        return []
+    today = timezone.now().astimezone(tenant_tz(tenant)).date()
+    first_day = today - timedelta(days=days - 1)
+    return _own_words_between(tenant, first_day, today, limit=limit, cap=cap)
+
+
+def _own_words_between(
+    tenant: Tenant,
+    first_day: date,
+    last_day: date,
+    *,
+    limit: int,
+    cap: int,
+) -> list[str]:
+    """Bounded owner-only excerpts, newest first, across tenant-local days.
+
+    ``first_day`` and ``last_day`` are tenant-local calendar dates, inclusive.
+    Chat recall is opt-in and starts at its birthday. App private/on-device turns
+    never enter server-side meditation context. Quick logs have their own explicit
+    owner attribution and do not depend on chat recall being enabled.
+    """
+    from apps.common.tenant_tz import tenant_tz
     from apps.journal.md_utils import format_author_suffix
     from apps.journal.models import Document
     from apps.pii.authoring import truncate_placeholder_safe
@@ -267,13 +291,15 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
     from apps.router import enc_columns, enc_read
     from apps.router.models import AppChatMessage, ConversationTurn
 
-    if days < 1 or limit < 1 or cap < 12:
+    if first_day > last_day or limit < 1 or cap < 12:
         return []
     now = timezone.now()
     tz = tenant_tz(tenant)
     today = now.astimezone(tz).date()
-    first_day = today - timedelta(days=days - 1)
+    # For a past day range, ``now`` ends at the close of ``last_day`` in tenant tz.
+    upper = now if last_day >= today else datetime.combine(last_day, time.max, tzinfo=tz)
     since = datetime.combine(first_day, time.min, tzinfo=tz)
+    day_span = (last_day - first_day).days + 1
     candidates = []
     # Bound the scan before filtering phatic messages; never scan full transcripts.
     scan_limit = limit * 8
@@ -285,7 +311,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 tenant=tenant,
                 source=AppChatMessage.Source.TENANT,
                 created_at__gte=chat_since,
-                created_at__lte=now,
+                created_at__lte=upper,
             )
             .order_by("-created_at", "-id")
             .only("created_at", "user_text", "user_text_enc")[:scan_limit]
@@ -299,7 +325,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
         candidates.extend((m.created_at, text.reveal()) for m, text in zip(messages, texts))
         # ConversationTurn is already placeholder-space; it has no encrypted sidecar.
         candidates.extend(
-            ConversationTurn.objects.filter(tenant=tenant, created_at__gte=chat_since, created_at__lte=now)
+            ConversationTurn.objects.filter(tenant=tenant, created_at__gte=chat_since, created_at__lte=upper)
             .order_by("-created_at", "-id")
             .values_list("created_at", "user_text")[:scan_limit]
         )
@@ -312,10 +338,10 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 tenant=tenant,
                 kind="daily",
                 slug__gte=str(first_day),
-                slug__lte=str(today),
+                slug__lte=str(last_day),
             )
             .order_by("-slug")
-            .values_list("slug", "markdown")[:days]
+            .values_list("slug", "markdown")[:day_span]
         )
         for slug, markdown in docs:
             # Do not slice raw text across a possible PII span before detection.
@@ -332,7 +358,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 except ValueError:
                     continue
                 body = re.split(r"(?m)^#{1,6}\s", markdown[match.end() : 32000], maxsplit=1)[0]
-                if stamp <= now:
+                if stamp <= upper:
                     candidates.append((stamp, body))
 
     out = []

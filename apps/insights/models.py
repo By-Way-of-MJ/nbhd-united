@@ -220,3 +220,29 @@ class UserVoicePref(models.Model):
     def __str__(self) -> str:
         scope = self.topic.slug if self.topic else "*"
         return f"{self.tenant_id}:{self.pillar}:{scope}"
+
+
+class DayDigest(models.Model):
+    """Labels-only digest of one tenant-local day of the owner's own words.
+
+    Fixed-vocabulary form filled by the tenant's own chat model; no free text.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="day_digests")
+    date = models.DateField()
+    themes = models.JSONField(default=list)
+    feeling = models.CharField(max_length=16)
+    energy = models.CharField(max_length=16)
+    has_signal = models.BooleanField()
+    model_used = models.CharField(max_length=128, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "insights_day_digest"
+        constraints = [
+            models.UniqueConstraint(fields=["tenant", "date"], name="insights_day_digest_tenant_date_uniq"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.tenant_id}:{self.date}"
