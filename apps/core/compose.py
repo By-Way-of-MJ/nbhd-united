@@ -323,6 +323,43 @@ def _recent_intentions(entries: list) -> list[tuple[dict, str]]:
     return result
 
 
+def _format_day_trends(trends: dict) -> str:
+    """Render counted labels-only trends as the prompt's quiet-pattern block."""
+    lines = ["How their last two weeks have felt (counted from private daily labels — you know no details):"]
+    themes = trends.get("themes") or []
+    theme_parts = []
+    for entry in themes:
+        if not isinstance(entry, dict):
+            continue
+        days = int(entry.get("days", 0) or 0)
+        if days <= 0:
+            continue
+        theme = str(entry.get("theme", "")).replace("_", " ")
+        direction = str(entry.get("direction", ""))
+        theme_parts.append(f"{theme} on {days} days ({direction})")
+    if theme_parts:
+        lines.append("- themes: " + "; ".join(theme_parts))
+    feeling = trends.get("feeling") or {}
+    heavy = int(feeling.get("heavy", 0) or 0)
+    mixed = int(feeling.get("mixed", 0) or 0)
+    light = int(feeling.get("light", 0) or 0)
+    if heavy or mixed or light:
+        lines.append(f"- feeling: heavy {heavy} days, mixed {mixed}, light {light}")
+    energy = trends.get("energy") or {}
+    low = int(energy.get("low", 0) or 0)
+    medium = int(energy.get("medium", 0) or 0)
+    high = int(energy.get("high", 0) or 0)
+    if low or medium or high:
+        lines.append(f"- energy: low {low} days, medium {medium}, high {high}")
+    lines.extend(
+        [
+            "Let this overall pattern quietly shape the sit. You know no events, people or places — never invent",
+            "or imply any, and never name these themes back to them like a diagnosis.",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _format_signals(signals: dict, target_seconds: float = render.DEFAULT_TOTAL_TARGET_SECONDS) -> str:
     """Render the gathered signals as a compact prompt context (no raw PII dumps)."""
     lines: list[str] = ["Here is what you've gathered about this person's recent days:"]
@@ -357,6 +394,8 @@ def _format_signals(signals: dict, target_seconds: float = render.DEFAULT_TOTAL_
         lines.append(f"Recent movement: {signals['fuel_summary']}")
     if signals.get("additional_context"):
         lines.append(f"What they've asked to keep in mind: {signals['additional_context']}")
+    if signals.get("day_trends"):
+        lines.append(_format_day_trends(signals["day_trends"]))
     if len(lines) == 1:
         lines.append(
             "- (little specific signal this week — choose one present-moment aspect, such as breath or "

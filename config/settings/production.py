@@ -144,6 +144,10 @@ STEWARD_OPENROUTER_CANARY_TENANT_ID = env(
 # add the canary's id to the Container App to open it for that tenant only.
 TASK_HYGIENE_TENANT_IDS = env("TASK_HYGIENE_TENANT_IDS", default="")
 
+# Meditation trend signals canary gate — comma-separated tenant UUIDs or "*";
+# EMPTY MEANS NOBODY (raw words/stars/goals stay in the prompt when unset).
+MEDITATION_TRENDS_TENANT_IDS = env("MEDITATION_TRENDS_TENANT_IDS", default="")
+
 # Lost cron-wake re-booking gate — mirror of the base.py name (must match the
 # Azure Container App env var). Comma-separated tenant UUIDs or "*"; unset = nobody.
 CRON_WAKE_REARM_TENANT_IDS = env("CRON_WAKE_REARM_TENANT_IDS", default="")

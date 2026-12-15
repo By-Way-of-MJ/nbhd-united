@@ -77,7 +77,7 @@ def _advance_onboarding_on_ready(tenant: Tenant) -> None:
         logger.debug("core onboarding advance-on-ready failed", exc_info=True)
 
 
-def gather_meditation_signals(tenant: Tenant) -> dict:
+def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> dict:
     """Raw, consented signals the LLM draws on to compose today's meditation.
 
     Returns RAW evidence; the LLM (``apps.core.compose``), not a backend formula,
@@ -93,9 +93,14 @@ def gather_meditation_signals(tenant: Tenant) -> dict:
       ``apps.lessons.agent_context.build_star_context``; one optional star, with
       a cooldown covering the last three playable sits.
     * recent consented user chat and explicitly owner-authored quick logs.
+    * behind ``MEDITATION_TRENDS_TENANT_IDS`` (or ``force_trends``), only
+      counted labels from saved daily digests — never raw words, stars or goals.
 
     """
     signals: dict = {"tenant_id": str(tenant.id)}
+    from apps.insights.day_digest import day_trends, ensure_recent_digests, meditation_trends_enabled
+
+    trends_mode = force_trends or meditation_trends_enabled(tenant)
     try:
         profile = CoreProfile.objects.filter(tenant=tenant).first()
         if profile:
@@ -112,24 +117,44 @@ def gather_meditation_signals(tenant: Tenant) -> dict:
             signals["recent_meditations"] = recent
     except Exception:
         logger.debug("gather_meditation_signals: recent-meditations read failed", exc_info=True)
-    try:
-        stars = _meditation_stars(tenant)
-        if stars:
-            signals["constellation_stars"] = stars
-    except Exception:
-        logger.debug("gather_meditation_signals: constellation read failed", exc_info=True)
-    try:
-        words = _recent_user_words(tenant)
-        if words:
-            signals["recent_user_words"] = words
-    except Exception:
-        logger.debug("gather_meditation_signals: user-words read failed", exc_info=True)
-    try:
-        goals = _active_goal_titles(tenant)
-        if goals:
-            signals["active_goals"] = goals
-    except Exception:
-        logger.debug("gather_meditation_signals: goals read failed", exc_info=True)
+    if not trends_mode:
+        try:
+            stars = _meditation_stars(tenant)
+            if stars:
+                signals["constellation_stars"] = stars
+        except Exception:
+            logger.debug("gather_meditation_signals: constellation read failed", exc_info=True)
+        try:
+            words = _recent_user_words(tenant)
+            if words:
+                signals["recent_user_words"] = words
+        except Exception:
+            logger.debug("gather_meditation_signals: user-words read failed", exc_info=True)
+        try:
+            goals = _active_goal_titles(tenant)
+            if goals:
+                signals["active_goals"] = goals
+        except Exception:
+            logger.debug("gather_meditation_signals: goals read failed", exc_info=True)
+    if trends_mode:
+        from apps.common.tenant_tz import tenant_today
+
+        try:
+            today = tenant_today(tenant)
+        except Exception:
+            today = None
+            logger.debug("gather_meditation_signals: trend day read failed")
+        if today is not None:
+            try:
+                ensure_recent_digests(tenant, today=today)
+            except Exception:
+                logger.debug("gather_meditation_signals: digest refresh failed")
+            try:
+                trends = day_trends(tenant, today=today)
+                if trends.get("days_with_signal", 0) > 0:
+                    signals["day_trends"] = trends
+            except Exception:
+                logger.debug("gather_meditation_signals: day-trends read failed")
     # Fuel is consent-scoped: only surface a recent-activity line when the tenant
     # has Fuel enabled (the same enablement gate the Fuel plugin/UI honor).
     if getattr(tenant, "fuel_enabled", False):
