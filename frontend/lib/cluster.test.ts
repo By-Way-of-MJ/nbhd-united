@@ -78,11 +78,11 @@ test("blocked: the tag and note use the approved words", () => {
   assert.equal(BLOCKED_TAG, "Blocked");
   assert.equal(
     blockedNote({ handle: "dogwood", display_name: "Dogwood" }),
-    "You blocked @dogwood. You won’t see their messages here, but they can still read what you post in this group.",
+    "You blocked @dogwood. You won’t see each other’s messages here, but you’re both still in this group.",
   );
   assert.equal(
     blockedNote({ handle: null, display_name: "Dogwood" }),
-    "You blocked Dogwood. You won’t see their messages here, but they can still read what you post in this group.",
+    "You blocked Dogwood. You won’t see each other’s messages here, but you’re both still in this group.",
     "no handle: the display name stands in with no @",
   );
 });

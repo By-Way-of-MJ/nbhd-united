@@ -8,7 +8,9 @@ from django.test import TestCase
 from apps.tenants.models import Tenant, User
 
 from . import circles, services
+from . import feed
 from .models import Friendship, NeighborProfile
+from .models import FriendThread
 
 EXPECTED_MEMBER_KEYS = {
     "handle",
@@ -92,3 +94,43 @@ class CircleBlockedTagTest(TestCase):
         detail = circles.get_circle_detail(self.maple, self.circle.id)
         self._assert_member_keys(detail)
         self.assertIs(self._member(detail, "dogwood").get("blocked_by_me"), False)
+
+    def test_addressee_blocker_sees_tag(self):
+        edge = _accepted(self.dogwood, self.cedar)
+        services.respond_to_wave(self.cedar, edge.id, "block")
+        cedar_detail = circles.get_circle_detail(self.cedar, self.circle.id)
+        self._assert_member_keys(cedar_detail)
+        self.assertIs(self._member(cedar_detail, "dogwood").get("blocked_by_me"), True)
+        for detail in (
+            circles.get_circle_detail(self.dogwood, self.circle.id),
+            circles.get_circle_detail(self.maple, self.circle.id),
+        ):
+            self._assert_member_keys(detail)
+            for member in detail["members"]:
+                self.assertIs(member.get("blocked_by_me"), False)
+
+    def test_neither_side_reads_the_other_in_circle_chat(self):
+        self._block_dogwood()
+        detail = circles.get_circle_detail(self.maple, self.circle.id)
+        thread = FriendThread.objects.get(id=detail["thread_id"])
+        maple_text = "maple-only chat text 7f3a"
+        dogwood_text = "dogwood-only chat text 9c2b"
+        cedar_text = "cedar-only chat text 4d8e"
+        services.send_friend_message(
+            self.maple, self.maple.user, thread.id, "m1", maple_text
+        )
+        services.send_friend_message(
+            self.dogwood, self.dogwood.user, thread.id, "d1", dogwood_text
+        )
+        services.send_friend_message(
+            self.cedar, self.cedar.user, thread.id, "c1", cedar_text
+        )
+
+        def texts(viewer):
+            items, _ = feed.build_thread_page(viewer, thread, cursor=None, limit=50)
+            return [item["text"] for item in items]
+
+        self.assertNotIn(dogwood_text, texts(self.maple))
+        self.assertNotIn(maple_text, texts(self.dogwood))
+        for text in (maple_text, dogwood_text, cedar_text):
+            self.assertIn(text, texts(self.cedar))
