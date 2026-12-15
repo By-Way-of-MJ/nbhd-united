@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 
 from django.test import TestCase
 
 from apps.billing.services import resolve_tenant_primary_model
 from apps.core import services
-from apps.insights.day_digest import build_day_digest
+from apps.insights.day_digest import DayDigestOut, build_day_digest, ensure_recent_digests
 from apps.insights.models import DayDigest
 from apps.journal.models import Document
 from apps.pii.redactor import DetectedEntity
@@ -160,6 +160,63 @@ class DayDigestTests(TestCase):
         self.assertEqual(result.pk, existing.pk)
         self.assertEqual(result.themes, ["work_pressure"])
         self.assertEqual(DayDigest.objects.count(), 1)
+        completion.assert_not_called()
+
+    def test_day_digest_schema_caps_themes_at_three(self):
+        schema = DayDigestOut.model_json_schema()
+
+        self.assertEqual(schema["properties"]["themes"]["maxItems"], 3)
+
+    @patch("apps.insights.day_digest.chat_completion")
+    def test_unconfirmed_redaction_returns_none_and_writes_no_row(self, completion):
+        day = date(2026, 9, 23)
+        self.seed_daily(day, "I met Sarah Chen at the garden after work and slept badly.")
+
+        with patch("apps.pii.redactor._detect_pii", side_effect=RuntimeError("model unavailable")):
+            result = build_day_digest(self.tenant, day)
+
+        self.assertIsNone(result)
+        self.assertFalse(DayDigest.objects.filter(tenant=self.tenant, date=day).exists())
+        completion.assert_not_called()
+
+    @patch("apps.insights.day_digest.chat_completion")
+    def test_failing_newest_day_does_not_block_older_days(self, completion):
+        today = date(2026, 9, 24)
+        for offset in (1, 2, 3):
+            self.seed_daily(
+                today - timedelta(days=offset),
+                f"Day {offset}: I felt steady after a long walk by the river.",
+            )
+        payload = {"themes": ["rest_recovery"], "feeling": "light", "energy": "high"}
+
+        def respond(_models, messages, **_kwargs):
+            if str(today - timedelta(days=1)) in messages[1]["content"]:
+                raise RuntimeError("newest day upstream failure")
+            return (self.response(payload), MODEL)
+
+        completion.side_effect = respond
+
+        with self.assertLogs("apps.insights.day_digest", level="WARNING") as logs:
+            created = ensure_recent_digests(self.tenant, today=today, days=14, max_new=2)
+
+        self.assertEqual(created, 2)
+        dates = set(DayDigest.objects.filter(tenant=self.tenant).values_list("date", flat=True))
+        self.assertNotIn(today - timedelta(days=1), dates)
+        self.assertIn(today - timedelta(days=2), dates)
+        self.assertIn(today - timedelta(days=3), dates)
+        self.assertNotIn(today - timedelta(days=4), dates)
+        self.assertNotIn("upstream failure", "\n".join(logs.output))
+
+    @patch("apps.insights.day_digest.chat_completion")
+    def test_non_openrouter_tenant_skips_digest_refresh(self, completion):
+        Tenant.objects.filter(pk=self.tenant.pk).update(applied_model="byo/some-model")
+        self.tenant.refresh_from_db()
+        self.seed_daily(date(2026, 9, 23), "I felt worried about work and money all day.")
+
+        result = ensure_recent_digests(self.tenant, today=date(2026, 9, 24))
+
+        self.assertEqual(result, 0)
+        self.assertEqual(DayDigest.objects.count(), 0)
         completion.assert_not_called()
 
     def test_own_words_between_past_day_excludes_next_day(self):

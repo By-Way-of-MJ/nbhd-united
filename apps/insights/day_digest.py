@@ -12,7 +12,7 @@ from datetime import date, timedelta
 from typing import Literal
 
 from django.db import IntegrityError, transaction
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from apps.billing.services import record_usage, resolve_tenant_primary_model
 from apps.common.openrouter import chat_completion
@@ -51,7 +51,7 @@ ENERGIES = ("low", "medium", "high", "unclear")
 class DayDigestOut(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    themes: list[Literal[*THEMES]]
+    themes: list[Literal[*THEMES]] = Field(..., max_length=3)
     feeling: Literal[*FEELINGS]
     energy: Literal[*ENERGIES]
 
@@ -107,8 +107,11 @@ def build_day_digest(tenant: Tenant, day: date) -> DayDigest | None:
     if existing is not None:
         return existing
 
-    words = _own_words_between(tenant, day, day, limit=20, cap=400)
+    stats: dict = {}
+    words = _own_words_between(tenant, day, day, limit=20, cap=400, stats=stats)
     if not words:
+        if stats.get("unconfirmed", 0) > 0:
+            return None
         return _save_digest(
             tenant,
             day,
@@ -171,9 +174,22 @@ def build_day_digest(tenant: Tenant, day: date) -> DayDigest | None:
     )
 
 
-def ensure_recent_digests(tenant: Tenant, *, today: date, days: int = 14, max_new: int = 3) -> int:
-    """Fill missing past-day digests newest first, bounded to ``max_new`` calls."""
+def ensure_recent_digests(
+    tenant: Tenant,
+    *,
+    today: date,
+    days: int = 14,
+    max_new: int = 1,
+    max_attempts: int | None = None,
+) -> int:
+    """Fill missing past-day digests newest first, bounded to created rows/attempts."""
     if days < 1 or max_new < 1:
+        return 0
+    if not resolve_tenant_primary_model(tenant).startswith("openrouter/"):
+        return 0
+    if max_attempts is None:
+        max_attempts = max_new * 3
+    if max_attempts < 1:
         return 0
     existing = set(
         DayDigest.objects.filter(
@@ -182,16 +198,18 @@ def ensure_recent_digests(tenant: Tenant, *, today: date, days: int = 14, max_ne
             date__lt=today,
         ).values_list("date", flat=True)
     )
-    calls = 0
+    created = 0
+    attempts = 0
     for offset in range(1, days + 1):
-        if calls >= max_new:
+        if created >= max_new or attempts >= max_attempts:
             break
         day = today - timedelta(days=offset)
         if day in existing:
             continue
-        calls += 1
-        build_day_digest(tenant, day)
-    return calls
+        attempts += 1
+        if build_day_digest(tenant, day) is not None:
+            created += 1
+    return created
 
 
 def day_trends(tenant: Tenant, *, today: date, days: int = 14) -> dict:
@@ -211,6 +229,11 @@ def day_trends(tenant: Tenant, *, today: date, days: int = 14) -> dict:
     energy = {"low": 0, "medium": 0, "high": 0}
     newer_start = today - timedelta(days=7)
     older_start = today - timedelta(days=14)
+    older_coverage = DayDigest.objects.filter(
+        tenant=tenant,
+        date__gte=today - timedelta(days=14),
+        date__lte=today - timedelta(days=8),
+    ).count()
     for day, themes, feel, ener in rows:
         for theme in set(themes or []):
             if theme == "other":
@@ -229,7 +252,9 @@ def day_trends(tenant: Tenant, *, today: date, days: int = 14) -> dict:
     for theme, count in ordered:
         newer = theme_newer.get(theme, 0)
         older = theme_older.get(theme, 0)
-        direction = "rising" if newer > older else "fading" if newer < older else "steady"
+        direction = None
+        if older_coverage >= 4:
+            direction = "rising" if newer > older else "fading" if newer < older else "steady"
         themes_out.append({"theme": theme, "days": count, "direction": direction})
     return {
         "days_with_signal": len(rows),

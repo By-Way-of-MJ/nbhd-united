@@ -335,8 +335,11 @@ def _format_day_trends(trends: dict) -> str:
         if days <= 0:
             continue
         theme = str(entry.get("theme", "")).replace("_", " ")
-        direction = str(entry.get("direction", ""))
-        theme_parts.append(f"{theme} on {days} days ({direction})")
+        direction = entry.get("direction")
+        part = f"{theme} on {days} days"
+        if direction:
+            part += f" ({direction})"
+        theme_parts.append(part)
     if theme_parts:
         lines.append("- themes: " + "; ".join(theme_parts))
     feeling = trends.get("feeling") or {}

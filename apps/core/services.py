@@ -98,9 +98,9 @@ def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> 
 
     """
     signals: dict = {"tenant_id": str(tenant.id)}
-    from apps.insights.day_digest import day_trends, ensure_recent_digests, meditation_trends_enabled
+    from apps.router.chat_gates import _tenant_allowed
 
-    trends_mode = force_trends or meditation_trends_enabled(tenant)
+    trends_mode = force_trends or _tenant_allowed(tenant, "MEDITATION_TRENDS_TENANT_IDS")
     try:
         profile = CoreProfile.objects.filter(tenant=tenant).first()
         if profile:
@@ -114,6 +114,8 @@ def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> 
     try:
         recent = _recent_meditation_entries(tenant)
         if recent:
+            if trends_mode:
+                recent = _trends_recent_meditations(recent)
             signals["recent_meditations"] = recent
     except Exception:
         logger.debug("gather_meditation_signals: recent-meditations read failed", exc_info=True)
@@ -137,9 +139,10 @@ def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> 
         except Exception:
             logger.debug("gather_meditation_signals: goals read failed", exc_info=True)
     if trends_mode:
-        from apps.common.tenant_tz import tenant_today
-
         try:
+            from apps.common.tenant_tz import tenant_today
+            from apps.insights.day_digest import day_trends, ensure_recent_digests
+
             today = tenant_today(tenant)
         except Exception:
             today = None
@@ -169,6 +172,24 @@ def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> 
     # can gently orient toward it. Do NOT import the Purpose model yet — it is
     # built in a parallel branch; wire this once that model is on main.
     return signals
+
+
+def _trends_recent_meditations(entries: list[dict]) -> list[dict]:
+    """Reduce recent sits to timing/title and safe lesson labels for trends mode.
+
+    Themes and lesson prose can carry user-authored specifics, so they never ride
+    along when the writer is supposed to see only counted trends.
+    """
+    safe: list[dict] = []
+    for entry in entries:
+        trimmed = {"date": entry.get("date", ""), "title": entry.get("title", "")}
+        lesson = entry.get("lesson")
+        if isinstance(lesson, dict) and lesson:
+            lesson_trimmed = {key: lesson[key] for key in ("tradition", "teaching_slug", "intention") if key in lesson}
+            if lesson_trimmed:
+                trimmed["lesson"] = lesson_trimmed
+        safe.append(trimmed)
+    return safe
 
 
 def _recent_meditation_entries(tenant: Tenant, *, limit: int = 20) -> list[dict]:
@@ -300,6 +321,7 @@ def _own_words_between(
     *,
     limit: int,
     cap: int,
+    stats: dict | None = None,
 ) -> list[str]:
     """Bounded owner-only excerpts, newest first, across tenant-local days.
 
@@ -308,6 +330,8 @@ def _own_words_between(
     never enter server-side meditation context. Quick logs have their own explicit
     owner attribution and do not depend on chat recall being enabled.
     """
+    if stats is not None:
+        stats["unconfirmed"] = 0
     from apps.common.tenant_tz import tenant_tz
     from apps.journal.md_utils import format_author_suffix
     from apps.journal.models import Document
@@ -415,8 +439,12 @@ def _own_words_between(
             )
         except Exception:
             logger.warning("meditation user-words redaction failed; excerpt omitted")
+            if stats is not None:
+                stats["unconfirmed"] += 1
             continue
         if not outcome.confirmed:
+            if stats is not None:
+                stats["unconfirmed"] += 1
             continue
         out.append(f"{stamp.astimezone(tz).date()}: {truncate_placeholder_safe(outcome.text, cap)}")
     return out

@@ -1,4 +1,4 @@
-"""Preview saved day-digest labels and counted meditation trends (read-only)."""
+"""Preview saved day-digest labels and counted meditation trends (writes missing day digests; never saves a sit)."""
 
 from datetime import timedelta
 from uuid import UUID
@@ -13,7 +13,10 @@ from apps.tenants.models import Tenant
 
 
 class Command(BaseCommand):
-    help = "Preview day-digest labels and 14-day meditation trends; optionally compose without saving."
+    help = (
+        "Preview day-digest labels and 14-day meditation trends; writes missing day digests; "
+        "never saves a sit; optionally compose without saving."
+    )
 
     def add_arguments(self, parser):
         parser.add_argument("--tenant", type=UUID, required=True, help="Tenant UUID")
