@@ -111,14 +111,14 @@ def create(tenant, user, mission_id, step_id, text, prepared):
 @transaction.atomic
 def edit(tenant, mission_id, note_id, data):
     goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    note = _row(access.project_notes(goal), note_id)
+    note = _row(access.project_notes_all(goal), note_id)
     if note.author_id != member.id:
         access.assert_project_writable(goal)
         raise PermissionDenied("Only the author can edit this note.")
     if set(data) != {"text"}:
         raise ValidationError("Only text can be edited.")
     text = clean_text(data["text"], limit=2000)
-    if not text and not access.project_note_photos(goal).filter(note=note).exists():
+    if not text and not access.project_note_photos_all(goal).filter(note=note).exists():
         raise ValidationError("Write a note or add a photo.")
     note.text = text
     note.edited_at = timezone.now()
@@ -132,7 +132,7 @@ def edit(tenant, mission_id, note_id, data):
 @transaction.atomic
 def delete(tenant, mission_id, note_id):
     goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    note = _row(access.project_notes(goal), note_id)
+    note = _row(access.project_notes_all(goal), note_id)
     if note.author_id != member.id:
         access.assert_project_writable(goal)
     if note.author_id != member.id and member.role != "owner":

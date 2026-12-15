@@ -194,7 +194,7 @@ class MissionLearningUpdatesTests(TestCase):
         update.text = "Stale text"
         update.save(update_fields=["text"])
         missing, _ = self.step_note("Gone")
-        access.project_notes(self.mission).filter(id=missing.id).delete()
+        access.project_notes_all(self.mission).filter(id=missing.id).delete()
         self.step_note(" \t\n")
         self.assertEqual(self.history(), [])
 

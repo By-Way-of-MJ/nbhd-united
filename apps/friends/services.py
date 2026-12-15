@@ -1479,9 +1479,33 @@ def _absorbed_group_key(tenant_id, source_kind, from_tenant_id, circle_id) -> st
     return f"{source_kind}-{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
 
 
+def visible_absorbed_items(tenant):
+    """Un-purged ``AbsorbedItem`` rows for ``tenant``, minus reported sources.
+
+    A report now tombstones the matching rows, but reports made before that
+    change have no tombstone. Every reader shares this read-time filter so the
+    ledger, the envelope count, and any future reader agree.
+    """
+    return (
+        AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True)
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
+            source_id__in=access._reported_shared_lesson_ids(tenant.id),
+        )
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
+            source_id__in=access._reported_message_public_ids(tenant.id),
+        )
+    )
+
+
 def list_absorbed(tenant) -> list[dict]:
-    """The transparency ledger — what the assistant absorbed (un-purged)."""
-    items = list(AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True).order_by("-absorbed_at"))
+    """The transparency ledger — what the assistant absorbed (un-purged).
+
+    Sources the viewer reported are hidden: a reported spark or chat message must
+    not keep showing its label in the reporter's ledger.
+    """
+    items = list(visible_absorbed_items(tenant).order_by("-absorbed_at"))
     handles = dict(
         NeighborProfile.objects.filter(tenant_id__in={i.from_tenant_id for i in items}).values_list(
             "tenant_id", "handle"
@@ -1574,7 +1598,7 @@ def list_threads(tenant) -> list[dict]:
         thread = membership.thread
         other_id = access._thread_other_party_id(thread, tenant.id)
         profile = NeighborProfile.objects.filter(tenant_id=other_id).first() if other_id else None
-        last = access.latest_message(thread)
+        last = access.latest_visible_message(thread, tenant.id)
         out.append(
             {
                 "thread_id": str(thread.id),
@@ -1585,7 +1609,7 @@ def list_threads(tenant) -> list[dict]:
                 "photo_url": access.photo_url(profile),
                 "unread": access.unread_count(thread, membership.last_read_seq, tenant.id),
                 "last_message": (last.text[:80] if last else ""),
-                "last_message_at": thread.last_message_at,
+                "last_message_at": last.created_at if last else None,
                 "muted": membership.muted,
                 "agent_absorb_enabled": membership.agent_absorb_enabled,
             }
@@ -1633,8 +1657,7 @@ def get_thread_messages(tenant, thread_id, cursor, limit) -> dict:
 
 def mark_thread_read(tenant, thread_id) -> dict:
     thread = access.assert_participant(tenant, thread_id)
-    last = access.latest_message(thread)
-    last_seq = last.seq if last else 0
+    last_seq = access.latest_seq(thread)
     if last_seq:
         FriendThreadMembership.objects.filter(thread=thread, tenant=tenant).update(last_read_seq=last_seq)
     return {"thread_id": str(thread.id), "last_read_seq": last_seq}
@@ -1899,7 +1922,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
     ]
 
 
-def _mission_learning_updates(mission, *, viewer=None):
+def _mission_learning_updates(mission, *, viewer):
     """Newest 50 written updates, resolving live note metadata in bounded batches."""
 
     def payload_id(update, key):
@@ -1923,7 +1946,7 @@ def _mission_learning_updates(mission, *, viewer=None):
         references = {u.id: (payload_id(u, "note_id"), payload_id(u, "step_id")) for u in page if u.kind == "step_note"}
         notes = {
             n["id"]: n
-            for n in access.project_notes(mission, viewer=viewer)
+            for n in access.project_notes_visible(mission, viewer)
             .filter(id__in={note_id for note_id, _ in references.values() if note_id})
             .annotate(photo_count=Count("photos"))
             .values("id", "text", "photo_count")

@@ -29,7 +29,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, Subquery, Window
+from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 
@@ -213,13 +213,11 @@ def _shared_active_circle_ids(viewer_id, owner_id) -> list:
     )
 
 
-def _reported_shared_lesson_ids(viewer_id) -> list:
+def _reported_shared_lesson_ids(viewer_id) -> QuerySet:
     """SharedLesson ids the viewer has reported (reporter-side hide, design §10)."""
-    return list(
-        ContentReport.objects.filter(
-            reporter_tenant_id=viewer_id, status="hidden", shared_lesson__isnull=False
-        ).values_list("shared_lesson_id", flat=True)
-    )
+    return ContentReport.objects.filter(
+        reporter_tenant_id=viewer_id, status="hidden", shared_lesson__isnull=False
+    ).values_list("shared_lesson_id", flat=True)
 
 
 def spark_counts_by_owner(viewer_tenant) -> dict:
@@ -261,6 +259,7 @@ def direct_thread_state(viewer_tenant) -> dict:
             thread=OuterRef("thread"), deleted_at__isnull=True, seq__gt=OuterRef("last_read_seq")
         )
         .exclude(sender_tenant_id=viewer_id)
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
         .values("pk")
     )
     memberships = (
@@ -717,6 +716,7 @@ def inbound_shared_grants(viewer_tenant, since=None):
         )
         .filter(audience)
         .select_related("shared_lesson", "shared_lesson__owner_tenant", "circle")
+        .exclude(shared_lesson_id__in=_reported_shared_lesson_ids(viewer_id))
     )
     blocked = blocked_counterpart_ids(viewer_id)  # PR10: don't absorb a blocked counterpart's sparks
     if blocked:
@@ -749,22 +749,38 @@ def assert_participant(viewer_tenant, thread_id) -> FriendThread:
     return thread
 
 
-def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id=None) -> list[FriendMessage]:
+def _reported_message_seqs(viewer_id) -> QuerySet:
+    """Message seqs this viewer reported and whose report hides the message."""
+    return ContentReport.objects.filter(
+        reporter_tenant_id=viewer_id, status="hidden", friend_message__isnull=False
+    ).values_list("friend_message_id", flat=True)
+
+
+def _reported_message_public_ids(viewer_id) -> QuerySet:
+    """Public ids of the messages this viewer reported (for ledger filtering)."""
+    return FriendMessage.objects.filter(seq__in=_reported_message_seqs(viewer_id)).values_list("public_id", flat=True)
+
+
+def visible_messages(thread, viewer_tenant) -> QuerySet[FriendMessage]:
+    """The ONLY reader's view of a thread's live messages: hides messages the
+    viewer reported (reporter-side moderation) and a blocked counterpart's
+    messages (history included, both directions, PR10). The viewer argument is
+    required — a forgotten viewer is a ``TypeError``, never a leak."""
+    viewer_id = _tenant_id(viewer_tenant)
+    qs = FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).exclude(
+        seq__in=_reported_message_seqs(viewer_id)
+    )
+    blocked = blocked_counterpart_ids(viewer_id)
+    if blocked:
+        qs = qs.exclude(sender_tenant_id__in=blocked)
+    return qs
+
+
+def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id) -> list[FriendMessage]:
     """Ascending page of live messages with ``seq > after_seq`` (the caller has
-    already run :func:`assert_participant`). Messages the viewer has reported are
-    hidden (reporter-side moderation)."""
-    qs = FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True, seq__gt=after_seq)
-    if viewer_tenant_id is not None:
-        hidden = ContentReport.objects.filter(
-            reporter_tenant_id=viewer_tenant_id, status="hidden", friend_message__isnull=False
-        ).values_list("friend_message_id", flat=True)
-        qs = qs.exclude(seq__in=hidden)
-        # PR10: quietly hide a blocked counterpart's messages (history included,
-        # both directions). The composer stays open — others still see you.
-        blocked = blocked_counterpart_ids(viewer_tenant_id)
-        if blocked:
-            qs = qs.exclude(sender_tenant_id__in=blocked)
-    return list(qs.order_by("seq")[:limit])
+    already run :func:`assert_participant`). Messages the viewer has reported and
+    a blocked counterpart's messages are hidden."""
+    return list(visible_messages(thread, viewer_tenant_id).filter(seq__gt=after_seq).order_by("seq")[:limit])
 
 
 def get_friend_message_by_public_id(public_id) -> FriendMessage | None:
@@ -849,14 +865,23 @@ def claim_message_notified(message) -> bool:
 
 def unread_count(thread, last_read_seq: int, viewer_tenant_id) -> int:
     return (
-        FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True, seq__gt=last_read_seq)
+        visible_messages(thread, viewer_tenant_id)
+        .filter(seq__gt=last_read_seq)
         .exclude(sender_tenant_id=viewer_tenant_id)
         .count()
     )
 
 
-def latest_message(thread) -> FriendMessage | None:
-    return FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).order_by("-seq").first()
+def latest_visible_message(thread, viewer_tenant) -> FriendMessage | None:
+    return visible_messages(thread, viewer_tenant).order_by("-seq").first()
+
+
+def latest_seq(thread) -> int:
+    """True highest live seq (or 0) — read cursors only, never display."""
+    return (
+        FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).aggregate(max_seq=Max("seq"))["max_seq"]
+        or 0
+    )
 
 
 def _thread_other_party_id(thread, viewer_id):
@@ -882,6 +907,7 @@ def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
+            .exclude(seq__in=_reported_message_seqs(viewer_id))
             .count()
         )
         if count:
@@ -913,6 +939,7 @@ def absorb_pending_chat(viewer_tenant) -> list[dict]:
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
+            .exclude(seq__in=_reported_message_seqs(viewer_id))
             .order_by("seq")[:20]
         )
         if not messages:
@@ -941,6 +968,7 @@ def claim_absorbed_chat(viewer_tenant, entry) -> list[FriendMessage]:
     messages = list(
         FriendMessage.objects.filter(seq__in=[message.seq for message in entry["messages"]], deleted_at__isnull=True)
         .exclude(sender_tenant_id__in=blocked_counterpart_ids(viewer_id) | {viewer_id})
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
         .order_by("seq")
     )
     if not messages:
@@ -1536,20 +1564,26 @@ def mission_summary(tenant, mission_id) -> dict | None:
     return summary
 
 
-def project_notes(goal, *, viewer=None):
-    """Live notes with redundant goal/step/author scoping as an application backstop."""
+def project_notes_all(goal):
+    """Live notes with redundant goal/step/author scoping as an application backstop.
+
+    Unfiltered by reports: only for author/owner writes and existence checks —
+    never use to show notes to a reader.
+    """
     from .models import SharedGoalStepNote
 
-    rows = SharedGoalStepNote.objects.filter(
+    return SharedGoalStepNote.objects.filter(
         shared_goal=goal, step__shared_goal=goal, author__shared_goal=goal, deleted_at__isnull=True
     )
-    if viewer is not None:
-        rows = rows.exclude(
-            id__in=ContentReport.objects.filter(
-                reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
-            ).values("project_note_id")
-        )
-    return rows
+
+
+def project_notes_visible(goal, viewer):
+    """Live notes the viewer may read — notes the viewer reported are excluded."""
+    return project_notes_all(goal).exclude(
+        id__in=ContentReport.objects.filter(
+            reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
+        ).values("project_note_id")
+    )
 
 
 def project_note_report_target(tenant, note_id):
@@ -1563,19 +1597,25 @@ def project_note_report_target(tenant, note_id):
     ).first()
 
 
-def project_note_photos(goal, *, viewer=None):
+def project_note_photos_all(goal):
     from .models import SharedGoalStepNotePhoto
 
-    return SharedGoalStepNotePhoto.objects.filter(note__in=project_notes(goal, viewer=viewer))
+    return SharedGoalStepNotePhoto.objects.filter(note__in=project_notes_all(goal))
 
 
-def notes_for_display(goal, *, step, viewer=None):
+def project_note_photos(goal, *, viewer):
+    from .models import SharedGoalStepNotePhoto
+
+    return SharedGoalStepNotePhoto.objects.filter(note__in=project_notes_visible(goal, viewer))
+
+
+def notes_for_display(goal, *, step, viewer):
     """Eager metadata only; listing notes must never load stored photo bytes."""
     return (
-        project_notes(goal, viewer=viewer)
+        project_notes_visible(goal, viewer)
         .filter(step=step)
         .select_related("author")
-        .prefetch_related(Prefetch("photos", queryset=project_note_photos(goal).defer("image")))
+        .prefetch_related(Prefetch("photos", queryset=project_note_photos_all(goal).defer("image")))
     )
 
 
@@ -1583,10 +1623,10 @@ def note_profiles(notes):
     return {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in={n.author.tenant_id for n in notes})}
 
 
-def newest_shared_notes(goal, *, viewer=None, with_cursor=False):
+def newest_shared_notes(goal, *, viewer, with_cursor=False):
     """Newest three per step in one metadata-only query, including the photo count."""
     return (
-        project_notes(goal, viewer=viewer)
+        project_notes_visible(goal, viewer)
         .annotate(
             photo_count=Count("photos"),
             position=Window(
@@ -1610,7 +1650,7 @@ def newest_shared_notes(goal, *, viewer=None, with_cursor=False):
 def create_note(goal, step, author, text, prepared):
     from .models import SharedGoalStepNotePhoto
 
-    note = project_notes(goal).create(shared_goal=goal, step=step, author=author, text=text)
+    note = project_notes_all(goal).create(shared_goal=goal, step=step, author=author, text=text)
     SharedGoalStepNotePhoto.objects.bulk_create(
         [
             SharedGoalStepNotePhoto(note=note, image=jpeg, width=width, height=height, order=order)
@@ -1786,7 +1826,7 @@ def project_snapshot(goal, *, viewer):
             hue=profile.avatar_hue if profile else 210,
             photo_url=photo_url(profile),
         )
-    visible_notes = Q(notes__id__in=project_notes(goal, viewer=viewer).values("id"))
+    visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     return {
         "mission_id": goal.id,
         "title": goal.title,
@@ -2033,7 +2073,7 @@ def create_step_prep(tenant, membership, step, brief):
 def step_preps_with_unseen_notes(tenant):
     """Select due rows in SQL, without reading every idle preparation's notes."""
     newest = (
-        project_notes(OuterRef("step__shared_goal_id"), viewer=tenant)
+        project_notes_visible(OuterRef("step__shared_goal_id"), tenant)
         .filter(step_id=OuterRef("step_id"))
         .order_by("-created_at")
         .values("created_at")[:1]
