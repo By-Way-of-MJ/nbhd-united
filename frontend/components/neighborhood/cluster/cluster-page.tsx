@@ -10,7 +10,7 @@ import { BackToNeighborhood } from "@/components/neighborhood/project/project-pa
 import { PillTabs, rowHoverCls, sectionLabelCls, useMediaQuery, useMounted } from "@/components/neighborhood/project/parts";
 import { CopyLink, dangerBtnCls, ErrorLine, ghostBtnCls, Initial, PanelHeader, QrCode, quietBtnCls, SidePanel } from "@/components/neighborhood/ui";
 import { emitToast } from "@/components/toast";
-import { clusterEyebrow, LEAVE_CLUSTER_NOTE, memberRelation, memberRole, ringPoints, sortedMembers } from "@/lib/cluster";
+import { BLOCKED_TAG, blockedNote, clusterEyebrow, LEAVE_CLUSTER_NOTE, memberRelation, memberRole, ringPoints, sortedMembers } from "@/lib/cluster";
 import { getErrorMessage } from "@/lib/errors";
 import { clusterInviteUrl } from "@/lib/neighborhood";
 import { clusterCss } from "@/lib/people-sky/renderer";
@@ -249,7 +249,10 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
               <button type="button" onClick={() => onPerson(m)} className={clsx("os-focus flex min-h-[52px] w-full items-center gap-3 border-t border-os-hairline px-1 text-left", rowHoverCls)}>
                 <Initial name={m.is_me ? "You" : m.display_name} hue={m.avatar_hue} size={32} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[0.9375rem] text-os-ink">{m.is_me ? "You" : m.display_name}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[0.9375rem] text-os-ink">{m.is_me ? "You" : m.display_name}</span>
+                    {m.blocked_by_me ? <span className="shrink-0 rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
+                  </span>
                   <span className="block truncate text-[0.75rem] text-os-faint">{memberRole(m)}</span>
                 </span>
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" className="shrink-0 text-os-faint" aria-hidden="true">
@@ -259,6 +262,9 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
             </li>
           ))}
         </ul>
+        {members.filter((m) => m.blocked_by_me).map((m) => (
+          <p key={m.handle ?? m.display_name} className="text-[0.8125rem] leading-relaxed text-os-faint">{blockedNote(m)}</p>
+        ))}
       </section>
 
       <section ref={inviteRef} aria-labelledby="cluster-invite-heading" className="flex flex-col gap-3 border-t border-os-hairline pt-4">
@@ -398,13 +404,24 @@ function PersonPanel({ circle, person, neighbors, onClose, onOpenThread }: { cir
   return (
     <SidePanel label={name} onClose={onClose}>
       <div className="flex flex-1 flex-col gap-5">
-        <PanelHeader onClose={onClose} eyebrow={`Common ground · ${memberRole(person)}`} title={name} />
+        <PanelHeader
+          onClose={onClose}
+          eyebrow={`Common ground · ${memberRole(person)}`}
+          title={
+            <>
+              {name}
+              {relation === "blocked" ? <span className="ml-2 align-middle rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
+            </>
+          }
+        />
         <div className="flex items-center gap-3">
           <Initial name={name} hue={person.avatar_hue} size={48} />
           <span className="text-[0.8125rem] text-os-faint">{person.handle ? `@${person.handle}` : "no handle yet"}</span>
         </div>
         {relation === "me" ? (
           <p className="text-[0.9375rem] leading-relaxed text-os-muted">You belong here, whether you&rsquo;re offering support or asking for it.</p>
+        ) : relation === "blocked" ? (
+          <p className="text-[0.9375rem] leading-relaxed text-os-muted">{blockedNote(person)}</p>
         ) : (
           <p className="text-[0.9375rem] leading-relaxed text-os-muted">You share {circle.name}. Start with the purpose that brought you here, and leave room for their story.</p>
         )}

@@ -24,6 +24,7 @@ from .models import (
     Circle,
     CircleMembership,
     ContentReport,
+    Friendship,
     FriendThread,
     FriendThreadMembership,
     NeighborProfile,
@@ -145,6 +146,11 @@ def list_circles(tenant) -> list[dict]:
 
 def get_circle_detail(tenant, circle_id) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
+    blocked_by_me_ids = set()
+    for requester_id, addressee_id in Friendship.objects.filter(
+        blocked_by=tenant, status=Friendship.Status.BLOCKED
+    ).values_list("requester_id", "addressee_id"):
+        blocked_by_me_ids.add(addressee_id if requester_id == tenant.id else requester_id)
     members = []
     for other in CircleMembership.objects.filter(circle=circle, status="active"):
         profile = NeighborProfile.objects.filter(tenant_id=other.tenant_id).first()
@@ -156,6 +162,7 @@ def get_circle_detail(tenant, circle_id) -> dict:
                 "photo_url": access.photo_url(profile),
                 "role": other.role,
                 "is_me": other.tenant_id == tenant.id,
+                "blocked_by_me": other.tenant_id in blocked_by_me_ids,
             }
         )
     thread = _circle_thread(circle)
