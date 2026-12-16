@@ -99,11 +99,47 @@ class TaskLinkAuthorityTests(TestCase):
         self.assertEqual(list(Task.objects.order_by("pk").values()), before)
         self.assert_unchanged()
 
+    def test_patch_can_echo_an_unchanged_shared_link_with_a_due_date(self):
+        tasks = Task.objects.filter(pk=self.linked.pk)
+        for original in (self.linked.related_ref, self.legacy):
+            for client, base in self.writers:
+                with self.subTest(base=base, original=original):
+                    tasks.update(related_ref=original, due_date=None)
+                    response = client.patch(
+                        f"{base}{self.linked.pk}/", {"related_ref": original, "due_date": "2030-04-12"}, format="json"
+                    )
+                    self.assertEqual(response.status_code, 200, response.content)
+                    stored = tasks.get()
+                    self.assertEqual(stored.due_date.isoformat(), "2030-04-12")
+                    self.assertEqual(stored.related_ref, original)
+        self.assert_unchanged()
+
+    def test_patch_rejects_empty_shared_link_without_saving_due_date(self):
+        tasks = Task.objects.filter(pk=self.linked.pk)
+        for original in (self.linked.related_ref, self.legacy):
+            tasks.update(related_ref=original, due_date=None)
+            before = tasks.values().get()
+            for client, base in self.writers:
+                with self.subTest(base=base, original=original):
+                    response = client.patch(
+                        f"{base}{self.linked.pk}/", {"related_ref": {}, "due_date": "2030-04-12"}, format="json"
+                    )
+                    self.assertEqual(response.status_code, 400, response.content)
+                    self.assertEqual(response.json(), ERROR)
+                    self.assertEqual(tasks.values().get(), before)
+        self.assert_unchanged()
+
     def test_patch_cannot_replace_or_clear_server_links(self):
         for original in (self.linked.related_ref, self.legacy):
             Task.objects.filter(pk=self.linked.pk).update(related_ref=original)
             for client, base in self.writers:
-                for replacement in (None, {}, self.finance, {**original, "object_id": str(uuid4())}):
+                for replacement in (
+                    None,
+                    {},
+                    {**original, "extra": True},
+                    self.finance,
+                    {**original, "object_id": str(uuid4())},
+                ):
                     with self.subTest(base=base, original=original, replacement=replacement):
                         response = client.patch(
                             f"{base}{self.linked.pk}/", {"related_ref": replacement, "title": PRIVATE}, format="json"

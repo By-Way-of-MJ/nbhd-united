@@ -237,7 +237,11 @@ class TaskSerializer(_RehydrateTitleDescriptionMixin, serializers.ModelSerialize
     def validate_related_ref(self, value):
         # Both Journal and runtime use this serializer. Project services mint
         # or adopt Tasks directly. Omitted fields on PATCH stay untouched.
-        if _is_shared_task_ref(value) or _is_shared_task_ref(getattr(self.instance, "related_ref", None)):
+        stored = getattr(self.instance, "related_ref", None)
+        if _is_shared_task_ref(stored) or _is_shared_task_ref(value):
+            if value == stored:
+                # Treat an exact echo like an omitted field on PATCH.
+                raise serializers.SkipField
             raise serializers.ValidationError("Manage shared task links from the project.")
         return value
 
