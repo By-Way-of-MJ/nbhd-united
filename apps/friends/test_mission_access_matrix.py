@@ -286,7 +286,6 @@ KNOWN_GAPS = [
     Gap("0c", ("nbhd_project_context",), ACTIVE, "foreign-task-link"),
     Gap("0d", ("missions", "invitations", "detail"), ACTIVE, "nested-target"),
     Gap("0d", ("invitations", "detail"), ("invited",), "nested-target"),
-    Gap("1a", ("new-task", "edit-task", "nbhd_task_create", "nbhd_task_update"), ROLES, "forge-link"),
     Gap("1a", ("join",), ("left",)),
     Gap("1a", ("join",), ("invited",), "expired"),
     Gap("1a", ("decline",), ("blocked",)),
@@ -857,6 +856,9 @@ class MissionAccessMatrixTests(TestCase):
         if not allowed:
             if actor == WRONG_TENANT:
                 self.assertEqual(code, 401, content)
+            elif variant == "forge-link":
+                self.assertEqual(code, 400, content)
+                self.assertEqual(response.json(), {"related_ref": ["Manage shared task links from the project."]})
             else:
                 # Only nested change validation and stale/signed prep runs
                 # can fail at the payload boundary. Don't count bad syntax

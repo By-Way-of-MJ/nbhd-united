@@ -1899,6 +1899,7 @@ def assignment_for_task(task):
         SharedGoalStepAssignment.objects.filter(
             task_id=task.id,
             membership__tenant_id=task.tenant_id,
+            membership__shared_goal_id=F("step__shared_goal_id"),
             membership__status="active",
             status="accepted",
         )

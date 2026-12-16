@@ -153,18 +153,32 @@ class TaskLinkageTest(TestCase):
         self.mission = services.create_mission(self.a, self.a.user, str(self.edge.id), title="July Steps")
 
     def test_completing_linked_task_appends_update_once(self):
+        from . import project_services
+
+        step, task = project_services.add_owned_step(self.a, self.a.user, self.mission.id, title="Walk 10k")
+        # Backfilled Tasks retain their legacy goal reference and private title.
+        task.related_ref = {"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.mission.id)}
+        task.title = "Private walking route"
+        task.save(update_fields=["related_ref", "title"])
+        updates = SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed")
+        self.assertFalse(updates.exists())
+        task.complete()
+        update = updates.get()
+        self.assertEqual(update.text, step.title)
+        self.assertNotEqual(update.text, task.title)
+        task.save()
+        self.assertEqual(updates.get().pk, update.pk)
+
+    def test_completing_unassigned_legacy_task_appends_nothing(self):
         task = Task.objects.create(
             tenant=self.a,
-            title="Walk 10k",
+            title="Private walking route",
             related_ref={"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.mission.id)},
         )
-        # Not complete yet → no update.
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 0)
+        updates = SharedGoalUpdate.objects.filter(shared_goal=self.mission)
+        before = updates.count()
         task.complete()
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 1)
-        # Re-save the done task → still one (idempotent).
-        task.save()
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 1)
+        self.assertEqual(updates.count(), before)
 
     def test_unlinked_task_no_update(self):
         task = Task.objects.create(tenant=self.a, title="unrelated")

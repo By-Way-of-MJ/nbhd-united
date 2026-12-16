@@ -201,12 +201,14 @@ class TaskDetailView(APIView):
         return Response(TaskSerializer(task, context=_owner_ctx(tenant, [task])).data)
 
     def patch(self, request, task_id):
+        from django.db import transaction
+
         from .lifecycle_serializers import TaskSerializer
         from .models import Task
 
         tenant = _get_tenant(request.user)
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
-        if task is None:
+        tasks = Task.objects.filter(tenant=tenant, id=task_id)
+        if not tasks.exists():
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
 
         authored_data, receipts = _author_owner_input(
@@ -214,16 +216,16 @@ class TaskDetailView(APIView):
             request.data,
             seam="journal.owner.task.patch",
             model_label="journal.Task",
-            receipts=task.pii_receipts,
         )
-        serializer = TaskSerializer(
-            task,
-            data=authored_data,
-            partial=True,
-            context={"tenant": tenant},
-        )
-        serializer.is_valid(raise_exception=True)
-        serializer.save(pii_receipts=receipts)
+        # Like runtime PATCH, author outside the lock, then validate and save
+        # the current row. A concurrent project adoption may have linked it.
+        with transaction.atomic():
+            task = tasks.select_for_update().first()
+            if task is None:
+                return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
+            serializer = TaskSerializer(task, data=authored_data, partial=True, context={"tenant": tenant})
+            serializer.is_valid(raise_exception=True)
+            serializer.save(pii_receipts={**(task.pii_receipts or {}), **receipts})
         return Response(TaskSerializer(task, context=_owner_ctx(tenant, [task])).data)
 
     def delete(self, request, task_id):
