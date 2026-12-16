@@ -287,6 +287,10 @@ STEWARD_OPENROUTER_CANARY_TENANT_ID = env(
 # Fleet-go is a deliberate follow-up, not a side effect of deploying this code.
 TASK_HYGIENE_TENANT_IDS = env("TASK_HYGIENE_TENANT_IDS", default="")
 
+# Meditation trend signals canary gate — comma-separated tenant UUIDs or "*";
+# EMPTY MEANS NOBODY (raw words/stars/goals stay in the prompt when unset).
+MEDITATION_TRENDS_TENANT_IDS = env("MEDITATION_TRENDS_TENANT_IDS", default="")
+
 # Tenants whose containers must never idle-hibernate (comma-separated UUIDs).
 # Used for the App Store review demo account while a build waits for review —
 # a sleeping container made App Review see endless loading (2.2.3, 2026-10-14).
