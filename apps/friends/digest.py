@@ -16,6 +16,7 @@ import logging
 from django.utils import timezone
 
 from . import access
+from .mission_actions import MissionAction as A
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ def run_weekly_mission_digest(now=None) -> dict:
         missions = [
             m.shared_goal
             for m in rows
-            if access.mission_memberships()
+            if access.authorize_mission(tenant, A.LINKED, {})
             .filter(id=m.id)
             .exclude(last_digest_window=window)
             .update(last_digest_window=window)

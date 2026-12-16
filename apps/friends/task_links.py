@@ -55,23 +55,14 @@ def _on_task_saved(sender, instance, **kwargs) -> None:
         from django.db import transaction
 
         from . import access, project_services, services
+        from .mission_actions import MissionAction
 
         # Savepoint keeps a bookkeeping failure from poisoning Task.save's txn.
         with transaction.atomic(), access.backstop_service_context():
-            assignment = access.assignment_for_task(instance)
-            if assignment is None:
+            current = access.authorize_mission(instance.tenant, MissionAction.COMPLETE_TASK, {"linked_task": instance})
+            if current is None:
                 return
-            expected = assignment.step.shared_goal_id if legacy else assignment.step_id
-            if str(expected) != str(related["object_id"]):
-                return
-
-            goal, member = access.lock_project(instance.tenant, assignment.step.shared_goal_id)
-            # Re-check the exact link after the project lock. A leave, release
-            # or reassignment while waiting must not authorize this completion.
-            current = access.assignment_for_task(instance)
-            if current is None or current.step_id != assignment.step_id or current.membership_id != member.id:
-                return
-            step = current.step
+            step, goal = current.step, current.step.shared_goal
             project_services._finish(goal, step, instance.tenant, None)
             if (
                 not access.mission_updates_all()

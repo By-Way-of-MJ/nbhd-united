@@ -22,6 +22,8 @@ from rest_framework.views import APIView
 from apps.billing.services import record_usage
 from apps.common.tenant_tz import safe_zoneinfo, tenant_today, tenant_tz_name
 from apps.common.windows import Window, resolve_window
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 from apps.integrations.confirmation_tokens import (
     CONFIRM_TOKEN_MAX_AGE_SECONDS,
     confirm_token_failure,
@@ -1290,7 +1292,6 @@ class RuntimeTaskListCreateView(KnownValueResponseGuardMixin, APIView):
 
     def get(self, request, tenant_id):
         from apps.journal.lifecycle_serializers import TaskCompactSerializer, TaskSerializer
-        from apps.journal.models import Task
         from apps.journal.status_projection import task_staleness
 
         auth_failure = _internal_auth_or_401(request, tenant_id)
@@ -1302,7 +1303,7 @@ class RuntimeTaskListCreateView(KnownValueResponseGuardMixin, APIView):
             return tenant_failure
 
         today = _tenant_today(tenant)
-        qs = Task.objects.filter(tenant=tenant)
+        qs = mission_access.authorize_mission(tenant, MissionAction.NBHD_TASK_LIST, {})
         for field in ("status", "pillar"):
             value = request.query_params.get(field)
             if value:
@@ -1396,6 +1397,7 @@ class RuntimeTaskListCreateView(KnownValueResponseGuardMixin, APIView):
         if tenant_failure is not None or tenant is None:
             return tenant_failure
 
+        tenant = mission_access.authorize_mission(tenant, MissionAction.NBHD_TASK_CREATE, {})
         blocked = assert_write_allowed_for_document_turn(tenant)
         if blocked is not None:
             return blocked
@@ -1507,7 +1509,6 @@ class RuntimeTaskDetailView(APIView):
 
     def get(self, request, tenant_id, task_id):
         from apps.journal.lifecycle_serializers import TaskSerializer
-        from apps.journal.models import Task
 
         auth_failure = _internal_auth_or_401(request, tenant_id)
         if auth_failure is not None:
@@ -1517,7 +1518,7 @@ class RuntimeTaskDetailView(APIView):
         if tenant_failure is not None or tenant is None:
             return tenant_failure
 
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
+        task = mission_access.authorize_mission(tenant, MissionAction.NBHD_TASK_GET, {"task_id": task_id}).first()
         if task is None:
             return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1539,7 +1540,6 @@ class RuntimeTaskDetailView(APIView):
         then finds nothing and 404s.
         """
         from apps.journal.lifecycle_serializers import TaskSerializer
-        from apps.journal.models import Task
 
         auth_failure = _internal_auth_or_401(request, tenant_id)
         if auth_failure is not None:
@@ -1548,9 +1548,10 @@ class RuntimeTaskDetailView(APIView):
         tenant, tenant_failure = _load_tenant_or_404(tenant_id)
         if tenant_failure is not None or tenant is None:
             return tenant_failure
+        tasks = mission_access.authorize_mission(tenant, MissionAction.NBHD_TASK_UPDATE, {"task_id": task_id})
         record_runtime_write_activity(tenant)
 
-        if not Task.objects.filter(tenant=tenant, id=task_id).exists():
+        if not tasks.exists():
             return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
 
         # Authoring runs BEFORE the transaction opens. Runtime authoring is now
@@ -1583,7 +1584,7 @@ class RuntimeTaskDetailView(APIView):
                 model_label="journal.Task",
             )
             with transaction.atomic():
-                task = Task.objects.select_for_update().filter(tenant=tenant, id=task_id).first()
+                task = tasks.select_for_update().first()
                 if task is None:
                     return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
                 if notes_snapshot is not None and task.description != notes_snapshot:
@@ -1642,7 +1643,6 @@ class RuntimeTaskDetailView(APIView):
         intent — a subtask added between preview and confirm would be destroyed
         by a "yes" that was given before it existed.
         """
-        from apps.journal.models import Task
 
         auth_failure = _internal_auth_or_401(request, tenant_id)
         if auth_failure is not None:
@@ -1651,13 +1651,14 @@ class RuntimeTaskDetailView(APIView):
         tenant, tenant_failure = _load_tenant_or_404(tenant_id)
         if tenant_failure is not None or tenant is None:
             return tenant_failure
+        tasks = mission_access.authorize_mission(tenant, MissionAction.NBHD_TASK_DELETE, {"task_id": task_id})
 
         # Only a real JSON ``true`` proceeds. A string "true", a form post, a
         # missing body — everything else falls back to the preview. Failing
         # closed costs one extra round trip; failing open costs the user's data.
         body = request.data if isinstance(request.data, dict) else {}
         if body.get("confirm") is not True:
-            task = Task.objects.filter(tenant=tenant, id=task_id).first()
+            task = tasks.first()
             if task is None:
                 return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
             descendants = _task_descendant_ids(task, tenant=tenant)
@@ -1678,7 +1679,7 @@ class RuntimeTaskDetailView(APIView):
         # sequence so a racing PATCH cannot resurrect it (see ``patch``) and the
         # counts cannot shift between the check and the delete.
         with transaction.atomic():
-            task = Task.objects.select_for_update().filter(tenant=tenant, id=task_id).first()
+            task = tasks.select_for_update().first()
             if task is None:
                 return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1755,7 +1756,6 @@ class _RuntimeTaskTransitionView(APIView):
 
     def post(self, request, tenant_id, task_id):
         from apps.journal.lifecycle_serializers import TaskSerializer
-        from apps.journal.models import Task
 
         auth_failure = _internal_auth_or_401(request, tenant_id)
         if auth_failure is not None:
@@ -1764,13 +1764,16 @@ class _RuntimeTaskTransitionView(APIView):
         tenant, tenant_failure = _load_tenant_or_404(tenant_id)
         if tenant_failure is not None or tenant is None:
             return tenant_failure
+        tasks = mission_access.authorize_mission(
+            tenant, MissionAction("nbhd_task_" + self.transition_method), {"task_id": task_id}
+        )
         record_runtime_write_activity(tenant)
 
         # Runtime authoring here is detector-deferred (DB/local masking only).
         # Lock through the receipt merge and status change, so a simultaneous
         # PATCH or deletion cannot be overwritten or resurrected.
         with transaction.atomic():
-            task = Task.objects.select_for_update().filter(tenant=tenant, id=task_id).first()
+            task = tasks.select_for_update().first()
             if task is None:
                 return Response({"error": "task_not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -6303,6 +6306,7 @@ class RuntimeProposeShareView(RLSRequestTransactionMixin, APIView):
         tenant, tenant_failure = _load_tenant_or_404(tenant_id)
         if tenant_failure is not None or tenant is None:
             return tenant_failure
+        tenant = mission_access.authorize_mission(tenant, MissionAction.NBHD_PROPOSE_LESSON_SHARE, {})
         record_runtime_write_activity(tenant)
         if not getattr(tenant, "friends_agent_propose_enabled", False):
             return Response(

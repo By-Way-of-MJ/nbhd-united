@@ -10,13 +10,13 @@ from django.db.models import F, Q
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic import ValidationError as PydanticValidationError
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 
 from . import access
+from .mission_actions import MissionAction as A
 from .models import StepPrep
 from .project_hygiene import UNTRUSTED_RULE, fence
 from .project_prep_scheduling import run_soon
-from .project_services import _row
 
 
 class PrepNext(BaseModel):
@@ -72,17 +72,14 @@ def _iso(value):
 @transaction.atomic
 def runtime_next(tenant, data, *, update=False):
     _validate(PrepNext, data)
+    rows = access.authorize_mission(tenant, A.NBHD_STEP_PREP_UPDATE_NEXT if update else A.NBHD_STEP_PREP_NEXT, {})
     access.stop_ineligible_step_preps(tenant)
     if not update:
-        rows = (
-            access.my_step_preps(tenant)
-            .filter(status="working")
-            .filter(Q(last_run_at__isnull=True) | Q(updated_at__gt=F("last_run_at"), answer__gt=""))
+        rows = rows.filter(status="working").filter(
+            Q(last_run_at__isnull=True) | Q(updated_at__gt=F("last_run_at"), answer__gt="")
         )
     else:
-        rows = access.step_preps_with_unseen_notes(tenant).filter(
-            status__in=["ready", "stuck"], last_run_at__isnull=False
-        )
+        rows = rows.filter(status__in=["ready", "stuck"], last_run_at__isnull=False)
     rows = rows.select_related("step__shared_goal").select_for_update(of=("self",))
     for prep in rows.order_by("created_at", "id"):
         notes = []
@@ -137,21 +134,8 @@ def runtime_next(tenant, data, *, update=False):
     return {"job": None}
 
 
-def _runtime_row(tenant, prep_id, run_token):
-    access.stop_ineligible_step_preps(tenant)
-    prep = access.my_step_preps(tenant).select_for_update(of=("self",)).filter(id=prep_id).first()
-    if prep is None:
-        raise NotFound("No such preparation.")
-    if prep.status == "stopped":
-        raise ValidationError("This preparation has stopped.")
-    try:
-        snapshot = signing.loads(run_token, salt="step-prep-run", max_age=24 * 60 * 60)
-    except signing.BadSignature as exc:
-        raise ValidationError("Call next again before saving or reporting.") from exc
-    expected = {"tenant": str(tenant.id), "id": str(prep.id), "version": _iso(prep.updated_at)}
-    if not isinstance(snapshot, dict) or {k: snapshot.get(k) for k in expected} != expected:
-        raise ValidationError("The preparation changed. Call next again.")
-    return prep, snapshot
+def _runtime_row(tenant, action, prep_id, run_token):
+    return access.authorize_mission(tenant, action, {"prep_id": prep_id, "run_token": run_token})
 
 
 def runtime_save(tenant, data):
@@ -159,7 +143,7 @@ def runtime_save(tenant, data):
 
     spec = _validate(PrepSave, data)
     with transaction.atomic():
-        prep, _snapshot = _runtime_row(tenant, spec.id, spec.run_token)
+        prep, _snapshot = _runtime_row(tenant, A.NBHD_STEP_PREP_SAVE, spec.id, spec.run_token)
         slug = f"step-prep-{prep.id}"
         title = prep.brief["title"]
     # Authoring may call out: release the row and request transaction first.
@@ -167,7 +151,7 @@ def runtime_save(tenant, data):
     failure = None
     with transaction.atomic():
         try:
-            prep, _snapshot = _runtime_row(tenant, spec.id, spec.run_token)
+            prep, _snapshot = _runtime_row(tenant, A.NBHD_STEP_PREP_SAVE, spec.id, spec.run_token)
         except (NotFound, ValidationError) as exc:
             # Stop may have run before this write landed. Commit the cleanup
             # before refusing; don't remove a newer concurrent replacement.
@@ -184,7 +168,7 @@ def runtime_save(tenant, data):
 @transaction.atomic
 def runtime_report(tenant, data):
     spec = _validate(PrepReport, data)
-    prep, snapshot = _runtime_row(tenant, spec.id, spec.run_token)
+    prep, snapshot = _runtime_row(tenant, A.NBHD_STEP_PREP_REPORT, spec.id, spec.run_token)
     if snapshot.get("cursor") != _iso(spec.last_seen_note_at):
         raise ValidationError("The note cursor was not returned by next. Call next again.")
     if spec.status == "ready" and not prep.doc_slug:
@@ -226,13 +210,10 @@ def payload(prep):
 
 @transaction.atomic
 def start(tenant, user, mission_id, step_id):
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal).select_related("shared_goal"), step_id)
-    if not access.project_assignments(goal).filter(step=step, membership=member, status="accepted").exists():
-        raise PermissionDenied("Only a member holding this step can prepare it.")
-    if step.status not in {"open", "in_progress"}:
-        raise ValidationError("Only an open step can be prepared.")
-    prep = access.my_step_preps(tenant).select_for_update(of=("self",)).filter(membership=member, step=step).first()
+    grant = access.authorize_mission(
+        tenant, A.START, {"mission_id": mission_id, "step_id": step_id, "user_id": user.id}
+    )
+    member, step, prep = grant.member, grant.step, grant.prep
     if prep is not None and prep.status != StepPrep.Status.STOPPED:
         prep.step = step
         return prep
@@ -263,32 +244,16 @@ def start(tenant, user, mission_id, step_id):
     return prep
 
 
-def _mine(tenant, mission_id, step_id):
-    # Serialize the holding check with step-back and removal (project, then prep).
-    # Let eligibility hide finished projects with the same 404 as any stale prep.
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    prep = (
-        access.eligible_step_preps(tenant)
-        .select_related("step__shared_goal")
-        .select_for_update(of=("self",))
-        .filter(membership=member, step_id=step_id, step__shared_goal=goal)
-        .first()
-    )
-    if prep is None:
-        raise NotFound("No such preparation.")
-    return prep
-
-
 @transaction.atomic
 def stop(tenant, mission_id, step_id):
-    prep = _mine(tenant, mission_id, step_id)
+    prep = access.authorize_mission(tenant, A.STOP, {"mission_id": mission_id, "step_id": step_id}).prep
     access.delete_step_prep_pages(tenant, [prep.id])
     return access.update_step_prep(tenant, prep, status=StepPrep.Status.STOPPED, doc_slug="")
 
 
 @transaction.atomic
 def choose(tenant, mission_id, step_id, choice):
-    prep = _mine(tenant, mission_id, step_id)
+    prep = access.authorize_mission(tenant, A.CHOOSE, {"mission_id": mission_id, "step_id": step_id}).prep
     if prep.status != StepPrep.Status.NEEDS_CHOICE:
         raise ValidationError("This preparation is not waiting for a choice.")
     from apps.pii.redactor import rehydrate_for_tenant
@@ -310,11 +275,11 @@ def choose(tenant, mission_id, step_id, choice):
 
 
 def list_mine(tenant):
+    rows = access.authorize_mission(tenant, A.PREPS, {})
     access.stop_ineligible_step_preps(tenant)
     return [
         payload(prep)
-        for prep in access.my_step_preps(tenant)
-        .exclude(status=StepPrep.Status.STOPPED)
+        for prep in rows.exclude(status=StepPrep.Status.STOPPED)
         .select_related("step__shared_goal", "tenant")
         .order_by("-created_at", "-id")
     ]

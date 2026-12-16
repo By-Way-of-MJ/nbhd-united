@@ -20,6 +20,8 @@ from django.db import transaction
 
 from apps.router.chat_gates import _tenant_allowed
 
+from .mission_actions import MissionAction as A
+
 logger = logging.getLogger(__name__)
 
 TITLE_CAP = 60
@@ -126,7 +128,7 @@ def _members(goal, *, ids=None, statuses=("active",)):
     from . import access
 
     qs = (
-        access.mission_memberships()
+        access.mission_memberships(for_delivery=True)
         .filter(shared_goal=goal, status__in=list(statuses))
         .select_related("user", "tenant")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -151,8 +153,26 @@ def notify_prep_result(prep) -> None:
     }[prep.status].format(step=_short(step.title))
 
     def fn():
+        from . import access
+
+        # The holder can leave, release or stop after the report commits.
+        with access.backstop_service_context():
+            holders = _members(goal, ids=[membership_id])
+            if (
+                not holders
+                or not access.authorize_mission(holders[0].tenant, A.PREPS, {})
+                .filter(
+                    pk=prep.pk,
+                    membership_id=membership_id,
+                    step_id=step.id,
+                    status=prep.status,
+                    updated_at=prep.updated_at,
+                )
+                .exists()
+            ):
+                return
         _deliver(
-            _members(goal, ids=[membership_id]),
+            holders,
             ptype="prep_result",
             body=body,
             mission_id=goal.id,
@@ -240,7 +260,7 @@ def notify_step_answer(goal, step, answer: str, responder_tenant, asker_tenant_i
         from . import access
 
         asker = (
-            access.mission_memberships()
+            access.mission_memberships(for_delivery=True)
             .filter(shared_goal=goal, tenant_id=asker_tenant_id, status="active")
             .select_related("user", "tenant")
             .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -470,7 +490,7 @@ def run_due_nudges(now=None) -> dict:
         if local.hour != NUDGE_LOCAL_HOUR or due != local.date() + timedelta(days=1):
             continue
         with access.backstop_service_context():
-            if row.due_nudged_for == due or not access.claim_due_nudge(row.id, due):
+            if row.due_nudged_for == due or not access.claim_due_nudge(tenant, row.id, due):
                 continue
         claimed += 1
         body = f"“{_short(row.step.title)}” is due tomorrow"
@@ -522,7 +542,7 @@ def run_still_yours_nudges(now=None) -> dict:
         if row.responded_at and row.responded_at > now - timedelta(days=QUIET_AFTER_DAYS):
             continue
         with access.backstop_service_context():
-            if row.still_yours_nudged_for == due or not access.claim_still_yours_nudge(row.id, due):
+            if row.still_yours_nudged_for == due or not access.claim_still_yours_nudge(tenant, row.id, due):
                 continue
         claimed += 1
         asked_today.add(tenant.id)
