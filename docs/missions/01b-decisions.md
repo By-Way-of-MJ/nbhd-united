@@ -33,3 +33,7 @@ These are live today, independent of Missions, and go first as their own small P
 ## UI reference
 
 The approved-direction mockup is https://claude.ai/artifact/YTHzwpCgMZZDyk1eTVxukg (8 screens: Mission home with Needs you, big mission member and organizer views, new ask sheet, ask page with private prep, small friends mission, per-mission sharing, how taken-on asks reach Horizons and Sky).
+
+## Phase 2 accepted (2026-12-16, orchestrator)
+
+`02-proposal.md` is accepted as written, including its §9 defaults (large = above 12 active+invited and stays large; no silent owner promotion; private Task edits stay private; 7-day links; workout completion is the only first sharing kind). Phase 3 starts with slice 0a–0d, one small PR each, red-then-green tests, nothing merged or deployed without MJ. Slice 3 is the first thing MJ can use on his phone.
