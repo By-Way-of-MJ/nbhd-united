@@ -1477,13 +1477,12 @@ def _active_memberships(actor):
     return mission_memberships().filter(tenant_id=actor.id, user_id=actor.user_id, status="active")
 
 
-def _item(rows, pk):
-    try:
-        item = rows.filter(pk=pk).first()
-    except (ValidationError, ValueError, TypeError):
-        item = None
+def _item(rows, pk, *, missing="No such project item."):
+    from .project_services import _uuid
+
+    item = rows.filter(pk=_uuid(pk)).first()
     if item is None:
-        raise NotFound("No such project item.")
+        raise NotFound(missing)
     return item
 
 
@@ -1550,7 +1549,8 @@ def _step_editor(grant, step):
 
 def _step_grant(grant, action, scope):
     goal, member = grant.goal, grant.member
-    step = grant.step = _item(project_steps(goal), scope.get("step_id"))
+    missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such project item."
+    step = grant.step = _item(project_steps(goal), scope.get("step_id"), missing=missing)
     step.shared_goal = goal
     assignments = project_assignments(goal).filter(step=step)
     mine = assignments.filter(membership=member)
@@ -1611,7 +1611,7 @@ def _step_grant(grant, action, scope):
         rows = eligible_step_preps(member.tenant_id).select_related("step__shared_goal").select_for_update(of=("self",))
         grant.prep = rows.filter(membership=member, step=step).first()
         if grant.prep is None or str(scope.get("prep_id", grant.prep.pk)) != str(grant.prep.pk):
-            raise NotFound("No such preparation.")
+            raise NotFound(missing)
     elif action == A.CONFIRM:
         if step.status != "in_review":
             raise BadRequest("This step isn't waiting for a look.")
@@ -1626,6 +1626,8 @@ def _step_grant(grant, action, scope):
 
 def _bind_children(actor, action, scope, grant):
     goal, member = grant.goal, grant.member
+    if action in OWNER_ACTIONS and not can_edit_project(member.role):
+        raise Forbidden(OWNER_ACTIONS[action])
     if action in {A.CREATE_STEP, A.EDIT_STEP} and scope.get("milestone_id"):
         _item(project_milestones(goal), scope["milestone_id"])
     if action in STEP_ACTIONS:
@@ -1686,8 +1688,6 @@ def _bind_children(actor, action, scope, grant):
         from apps.journal.models import Goal
 
         grant.target = _item(Goal.objects.filter(tenant=actor), scope["goal_id"])
-    if action in OWNER_ACTIONS and not can_edit_project(member.role):
-        raise Forbidden(OWNER_ACTIONS[action])
     if action == A.INVITE:
         grant.target = [assert_neighbors(actor, pk) for pk in scope["friendship_ids"]]
 

@@ -24,7 +24,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 from pydantic import ValidationError as PydanticValidationError
-from rest_framework.exceptions import APIException, NotFound, ValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 from apps.common.tenant_tz import tenant_today
 from apps.orchestrator.envelope_registry import suppress_refresh
@@ -554,10 +554,10 @@ def publish_draft(tenant, user, draft_id, extra_member_friendship_ids=None) -> d
 # ── Proposals ────────────────────────────────────────────────────────────────
 
 
-def _project_for(tenant, mission_id, *, lock=False):
-    grant = access.authorize_mission(
-        tenant, A.NBHD_PROJECT_PROPOSE_CHANGE if lock else A.PLAN, {"mission_id": mission_id}
-    )
+def _project_for(tenant, mission_id):
+    if not projects_v2_enabled(tenant):
+        raise PermissionDenied("Shared projects aren't enabled for this account yet.")
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
     return grant.goal, grant.member
 
 
