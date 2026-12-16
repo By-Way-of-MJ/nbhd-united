@@ -542,7 +542,7 @@ def ask(tenant, user, mission_id, step_id, membership_ids):
         if not created and assignment.status in {"accepted", "asked"}:
             continue
         if not created:
-            # Reusing an old assignment must never restart its prior preparation.
+            # Legacy guard for preps left live by older versions when a holder stepped back.
             access.retire_step_preps(goal, [step.id], membership=member)
         assignment.status = "asked"
         assignment.asked_by = tenant

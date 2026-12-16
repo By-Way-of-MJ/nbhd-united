@@ -1,13 +1,18 @@
 """Project children must belong to the requested project, owner and current holder."""
 
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from io import StringIO
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.apps import apps
+from django.core.management import call_command
 from django.db import connection, transaction
 from django.test import TestCase, override_settings
 
 from apps.journal.models import Document, Task
+from apps.tenants.middleware import set_rls_context
 
 from . import access, project_notes, services
 from . import project_services as projects
@@ -288,37 +293,72 @@ class ProjectChildTests(TestCase):
         self.assert_stopped(prep)
 
     @override_settings(FRIENDS_DB_BACKSTOP=True)
-    def test_owner_retirement_under_app_role_restores_tenant_isolation(self):
+    def test_delete_and_remove_retire_holder_prep_under_app_role(self):
         prep = self.waiting(self.holder, self.step)
-        page = Document.objects.filter(tenant=self.holder, slug=prep.doc_slug)
         with transaction.atomic(), connection.cursor() as cur:
             cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            # Use the boot command and the migrated step policy. Preps and pages have no policies.
+            call_command("disable_rls", stdout=StringIO())
             cur.execute("GRANT USAGE ON SCHEMA public TO app_user")
-            # Match disable_rls at boot for the deletion collector and the
-            # Document post_delete cache signal, which reads instance.tenant.
-            for table in ("tenants", "journal_document_chunks", "journal_tasks", "journal_goals"):
-                cur.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
-            cur.execute("GRANT SELECT ON shared_goal_steps, shared_goal_memberships, tenants TO app_user")
-            cur.execute("GRANT SELECT, UPDATE ON friends_step_preps TO app_user")
-            cur.execute("GRANT SELECT, DELETE ON journal_document, journal_document_chunks TO app_user")
-            cur.execute("GRANT SELECT, UPDATE ON journal_tasks, journal_goals TO app_user")
-            # Simulate tenant isolation on the private tables for this transaction only.
-            for table in ("friends_step_preps", "journal_document", "shared_goal_memberships"):
-                cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
-                cur.execute(
-                    f"CREATE POLICY test_prep_owner ON {table} TO app_user USING ("
-                    "tenant_id::text = current_setting('app.tenant_id', true) OR "
-                    "current_setting('app.service_role', true) = 'true')"
-                )
-            cur.execute(
-                "SELECT set_config('app.tenant_id', %s, true), set_config('app.service_role', '', true)",
-                [str(self.owner.pk)],
-            )
+            cur.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user")
             cur.execute("SET LOCAL ROLE app_user")
-            self.assertFalse(page.exists())
-            access.retire_step_preps(self.goal, [self.step.pk], membership=self.members[self.holder.pk])
-            cur.execute("SELECT current_setting('app.tenant_id'), current_setting('app.service_role')")
-            self.assertEqual(cur.fetchone(), (str(self.owner.pk), ""))
-            cur.execute("RESET ROLE")
-            self.assert_stopped(prep)
+            set_rls_context(tenant_id=self.owner.pk, user_id=self.owner.user_id, as_tenant=True)
+            steps = access.project_steps(self.goal).filter(pk=self.step.pk)
+            page = Document.objects.filter(tenant=self.holder, kind="prep", slug=prep.doc_slug)
+            for action in ("delete", "remove"):
+                with self.subTest(action=action), transaction.atomic():
+                    self.assertTrue(steps.exists())
+                    self.assertTrue(page.exists())
+                    if action == "delete":
+                        projects.delete_project(self.owner, self.goal.pk)
+                        self.assertFalse(steps.exists())
+                    else:
+                        projects.change_member(
+                            self.owner,
+                            self.owner.user,
+                            self.goal.pk,
+                            self.assignment.membership_id,
+                            {"version": self.goal.version},
+                        )
+                        self.assertTrue(steps.exists())
+                    cur.execute("SELECT current_setting('app.tenant_id'), current_setting('app.service_role')")
+                    self.assertEqual(cur.fetchone(), (str(self.owner.pk), ""))
+                    self.assert_stopped(prep)
+                    set_rls_context(tenant_id=self.holder.pk, user_id=self.holder.user_id, as_tenant=True)
+                    self.assertFalse(steps.exists())
+                    transaction.set_rollback(True)
             transaction.set_rollback(True)
+
+    def run_prep_backfill(self):
+        migration = import_module("apps.friends.migrations.0024_retire_closed_step_preps")
+        with connection.schema_editor() as editor:
+            migration.retire_closed_step_preps(apps, editor)
+
+    def test_backfill_retires_closed_steps_only_and_is_idempotent(self):
+        live = self.waiting(self.holder, self.step)
+        closed = []
+        for status in ("done", "in_review", "skipped"):
+            step = access.project_steps(self.goal).create(
+                shared_goal=self.goal, created_by=self.owner, title=status, status=status
+            )
+            closed.append(self.waiting(self.holder, step))
+        other = Document.objects.create(tenant=self.peer, kind="prep", slug=closed[0].doc_slug, title="Unrelated")
+        # An old page can outlive its stored coordinate.
+        StepPrep.objects.filter(pk=closed[0].pk).update(doc_slug="")
+        self.run_prep_backfill()
+        for prep in closed:
+            self.assert_stopped(prep)
+        live.refresh_from_db()
+        self.assertEqual(live.status, "needs_choice")
+        self.assertTrue(Document.objects.filter(tenant=self.holder, slug=live.doc_slug).exists())
+        self.assertTrue(Document.objects.filter(pk=other.pk).exists())
+        before = snapshot((StepPrep, Document))
+        self.run_prep_backfill()
+        self.assertEqual(snapshot((StepPrep, Document)), before)
+
+    def test_backfill_stops_open_step_before_project_reopens(self):
+        prep = self.waiting(self.holder, self.step)
+        access.set_mission_status(self.goal, "achieved")
+        self.run_prep_backfill()
+        projects.finish_project(self.owner, self.owner.user, self.goal.pk, {"version": self.goal.version}, reopen=True)
+        self.assert_stopped(prep)
