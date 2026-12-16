@@ -161,6 +161,7 @@ def finish_project(tenant, user, mission_id, data, *, reopen=False):
     goal.version += 1
     goal.save(update_fields=["status", "achieved_at", "version"])
     if not reopen:
+        access.retire_step_preps(goal, None)
         access.expire_project_proposals(goal)
     services._append_update(goal, tenant, user, "project_reopened" if reopen else "project_finished")
     return {
@@ -226,6 +227,7 @@ def delete_project(tenant, mission_id):
         status="left", left_at=timezone.now()
     )
     access.set_mission_status(goal, "abandoned")
+    access.retire_step_preps(goal, None)
     access.expire_project_proposals(goal)
 
 
@@ -481,6 +483,15 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
         return results
 
 
+def _set_step_status(goal, step, status, *, changed=()):
+    """Save a transition and its accompanying edits under the caller's project lock."""
+    step.status = status
+    step.version += 1
+    step.save(update_fields=["status", "version", *changed])
+    if status in {"done", "in_review", "skipped"}:
+        access.retire_step_preps(goal, [step.id])
+
+
 def patch_step(tenant, mission_id, step_id, data):
     from apps.journal.models import Task
     from apps.pii.authoring import author_text, truncate_placeholder_safe
@@ -515,10 +526,14 @@ def patch_step(tenant, mission_id, step_id, data):
         if mirror and (assignment.task_id if assignment else None) != linked_task_id:
             raise Conflict()
         _validate_step(goal, fields, step)
+        status = fields.pop("status", None)
         for key, value in fields.items():
             setattr(step, key, value)
-        step.version += 1
-        step.save()
+        if status is not None:
+            _set_step_status(goal, step, status, changed=fields)
+        else:
+            step.version += 1
+            step.save(update_fields=["version", *fields])
         if task:
             update_fields = ["updated_at"]
             if {"start_date", "due_date"} & fields.keys():
@@ -538,6 +553,7 @@ def delete_step(tenant, mission_id, step_id):
     goal, member = access.lock_project(tenant, mission_id)
     step = _row(access.project_steps(goal), step_id)
     _assert_step_editor(goal, member, step)
+    access.retire_step_preps(goal, [step.id])
     step.delete()
     _refresh_milestones(goal, tenant, None)
 
@@ -567,6 +583,9 @@ def ask(tenant, user, mission_id, step_id, membership_ids):
         )
         if not created and assignment.status in {"accepted", "asked"}:
             continue
+        if not created:
+            # Reusing an old assignment must never restart its prior preparation.
+            access.retire_step_preps(goal, [step.id], membership=member)
         assignment.status = "asked"
         assignment.asked_by = tenant
         assignment.asked_at = timezone.now()
@@ -705,14 +724,12 @@ def _refresh_milestones(goal, tenant, user):
 
 
 _FINISH_FIELDS = [
-    "status",
     "completed_at",
     "completed_by",
     "done_note",
     "done_link",
     "reviewed_at",
     "reviewed_by",
-    "version",
 ]
 
 
@@ -723,11 +740,10 @@ def _finish(goal, step, tenant, user, *, reopen=False, note="", link=""):
     if reopen:
         if step.status == "open":
             return
-        step.status, step.completed_at, step.completed_by = "open", None, None
+        step.completed_at, step.completed_by = None, None
         step.done_note = step.done_link = ""
         step.reviewed_at = step.reviewed_by = None
-        step.version += 1
-        step.save(update_fields=_FINISH_FIELDS)
+        _set_step_status(goal, step, "open", changed=_FINISH_FIELDS)
         _refresh_milestones(goal, tenant, user)
         return
     if step.status in {"done", "in_review"}:
@@ -735,9 +751,8 @@ def _finish(goal, step, tenant, user, *, reopen=False, note="", link=""):
     step.completed_at, step.completed_by = timezone.now(), tenant
     step.done_note, step.done_link = note, link
     # Park only if someone is able to give the look; otherwise it would wait forever.
-    step.status = "in_review" if step.needs_review and _can_anyone_look(goal, step, tenant) else "done"
-    step.version += 1
-    step.save(update_fields=_FINISH_FIELDS)
+    status = "in_review" if step.needs_review and _can_anyone_look(goal, step, tenant) else "done"
+    _set_step_status(goal, step, status, changed=_FINISH_FIELDS)
     if step.status == "in_review":
         services._append_update(goal, tenant, user, "step_submitted", payload={"step_id": str(step.id)})
         from .project_notifications import notify_step_needs_look
@@ -846,8 +861,7 @@ def _unpark(tenant, user, mission_id, step_id):
         raise PermissionDenied("Only an accepted owner can complete or reopen this step.")
     # The people who held it are gone: their rows become "had this", so the step
     # shows as open again and its creator can edit it.
-    for assignment in held.select_related("membership"):
-        access.stop_released_step_preps(assignment.membership, [step.id])
+    access.retire_step_preps(goal, [step.id])
     held.update(status="released", released_at=timezone.now(), note="")
     _finish(goal, step, tenant, user, reopen=True)
     return step
@@ -895,9 +909,8 @@ def confirm(tenant, user, mission_id, step_id):
         or access.project_assignments(goal).filter(step=step, membership=member, status="accepted").exists()
     ):
         raise PermissionDenied("Someone who didn't do the step takes the second look.")
-    step.status, step.reviewed_at, step.reviewed_by = "done", timezone.now(), tenant
-    step.version += 1
-    step.save(update_fields=["status", "reviewed_at", "reviewed_by", "version"])
+    step.reviewed_at, step.reviewed_by = timezone.now(), tenant
+    _set_step_status(goal, step, "done", changed=["reviewed_at", "reviewed_by"])
     _announce_done(goal, step, tenant, user, credit=step.completed_by)
     from .project_notifications import notify_step_confirmed
 
@@ -1030,8 +1043,7 @@ def _release(goal, member, *, picks=None):
             released.append(row.step)
         else:
             declined.append(row)
-    if released:
-        access.stop_released_step_preps(member, [step.id for step in released])
+    access.retire_step_preps(goal, picks, membership=member)
     return released, declined
 
 
@@ -1053,10 +1065,11 @@ def step_back(tenant, user, mission_id, data):
             if not isinstance(item, dict):
                 raise ValidationError("Choose the steps to let go of.")
             picks[_uuid(item.get("step_id"))] = clean_text(item.get("note"), limit=500)
-        # Validate every supplied ID before acting, including mixed selections.
-        if access.project_steps(goal).filter(pk__in=picks).count() != len(picks):
+        # A step can disappear while the picker is open. Both release and
+        # retirement scope the selected IDs to the locked project.
+        if not access.project_steps(goal).filter(pk__in=picks).exists():
             raise NotFound("No such project item.")
-    released, declined = _release(goal, member, picks=None if release_all else picks)
+    released, declined = _release(goal, member, picks=picks)
     for step in released:
         services._append_update(
             goal, tenant, user, "step_released", payload={"step_id": str(step.id), "membership_id": str(member.id)}

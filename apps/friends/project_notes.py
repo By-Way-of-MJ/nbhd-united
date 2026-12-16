@@ -135,7 +135,7 @@ def delete(tenant, mission_id, note_id):
     note = _row(access.project_notes_all(goal).select_related("author"), note_id)
     if note.author_id != member.id:
         access.assert_project_writable(goal)
-        if member.role != "owner" or note.author.role != "member":
+        if member.role != "owner" or (note.author.role == "owner" and note.author.status == "active"):
             raise PermissionDenied("You cannot delete this person's note.")
     note.deleted_at = timezone.now()
     note.save(update_fields=["deleted_at"])

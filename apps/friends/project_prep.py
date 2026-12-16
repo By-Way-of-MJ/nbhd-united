@@ -265,6 +265,7 @@ def start(tenant, user, mission_id, step_id):
 
 def _mine(tenant, mission_id, step_id):
     # Serialize the holding check with step-back and removal (project, then prep).
+    # Let eligibility hide finished projects with the same 404 as any stale prep.
     goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
     prep = (
         access.eligible_step_preps(tenant)

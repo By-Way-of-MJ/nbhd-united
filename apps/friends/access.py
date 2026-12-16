@@ -24,6 +24,7 @@ a party (IDOR defeated by construction, design §4.5).
 from __future__ import annotations
 
 import contextlib
+from collections import defaultdict
 from datetime import date, timedelta
 
 from django.conf import settings
@@ -2161,23 +2162,46 @@ def eligible_step_preps(tenant):
     return my_step_preps(tenant).filter(_step_prep_eligibility())
 
 
-def _stop_step_preps(tenant, rows):
+def _stop_step_preps(rows):
     """Lock the selected preps and retire only their tenant-scoped pages."""
-    rows = rows.exclude(status="stopped").order_by("id").select_for_update(of=("self",))
-    ids = list(rows.values_list("id", flat=True))
-    if not ids:
+    from .models import StepPrep
+
+    rows = rows.order_by("id").select_for_update(of=("self",))
+    pages = defaultdict(list)
+    for prep_id, tenant_id in rows.values_list("id", "tenant_id"):
+        pages[tenant_id].append(prep_id)
+    if not pages:
         return 0
-    delete_step_prep_pages(tenant, ids)
-    return my_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    # A previous stop may have cleared doc_slug while RLS hid the page.
+    # The prep ID is the last way to find it before a step deletion cascades.
+    for tenant_id, ids in pages.items():
+        delete_step_prep_pages(tenant_id, ids)
+    locked = StepPrep.objects.filter(pk__in=[pk for ids in pages.values() for pk in ids])
+    return locked.exclude(status="stopped", doc_slug="").update(
+        status="stopped", doc_slug="", updated_at=timezone.now()
+    )
 
 
-def stop_released_step_preps(member, step_ids):
-    """Called inside the project release transaction, before the holder can be reassigned."""
-    rows = my_step_preps(member.tenant_id).filter(membership=member, step_id__in=step_ids)
-    return _stop_step_preps(member.tenant_id, rows)
+@transaction.atomic(savepoint=False)
+def retire_step_preps(goal, step_ids, *, membership=None):
+    """After authorization, retire selected holdings. None selects every step in the project."""
+    from .models import StepPrep
+
+    rows = StepPrep.objects.filter(
+        step__shared_goal=goal, membership__shared_goal=goal, tenant_id=F("membership__tenant_id")
+    )
+    if step_ids is not None:
+        rows = rows.filter(step_id__in=step_ids)
+    if membership is not None:
+        rows = rows.filter(membership=membership)
+    # A project owner can end another tenant's holding. Elevate only this
+    # cleanup, deriving the private page coordinates from the locked rows.
+    with backstop_service_context():
+        return _stop_step_preps(rows)
 
 
 @transaction.atomic
 def stop_ineligible_step_preps(tenant):
     """Stop ineligible rows and remove their owner-only pages in bulk."""
-    return _stop_step_preps(tenant, my_step_preps(tenant).exclude(_step_prep_eligibility()))
+    live = my_step_preps(tenant).exclude(status="stopped")
+    return _stop_step_preps(live.exclude(_step_prep_eligibility()))
