@@ -54,6 +54,7 @@ from .models import (
     NeighborProfile,
     SharedGoal,
     SharedGoalMembership,
+    SharedGoalUpdate,
     SharedLesson,
     SkyMembership,
     WormholeVisit,
@@ -1417,27 +1418,26 @@ def mission_memberships(*, for_delivery=False):
     return rows
 
 
-def mission_updates_all():
-    """Full activity stream for internal writes and deduplication."""
-    from .models import SharedGoalUpdate
-
-    return SharedGoalUpdate.objects.all()
-
-
 # Internal throttle records use the existing activity clock but are never member activity.
-STEP_CHANGE_PUSH = "step_changed_push"
-STEP_CANCEL_PUSH = "step_cancelled_push"
+STEP_PUSH_RECEIPT_KINDS = ("step_changed_push", "step_cancelled_push")
+STEP_CHANGE_PUSH, STEP_CANCEL_PUSH = STEP_PUSH_RECEIPT_KINDS
+
+
+def mission_updates_all():
+    """Mission activity across all authors, excluding internal push receipts."""
+    return SharedGoalUpdate.objects.exclude(kind__in=STEP_PUSH_RECEIPT_KINDS)
+
+
+def step_push_receipts():
+    """Only the throttle's step change and cancellation receipts."""
+    return SharedGoalUpdate.objects.filter(kind__in=STEP_PUSH_RECEIPT_KINDS)
 
 
 def mission_updates_for(viewer):
     """Exclude internal receipts and blocked authors before counting or paging activity."""
     if viewer is None:
         raise TypeError("Mission activity requires a viewer.")
-    return (
-        mission_updates_all()
-        .exclude(kind__in=(STEP_CHANGE_PUSH, STEP_CANCEL_PUSH))
-        .exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
-    )
+    return mission_updates_all().exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
 
 
 def pending_goal_actions():

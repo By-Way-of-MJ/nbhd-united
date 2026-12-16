@@ -245,9 +245,9 @@ def _claim_step_changes(goal, members, *, kind):
     """Like step_note, serialize recent-activity checks and inserts under the project lock."""
     from . import access
 
-    updates = access.mission_updates_all()
+    receipts = access.step_push_receipts()
     recent = set(
-        updates.filter(
+        receipts.filter(
             shared_goal=goal,
             kind=kind,
             created_at__gte=timezone.now() - timedelta(minutes=10),
@@ -255,7 +255,7 @@ def _claim_step_changes(goal, members, *, kind):
     )
     fresh = [m for m in members if m.tenant_id not in recent]
     # Internal receipts must neither trigger crew refreshes nor count as activity.
-    updates.bulk_create([updates.model(shared_goal=goal, tenant_id=m.tenant_id, kind=kind) for m in fresh])
+    receipts.bulk_create([receipts.model(shared_goal=goal, tenant_id=m.tenant_id, kind=kind) for m in fresh])
     return fresh
 
 

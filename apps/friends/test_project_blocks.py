@@ -151,7 +151,7 @@ class ProjectBlockTests(TestCase):
         with self.assertRaises(TypeError):
             projection.build_mission_status(self.goal)
         with self.assertRaises(TypeError):
-            projection.build_mission_status(self.goal, viewer=None)
+            projection.build_mission_status(self.goal, viewer=None, hidden_member_ids=set())
         with self.assertRaises(TypeError):
             projection.build_mission_status(self.goal, self.a)
 

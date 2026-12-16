@@ -12,7 +12,7 @@ from apps.router.surfaces.resolve import resolve_refs
 
 from . import access, digest, envelope, project_assistant, projection, services
 from . import project_services as projects
-from .models import SharedGoalMembership, SharedGoalStep, SharedGoalStepAssignment, SharedGoalUpdate
+from .models import SharedGoalMembership, SharedGoalStep, SharedGoalStepAssignment
 from .test_pr6 import _completed, _edge, _profile, _tenant
 
 NOW = datetime(2026, 12, 17, 9, tzinfo=UTC)
@@ -87,7 +87,7 @@ class ProjectPushRecipientsTests(TestCase):
             self.assertNotIn("Private", call.kwargs["body"])
 
     def age_changes(self, *, minutes):
-        SharedGoalUpdate.objects.filter(shared_goal=self.goal, kind="step_changed_push").update(
+        access.step_push_receipts().filter(shared_goal=self.goal, kind=access.STEP_CHANGE_PUSH).update(
             created_at=timezone.now() - timedelta(minutes=minutes)
         )
 
@@ -167,12 +167,22 @@ class ProjectPushRecipientsTests(TestCase):
         with self.captureOnCommitCallbacks(execute=True):
             projects.delete_step(self.owner, self.goal.pk, within_window.pk)
         self.push.assert_not_called()
-        SharedGoalUpdate.objects.filter(shared_goal=self.goal, kind="step_cancelled_push").update(
+        access.step_push_receipts().filter(shared_goal=self.goal, kind=access.STEP_CANCEL_PUSH).update(
             created_at=timezone.now() - timedelta(minutes=11)
         )
         with self.captureOnCommitCallbacks(execute=True):
             projects.delete_step(self.owner, self.goal.pk, separate.pk)
         self.assert_recipients("step_cancelled", "holder")
+
+    def test_mission_updates_all_excludes_step_push_receipts(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            self.edit(title="Changed")
+        with self.captureOnCommitCallbacks(execute=True):
+            projects.delete_step(self.owner, self.goal.pk, self.step.pk)
+
+        receipts = access.step_push_receipts().filter(shared_goal=self.goal, tenant=self.members["holder"].tenant)
+        self.assertCountEqual(receipts.values_list("kind", flat=True), access.STEP_PUSH_RECEIPT_KINDS)
+        self.assertFalse(access.mission_updates_all().filter(pk__in=receipts.values("pk")).exists())
 
     def test_receipts_never_change_activity_counts_or_reach_readers(self):
         viewer = self.members["holder"].tenant
@@ -213,7 +223,7 @@ class ProjectPushRecipientsTests(TestCase):
             [(self.members[name].user_id, "step_changed") for name in ("holder", "asked", "pending")]
             + [(viewer.user_id, "step_cancelled")],
         )
-        receipts = access.mission_updates_all().filter(shared_goal=self.goal, tenant=viewer)
+        receipts = access.step_push_receipts().filter(shared_goal=self.goal, tenant=viewer)
         self.assertCountEqual(
             list(receipts.values_list("kind", flat=True)), ["step_changed_push", "step_cancelled_push"]
         )
