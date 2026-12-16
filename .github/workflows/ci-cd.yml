@@ -855,8 +855,6 @@ jobs:
           NEXT_PUBLIC_API_BASE_URL: https://api.hoodunited.org
           NEXT_PUBLIC_APPLE_CLIENT_ID: ${{ vars.NEXT_PUBLIC_APPLE_CLIENT_ID }}
           NEXT_PUBLIC_APPLE_REDIRECT_URI: ${{ vars.NEXT_PUBLIC_APPLE_REDIRECT_URI }}
-          # Constellation "exploration mode" — ON for all users. Remove this line to gate it dark again.
-          NEXT_PUBLIC_CONSTELLATION_PLAY: "1"
         run: npm run build
 
       - name: Verify staticwebapp.config.json in output

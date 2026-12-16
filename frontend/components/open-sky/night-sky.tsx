@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { isPlayEnabled } from "@/lib/constellation-game/flag";
 import { withTagClusters } from "@/lib/constellation-data";
 import {
   buildSky,
@@ -82,8 +81,6 @@ export function OpenSkyConstellation() {
   const { data: raw = EMPTY, isLoading, error } = useConstellationQuery();
   const { data: pending = [] } = usePendingLessonsQuery();
   const deleteLesson = useDeleteLessonMutation();
-  const [playEnabled, setPlayEnabled] = useState(false);
-  useEffect(() => setPlayEnabled(isPlayEnabled()), []);
 
   const data = useMemo(() => withTagClusters(raw), [raw]);
   const [now] = useState(() => new Date());
@@ -460,13 +457,6 @@ export function OpenSkyConstellation() {
             </div>
             <div className="mt-2 flex items-start justify-center gap-4 sm:gap-6">
               <NavButton label="Previous" hint={n > 1 && prev ? navHint(cluster, prev) : ""} icon={<Chevron dir="left" />} onClick={() => step(-1)} disabled={n < 2} />
-              {playEnabled ? (
-                <NavButton
-                  label="Fly in"
-                  href="/constellation/play"
-                  icon={<svg width="14" height="14" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 1.4l6.2 3.6L2 8.6z" fill="currentColor" /></svg>}
-                />
-              ) : null}
               <NavButton label="Next" hint={n > 1 && next ? navHint(cluster, next) : ""} icon={<Chevron dir="right" />} onClick={() => step(1)} disabled={n < 2} />
             </div>
           </>
