@@ -8,7 +8,9 @@ from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 
-from . import access, digest, envelope, project_assistant, project_notes, services
+from apps.router.models import ProactiveOutbound
+
+from . import access, digest, envelope, project_assistant, project_notes, project_prep, projection, services
 from . import project_services as projects
 from .models import SharedGoal, SharedGoalMembership, SharedGoalUpdate
 from .test_pr6 import _edge, _profile, _tenant
@@ -62,9 +64,7 @@ class ProjectBlockTests(TestCase):
         self.assertNotIn(hidden["text"], texts)
         self.assertNotIn(f"Update from {other_handle}", texts)
         for status in (detail, services.runtime_missions(viewer)[0]):
-            other_status = next(m for m in status["members"] if m["handle"] == other_handle)
-            self.assertIsNone(other_status["next_step"])
-            self.assertIsNone(other_status["last_activity"])
+            self.assertCountEqual([m["handle"] for m in status["members"]], {"aya", "ben", "cleo"} - {other_handle})
 
         [context] = project_assistant.runtime_context(viewer)["projects"]
         self.assertTrue(context["member_notes"].startswith("1 note(s)"))
@@ -103,23 +103,83 @@ class ProjectBlockTests(TestCase):
 
     def test_blocked_note_does_not_advance_the_prep_cursor(self):
         member = SharedGoalMembership.objects.get(shared_goal=self.goal, tenant=self.a)
+        access.project_assignments(self.goal).create(
+            step=self.step, membership=member, status="accepted", asked_by=self.a
+        )
         prep = access.create_step_prep(self.a, member, self.step, {})
-        access.update_step_prep(self.a, prep, last_seen_note_at=NOW)
-        # The only newer note is Ben's.
-        self.assertTrue(access.step_preps_with_unseen_notes(self.a).exists())
-        services.respond_to_wave(self.b, self.edge.pk, "block")
-        self.assertFalse(access.step_preps_with_unseen_notes(self.a).exists())
+        access.update_step_prep(self.a, prep, status="stuck", last_run_at=NOW - timedelta(minutes=1))
+        with patch("django.utils.timezone.now", return_value=NOW + timedelta(minutes=2)):
+            before = project_prep.runtime_next(self.a, {}, update=True)["job"]
+            self.assertEqual(before["last_seen_note_at"], self.notes[self.b.pk]["created_at"])
+            services.respond_to_wave(self.b, self.edge.pk, "block")
+            job = project_prep.runtime_next(self.a, {}, update=True)["job"]
+            self.assertEqual(job["last_seen_note_at"], NOW.isoformat())
+            [note] = job["notes"]
+            self.assertIn(self.notes[self.a.pk]["text"], note["text"])
+            project_prep.runtime_report(
+                self.a,
+                {
+                    "id": job["id"],
+                    "run_token": job["run_token"],
+                    "status": "stuck",
+                    "last_seen_note_at": job["last_seen_note_at"],
+                },
+            )
+            self.assertIsNone(project_prep.runtime_next(self.a, {}, update=True)["job"])
+            prep.refresh_from_db()
+            self.assertEqual(prep.last_seen_note_at, NOW)
 
     @override_settings(PROJECTS_V2_TENANT_IDS="")
     def test_digest_and_envelope_count_visible_activity_only(self):
         with patch("django.utils.timezone.now", return_value=NOW):
+            services._append_update(self.goal, self.a, self.a.user, "task_completed")
             services._append_update(self.goal, self.b, self.b.user, "task_completed")
             services.respond_to_wave(self.b, self.edge.pk, "block")
-            for viewer, days, percent in ((self.a, 0, 0), (self.c, 1, 5)):
-                with self.subTest(viewer=viewer.pk), patch.object(digest, "_deliver_text") as delivery:
-                    digest._deliver_digest(viewer, [self.goal])
-                    self.assertIn(f"@ben: showed up {days}/7 days", delivery.call_args.args[1])
-                    self.assertIn(f"crew {percent}% this window", envelope.render_missions(viewer))
+            digest.run_weekly_mission_digest()
+            rows = ProactiveOutbound.objects.filter(channel="app", job_name="_mission:digest")
+            self.assertNotIn("@ben", rows.get(tenant=self.a).message_text)
+            self.assertNotIn("@aya", rows.get(tenant=self.b).message_text)
+            self.assertIn("@ben: showed up 1/7 days", rows.get(tenant=self.c).message_text)
+            self.assertIn("crew 7% this window", envelope.render_missions(self.a))  # 1 / 14
+            self.assertIn("crew 10% this window", envelope.render_missions(self.c))  # 2 / 21
+
+    def test_viewer_is_required_for_visible_updates_and_status(self):
+        with self.assertRaises(TypeError):
+            access.mission_updates_for()
+        with self.assertRaises(TypeError):
+            access.mission_updates_for(None)
+        with self.assertRaises(TypeError):
+            projection.build_mission_status(self.goal)
+        with self.assertRaises(TypeError):
+            projection.build_mission_status(self.goal, viewer=None)
+        with self.assertRaises(TypeError):
+            projection.build_mission_status(self.goal, self.a)
+
+    def test_plan_hides_proof_and_handoffs_by_their_respective_authors(self):
+        self.step.description = "Shared planting instructions"
+        self.step.status = "done"
+        self.step.completed_by = self.b
+        self.step.done_note = "Ben's private proof"
+        self.step.done_link = "https://example.org/ben"
+        self.step.save()
+        members = {m.tenant_id: m for m in self.goal.memberships.all()}
+        for person, text in ((self.a, "Aya's handoff"), (self.b, "Ben's handoff")):
+            access.project_assignments(self.goal).create(
+                step=self.step, membership=members[person.id], status="released", asked_by=self.a, note=text
+            )
+        services.respond_to_wave(self.a, self.edge.pk, "block")
+        for viewer, hidden in ((self.a, self.b), (self.b, self.a), (self.c, None)):
+            with self.subTest(viewer=viewer.pk):
+                [step] = projects.get_plan(viewer, self.goal.pk)["steps"]
+                self.assertEqual((step["title"], step["description"]), (self.step.title, self.step.description))
+                proof = ("", "") if hidden == self.b else (self.step.done_note, self.step.done_link)
+                self.assertEqual((step["done_note"], step["done_link"]), proof)
+                expected = {
+                    str(members[self.a.pk].pk): "" if hidden == self.a else "Aya's handoff",
+                    str(members[self.b.pk].pk): "" if hidden == self.b else "Ben's handoff",
+                }
+                for key in ("assignments", "released"):
+                    self.assertEqual({row["membership_id"]: row["note"] for row in step[key]}, expected)
 
 
 @override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)

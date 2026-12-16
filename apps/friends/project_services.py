@@ -325,7 +325,7 @@ def _take_new_step(tenant, goal, assignment, prepared, linked_goal_id):
 
 def _write_step_updates(updates):
     """Keep the activity stream ordered even when bulk auto_now_add times tie."""
-    access.mission_updates().bulk_create(updates)
+    access.mission_updates_all().bulk_create(updates)
     if len(updates) > 1:
         # auto_now_add overrides supplied timestamps during bulk insertion.
         # Normalize afterward in one write, while still holding the project lock.
@@ -333,7 +333,7 @@ def _write_step_updates(updates):
         for update in updates[1:]:
             update.created_at = max(update.created_at, previous + timedelta(microseconds=1))
             previous = update.created_at
-        access.mission_updates().bulk_update(updates, ["created_at"])
+        access.mission_updates_all().bulk_update(updates, ["created_at"])
 
 
 def assign_published_steps(tenant, user, goal, rows, items, prepared_tasks, ask_other):
@@ -343,7 +343,7 @@ def assign_published_steps(tenant, user, goal, rows, items, prepared_tasks, ask_
         linked_goal_id = services._linked_goal_for(tenant, goal)
         assignments, updates = [], []
         assignment_model = access.project_assignments(goal).model
-        update_model = access.mission_updates().model
+        update_model = access.mission_updates_all().model
 
         def audit(kind, step, **payload):
             updates.append(
@@ -395,7 +395,7 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
         next_orders = {}
         for _step_id, milestone_id, order in step_rows:
             next_orders[milestone_id] = max(next_orders.get(milestone_id, order + 1), order + 1)
-        update_model = access.mission_updates().model
+        update_model = access.mission_updates_all().model
         assignment_model = access.project_assignments(goal).model
 
         def audit(kind, step, **payload):
@@ -914,7 +914,7 @@ def question(tenant, user, mission_id, step_id, data):
         raise ValidationError("You can ask about a step once it's ticked off.")
     note = clean_text((data or {}).get("note"), limit=200)
     if (
-        access.mission_updates()
+        access.mission_updates_all()
         .filter(
             shared_goal=goal,
             tenant=tenant,

@@ -119,7 +119,7 @@ class ProjectionTest(TestCase):
         # b: one day 5 days ago → showed_up 1, streak 0.
         _completed(self.mission, self.b, now - timedelta(days=5))
 
-        status = projection.build_mission_status(self.mission, now=now)
+        status = projection.build_mission_status(self.mission, viewer=self.a, now=now)
         by_handle = {m["handle"]: m for m in status["members"]}
         self.assertEqual(by_handle["aya"]["showed_up"], 3)
         self.assertEqual(by_handle["aya"]["streak"], 3)
@@ -131,7 +131,7 @@ class ProjectionTest(TestCase):
     def test_outside_window_not_counted(self):
         now = timezone.now()
         _completed(self.mission, self.a, now - timedelta(days=20))  # beyond the 7-day daily window
-        status = projection.build_mission_status(self.mission, now=now)
+        status = projection.build_mission_status(self.mission, viewer=self.a, now=now)
         self.assertEqual({m["handle"]: m["showed_up"] for m in status["members"]}["aya"], 0)
 
     def test_next_step_is_open_task_added(self):
@@ -141,7 +141,7 @@ class ProjectionTest(TestCase):
             kind=SharedGoalUpdate.Kind.TASK_ADDED,
             payload={"title": "Buy shoes"},
         )
-        status = projection.build_mission_status(self.mission)
+        status = projection.build_mission_status(self.mission, viewer=self.a)
         self.assertEqual({m["handle"]: m["next_step"] for m in status["members"]}["aya"], "Buy shoes")
 
 
@@ -342,7 +342,7 @@ class DigestTest(TestCase):
         self.assertFalse(any(c.isspace() for c in dedup))
 
     def test_render_is_warm_written_to_the_reader(self):
-        text = digest._render_digest(projection.build_mission_status(self.mission), "dalfa")
+        text = digest._render_digest(projection.build_mission_status(self.mission, viewer=self.a), "dalfa")
         self.assertIn("July Steps this week", text)  # the person sees the title
         self.assertIn("• You: showed up 0/7 days", text)
         self.assertIn("• @dbravo: showed up 0/7 days", text)

@@ -1694,7 +1694,7 @@ _HUMAN_UPDATE_KINDS = frozenset({"note", "progress", "milestone"})
 
 
 def _append_update(mission, tenant, user, kind, *, text="", payload=None):
-    return access.mission_updates().create(
+    return access.mission_updates_all().create(
         shared_goal=mission,
         tenant=tenant,
         user=user,
@@ -1933,7 +1933,7 @@ def _mission_learning_updates(mission, *, viewer):
             return None
 
     candidates = (
-        access.mission_updates(viewer=viewer)
+        access.mission_updates_for(viewer=viewer)
         .filter(shared_goal=mission, kind__in=_HUMAN_UPDATE_KINDS | {"step_note"})
         .exclude(kind__in=_HUMAN_UPDATE_KINDS, text="")
         .order_by("-created_at", "-id")

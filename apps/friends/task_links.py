@@ -74,7 +74,7 @@ def _on_task_saved(sender, instance, **kwargs) -> None:
             step = current.step
             project_services._finish(goal, step, instance.tenant, None)
             if (
-                not access.mission_updates()
+                not access.mission_updates_all()
                 .filter(shared_goal=goal, kind="task_completed", payload__task_id=str(instance.id))
                 .exists()
             ):

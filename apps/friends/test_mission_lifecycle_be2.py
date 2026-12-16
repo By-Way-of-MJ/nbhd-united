@@ -157,7 +157,7 @@ class MissionLifecycleTests(TestCase):
             members, list(access.mission_memberships().filter(shared_goal=self.goal).values("id", "role", "status"))
         )
         for kind, actor in [("project_finished", self.owner), ("project_reopened", self.coowner)]:
-            update = access.mission_updates().get(shared_goal=self.goal, kind=kind)
+            update = access.mission_updates_all().get(shared_goal=self.goal, kind=kind)
             self.assertEqual((update.tenant_id, update.user_id), (actor.id, actor.user.id))
         self.assertFalse(
             {"project_finished", "project_reopened"}
@@ -201,7 +201,7 @@ class MissionLifecycleTests(TestCase):
 
     def test_finished_invitee_can_decline_but_join_has_invitee_copy(self):
         self.finish()
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         invitee = self.jwt(self.invitee)
         response = invitee.post(self.base + "join/", {}, format="json")
         self.assertEqual((response.status_code, response.json()), (409, FINISHED_JOIN))
@@ -217,7 +217,7 @@ class MissionLifecycleTests(TestCase):
         for actor in [self.owner, self.member, self.removed, self.stranger]:
             self.assertEqual(self.jwt(actor).post(self.base + "decline/", {}, format="json").status_code, 404)
         self.assertEqual(self.version(), 1)
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
 
     def test_finished_legacy_proposal_can_be_rejected_but_not_approved_or_created(self):
         self.finish()
@@ -535,7 +535,7 @@ class MissionLifecycleTests(TestCase):
             self.coowner, self.coowner.user, self.goal.id, self.members[self.member.id].id, {"version": 0}
         )
         for kind in ["step_released", "member_left"]:
-            row = access.mission_updates().get(shared_goal=self.goal, kind=kind)
+            row = access.mission_updates_all().get(shared_goal=self.goal, kind=kind)
             self.assertEqual((row.tenant_id, row.user_id), (self.member.id, self.member.user.id))
             self.assertEqual(row.payload["membership_id"], str(self.members[self.member.id].id))
             self.assertEqual(row.payload["removed_by_membership_id"], str(self.members[self.coowner.id].id))
@@ -548,7 +548,7 @@ class MissionLifecycleTests(TestCase):
             related_ref={"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.goal.id)},
         )
         self.finish()
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         for private_task in [task, legacy]:
             with self.subTest(object_type=private_task.related_ref["object_type"]):
                 with self.assertNoLogs("apps.friends.task_links", level="WARNING"):
@@ -556,7 +556,7 @@ class MissionLifecycleTests(TestCase):
                 self.assertEqual(Task.objects.get(id=private_task.id).status, "done")
         step.refresh_from_db()
         self.assertEqual(step.status, "open")
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
 
 
 # One independently named regression for each public write entry point. Valid
@@ -632,14 +632,14 @@ def _write_case(method, url, data):
             PendingProjectAction.objects.filter(id=self.proposal["proposal_id"]).update(
                 status="pending", resolved_at=None
             )
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         with patch("apps.friends.project_notes.prepare") as prepare:
             response = getattr(self.jwt(self.owner), method)(url(self), data(self), format="json")
         self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(response.json(), FINISHED_JOIN if url(self).endswith("/join/") else FINISHED)
         prepare.assert_not_called()
         self.assertEqual(self.version(), 1)
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
         self.assertEqual(
             PendingProjectAction.objects.get(id=self.proposal["proposal_id"]).status,
             "pending" if waiting else "expired",

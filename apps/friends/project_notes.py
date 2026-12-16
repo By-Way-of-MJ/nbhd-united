@@ -82,7 +82,7 @@ def create(tenant, user, mission_id, step_id, text, prepared):
         raise ValidationError("Write a note or add up to 6 photos.")
     # Under the same project lock as insertion: concurrent posts cannot double-push.
     recent = (
-        access.mission_updates()
+        access.mission_updates_all()
         .filter(
             shared_goal=goal,
             tenant=tenant,
@@ -123,7 +123,7 @@ def edit(tenant, mission_id, note_id, data):
     note.text = text
     note.edited_at = timezone.now()
     note.save(update_fields=["text", "edited_at"])
-    access.mission_updates().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
+    access.mission_updates_all().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
         text=text[:120]
     )
     return _display_one(goal, member, note)
@@ -139,7 +139,9 @@ def delete(tenant, mission_id, note_id):
         raise PermissionDenied("Only the author or a project owner can delete this note.")
     note.deleted_at = timezone.now()
     note.save(update_fields=["deleted_at"])
-    access.mission_updates().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(text="")
+    access.mission_updates_all().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
+        text=""
+    )
 
 
 def photo(tenant, mission_id, photo_id):

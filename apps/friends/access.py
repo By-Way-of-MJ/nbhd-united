@@ -1393,13 +1393,18 @@ def mission_memberships():
     return SharedGoalMembership.objects.all()
 
 
-def mission_updates(*, viewer=None):
-    """Pass the recipient on reads. Internal writes and deduplication use the full stream."""
+def mission_updates_all():
+    """Full activity stream for internal writes and deduplication."""
     from .models import SharedGoalUpdate
 
-    if viewer is not None:
-        return SharedGoalUpdate.objects.exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
     return SharedGoalUpdate.objects.all()
+
+
+def mission_updates_for(viewer):
+    """Exclude blocked authors before counting or paging a viewer's activity."""
+    if viewer is None:
+        raise TypeError("Mission activity requires a viewer.")
+    return mission_updates_all().exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
 
 
 def pending_goal_actions():
@@ -1769,7 +1774,12 @@ def _own_goal_title(viewer, goal_id):
     return Goal.objects.filter(id=goal_id, tenant_id=_tenant_id(viewer)).values_list("title", flat=True).first()
 
 
-_STEP_TENANT_FIELDS = {"completed_by_id", "reviewed_by_id", "review_set_by_id"}
+def _step_snapshot_fields(row):
+    hide_proof = row.pop("hide_proof")
+    if hide_proof:
+        row["done_note"] = row["done_link"] = ""
+    tenant_fields = {"created_by_id", "completed_by_id", "reviewed_by_id", "review_set_by_id"}
+    return {k: v for k, v in row.items() if k not in tenant_fields}
 
 
 def project_snapshot(goal, *, viewer):
@@ -1791,6 +1801,7 @@ def project_snapshot(goal, *, viewer):
     if viewer_member is None:
         raise NotFound("No such mission.")
     viewer_role, viewer_membership_id = viewer_member["role"], viewer_member["id"]
+    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
     assignments = list(
         project_assignments(goal).values(
             "id",
@@ -1804,10 +1815,13 @@ def project_snapshot(goal, *, viewer):
             "released_at",
             "kept_at",
             "suggested_membership_id",
+            hide_note=Q(membership__tenant_id__in=blocked),
         )
     )
     assignments_by_step = {}
     for assignment in assignments:
+        if assignment.pop("hide_note"):
+            assignment["note"] = ""
         assignments_by_step.setdefault(assignment["step_id"], []).append(assignment)
     milestones = list(
         project_milestones(goal).values("id", "title", "target_date", "order", "reached_at", "created_by_id")
@@ -1847,7 +1861,7 @@ def project_snapshot(goal, *, viewer):
         # membership id in this project.
         "steps": [
             {
-                **{k: v for k, v in row.items() if k not in _STEP_TENANT_FIELDS | {"created_by_id"}},
+                **_step_snapshot_fields(row),
                 "can_edit": editable,
                 "can_delete": editable,
                 "completed_by_membership_id": membership_by_tenant.get(row["completed_by_id"]),
@@ -1880,6 +1894,7 @@ def project_snapshot(goal, *, viewer):
                 "reviewed_by_id",
                 "order",
                 "version",
+                hide_proof=Q(completed_by_id__in=blocked),
             )
             for editable in [
                 goal.status != "achieved"
