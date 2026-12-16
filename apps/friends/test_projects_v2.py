@@ -10,8 +10,10 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.journal.models import Task
+from apps.journal.lifecycle_serializers import resolve_task_projects
+from apps.journal.models import Goal, Task
 from apps.tenants.serializers import TenantSerializer
+from apps.tenants.test_utils import seed_internal_key
 
 from . import access, services
 from . import project_services as projects
@@ -786,6 +788,70 @@ class ProjectAPITests(TestCase):
         self.assertEqual(SharedGoalStep.objects.get(id=rows[2].id).title, "Fallback")
         self.assertEqual(SharedGoalStepAssignment.objects.get(step_id=rows[0].id).task_id, task.id)
         self.assertIsNone(SharedGoalStepAssignment.objects.get(step_id=rows[1].id).task_id)
+
+    def _foreign_task_link(self):
+        step = self.step()
+        self.ask(step)
+        assignment = self.accept(step)
+        original = Task.objects.get(id=assignment.task_id)
+        foreign = Task.objects.create(tenant=self.a, title="Foreign private title", description="Canary private notes")
+        SharedGoalStepAssignment.objects.filter(pk=assignment.pk).update(task=foreign)
+        return step, original, foreign
+
+    def _assert_no_foreign_task(self, payload, foreign):
+        for value in (foreign.description, foreign.title, str(foreign.id)):
+            self.assertNotIn(value, str(payload))
+
+    def test_runtime_project_context_ignores_foreign_task_and_keeps_own_notes(self):
+        step, _, foreign = self._foreign_task_link()
+        other = self.step(title="Water")
+        self.ask(other)
+        own = Task.objects.get(id=self.accept(other).task_id)
+        own.description = "Bring the watering can"
+        own.save(update_fields=["description"])
+        seed_internal_key(self.b, key="project-context-test-key")
+        response = APIClient().get(
+            f"/api/v1/integrations/runtime/{self.b.id}/projects/",
+            HTTP_X_NBHD_INTERNAL_KEY=self.b.internal_api_key,
+            HTTP_X_NBHD_TENANT_ID=str(self.b.id),
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self._assert_no_foreign_task(response.json(), foreign)
+        [project] = response.json()["projects"]
+        mine = {row["id"]: row for row in project["my_steps"]}
+        self.assertIsNone(mine[str(step.id)]["task_id"])
+        self.assertEqual(mine[str(step.id)]["my_notes"], "")
+        self.assertEqual(mine[str(other.id)]["task_id"], str(own.id))
+        self.assertEqual(mine[str(other.id)]["my_notes"], own.description)
+
+    def test_service_project_reads_ignore_foreign_task_but_keep_the_step(self):
+        step, original, foreign = self._foreign_task_link()
+        goal = Goal.objects.create(tenant=self.b, title="Grow vegetables")
+        with access.backstop_service_context():
+            projects.set_linked_goal(self.b, self.goal.id, str(goal.id))
+            snapshot = access.project_snapshot(self.goal, viewer=self.b)
+            plan = projects.get_plan(self.b, self.goal.id)
+            labels = resolve_task_projects(self.b, [original])
+            linked = projects.linked_projects(self.b)
+            self._assert_no_foreign_task((snapshot, plan, labels, linked), foreign)
+            self.assertEqual(plan["steps"][0]["owners"][0]["id"], str(self.member_b.id))
+            self.assertEqual(labels[str(original.id)]["step_id"], str(step.id))
+            self.assertEqual(linked[0]["next_step"]["id"], str(step.id))
+            self.assertIsNone(access.assignment_for_task(foreign))
+            with self.assertLogs("apps.friends.access", level="WARNING") as logs:
+                links = access.my_linked_step_tasks(self.member_b)
+                self.assertEqual(list(links.values_list("task_id", "task__title", "task__description")), [])
+            self.assertEqual([record.getMessage() for record in logs.records], ["project_task_tenant_mismatch"])
+
+    def test_assignment_for_task_checks_stored_owner_even_with_stale_instance(self):
+        step = self.step()
+        self.ask(step)
+        assignment = self.accept(step)
+        task = Task.objects.get(id=assignment.task_id)
+        with access.backstop_service_context():
+            self.assertEqual(access.assignment_for_task(task), assignment)
+            Task.objects.filter(pk=task.pk).update(tenant=self.a)
+            self.assertIsNone(access.assignment_for_task(task))
 
 
 class ProjectRlsTests(TestCase):
