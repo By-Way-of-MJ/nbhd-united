@@ -2202,7 +2202,7 @@ def propose_mission_task(tenant, mission_id, *, title, description="", due_date=
 def list_pending_goal_actions(tenant) -> list[dict]:
     actions = (
         access.pending_goal_actions()
-        .filter(tenant=tenant, status="pending")
+        .filter(tenant=tenant, status="pending", shared_goal__in=access.missions_for(tenant))
         .select_related("shared_goal")
         .order_by("-created_at")
     )

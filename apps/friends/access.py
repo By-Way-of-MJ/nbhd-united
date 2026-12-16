@@ -1931,7 +1931,7 @@ def my_project_drafts(tenant):
 def my_project_proposals(tenant):
     from .models import PendingProjectAction
 
-    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant))
+    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=missions_for(tenant))
 
 
 def expire_project_proposals(goal):
@@ -2050,7 +2050,8 @@ def can_view_photo(viewer, profile) -> bool:
 
 
 # Private StepPrep access: even fellow project members cannot read these rows.
-def my_step_preps(tenant):
+def _tenant_step_preps(tenant):
+    """Ownership scope only. Cleanup must still reach former holders' rows."""
     from .models import StepPrep
 
     return StepPrep.objects.filter(
@@ -2058,6 +2059,19 @@ def my_step_preps(tenant):
         membership__tenant_id=_tenant_id(tenant),
         membership__shared_goal_id=F("step__shared_goal_id"),
     )
+
+
+def _active_prep_holder():
+    from .models import SharedGoalStepAssignment
+
+    accepted = SharedGoalStepAssignment.objects.filter(
+        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
+    )
+    return Q(Exists(accepted), membership__status="active")
+
+
+def my_step_preps(tenant):
+    return _tenant_step_preps(tenant).filter(_active_prep_holder())
 
 
 def create_step_prep(tenant, membership, step, brief):
@@ -2123,20 +2137,13 @@ def delete_step_prep_pages(tenant, prep_ids):
 @transaction.atomic
 def stop_ineligible_step_preps(tenant):
     """Stop ineligible rows and remove their owner-only pages in bulk."""
-    from .models import SharedGoalStepAssignment
-
-    accepted = SharedGoalStepAssignment.objects.filter(
-        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
-    )
+    owned = _tenant_step_preps(tenant)
     rows = (
-        my_step_preps(tenant)
-        .exclude(status="stopped")
-        .annotate(_held=Exists(accepted))
+        owned.exclude(status="stopped")
         .exclude(
-            membership__status="active",
+            _active_prep_holder(),
             step__status__in=["open", "in_progress"],
             step__shared_goal__status="active",
-            _held=True,
         )
         .select_for_update(of=("self",))
     )
@@ -2144,4 +2151,4 @@ def stop_ineligible_step_preps(tenant):
     if not ids:
         return 0
     delete_step_prep_pages(tenant, ids)
-    return my_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    return owned.filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
