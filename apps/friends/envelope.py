@@ -145,7 +145,7 @@ def render_missions(tenant: Tenant) -> str:
         lines: list[str] = []
         for membership in memberships:
             goal = membership.shared_goal
-            pct = projection.build_mission_status(goal, viewer=tenant)["overall_pct"]
+            pct = projection.build_mission_status(goal, viewer=tenant, hidden_member_ids=set())["overall_pct"]
             commit = f"you: {membership.commitment}" if membership.commitment else "you: showing up"
             # Never the title: any member can rename a mission, and USER.md is trusted.
             if str(goal.created_by_id) == str(tenant.id):

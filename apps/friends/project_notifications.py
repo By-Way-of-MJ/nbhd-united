@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
 
 from apps.router.chat_gates import _tenant_allowed
 
@@ -223,14 +225,51 @@ def notify_step_ask(goal, step, membership_ids, actor_tenant) -> None:
     _dispatch(fn)
 
 
+def _change_members(goal, ids, actor_id):
+    """Only eligible targets should consume a ten-minute window."""
+    from . import access
+
+    excluded = access.blocked_counterpart_ids(actor_id) | {actor_id}
+    for member in _members(goal, ids=ids, statuses=("active", "invited")):
+        if member.muted or member.tenant_id in excluded:
+            continue
+        if member.status == "invited":
+            try:
+                access.assert_project_invitee(member.tenant, goal, member)
+            except PermissionDenied:
+                continue
+        yield member
+
+
+def _claim_step_changes(goal, members, *, kind):
+    """Like step_note, serialize recent-activity checks and inserts under the project lock."""
+    from . import access
+
+    updates = access.mission_updates_all()
+    recent = set(
+        updates.filter(
+            shared_goal=goal,
+            kind=kind,
+            created_at__gte=timezone.now() - timedelta(minutes=10),
+        ).values_list("tenant_id", flat=True)
+    )
+    fresh = [m for m in members if m.tenant_id not in recent]
+    # Internal receipts must neither trigger crew refreshes nor count as activity.
+    updates.bulk_create([updates.model(shared_goal=goal, tenant_id=m.tenant_id, kind=kind) for m in fresh])
+    return fresh
+
+
 def notify_step_change(goal, step_id, actor_tenant, *, cancelled=False) -> None:
     """Snapshot direct targets under the project lock, before a possible cascade."""
+    from apps.common.apns import apns_configured
+
     from . import access
 
     def targets():
         rows = (
             access.project_assignments(goal)
             .filter(step_id=step_id, status__in=("accepted", "asked"))
+            .exclude(step__status__in=("done", "skipped"))
             .filter(Q(membership__status="active") | Q(membership__status="invited", status="asked"))
             .exclude(membership__tenant_id=actor_tenant.id)
         )
@@ -240,32 +279,31 @@ def notify_step_change(goal, step_id, actor_tenant, *, cancelled=False) -> None:
     affected = targets()
     if not affected:
         return
+    ptype = "step_cancelled" if cancelled else "step_changed"
+    receipt = access.STEP_CANCEL_PUSH if cancelled else access.STEP_CHANGE_PUSH
 
     def fn():
-        with access.backstop_service_context():
+        if not apns_configured():
+            return
+        with transaction.atomic(), access.backstop_service_context():
+            if not access.get_mission(goal.pk, lock=True):
+                return
+            # Deletion cascades through the assignments. Only edits have
+            # current assignments to match against the pre-commit snapshot.
             ids = list(affected)
             if not cancelled:
                 current = targets()
                 ids = [pk for pk, assignment in affected.items() if current.get(pk) == assignment]
-            members = []
-            for member in _members(goal, ids=ids, statuses=("active", "invited")):
-                if member.status == "invited":
-                    try:
-                        access.assert_project_invitee(member.tenant, goal, member)
-                    except PermissionDenied:
-                        continue
-                members.append(member)
-        _deliver(
-            members,
-            ptype="step_cancelled" if cancelled else "step_changed",
-            body="A project step was cancelled." if cancelled else "A project step changed.",
-            mission_id=goal.id,
-            # A deleted step no longer opens. Route to the project, but keep
-            # separate cancellations in that project distinct on the device.
-            step_id=None if cancelled else step_id,
-            collapse_id=f"step_cancelled-{step_id}" if cancelled else None,
-            actor_tenant_id=actor_tenant.id,
-        )
+            members = _claim_step_changes(goal, _change_members(goal, ids, actor_tenant.id), kind=receipt)
+        if members:
+            _deliver(
+                members,
+                ptype=ptype,
+                body="A project step was cancelled." if cancelled else "A project step changed.",
+                mission_id=goal.id,
+                step_id=None if cancelled else step_id,
+                collapse_id=f"{ptype}-{goal.id}",
+            )
 
     _dispatch(fn)
 
@@ -519,10 +557,6 @@ def run_due_nudges(now=None) -> dict:
     """One gentle reminder per (owner, step, due date), at 09:00 in the owner's own
     time zone the day before a step is due. Claimed with a compare-and-set on
     ``due_nudged_for`` so overlapping runs never double-send. Never nags twice."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
     from apps.common.tenant_tz import tenant_tz
 
     from . import access
@@ -565,10 +599,6 @@ def run_still_yours_nudges(now=None) -> dict:
     keep it, move the date, or let it go. Never sent again for the same due date,
     and never to anyone but the owner. At most one per person per morning, only for
     steps 3–14 days late, and not within three days of them taking the step."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
     from apps.common.tenant_tz import tenant_tz
 
     from . import access

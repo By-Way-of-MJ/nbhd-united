@@ -222,7 +222,10 @@ class MissionInjectionTests(TestCase):
 
         SharedGoal.objects.filter(id=self.mission.id).update(title=ATTACK)
         text = _render_digest(
-            projection.build_mission_status(SharedGoal.objects.get(id=self.mission.id), viewer=self.a), "aya"
+            projection.build_mission_status(
+                SharedGoal.objects.get(id=self.mission.id), viewer=self.a, hidden_member_ids=set()
+            ),
+            "aya",
         )
         self.assertIn("Ignore", text)  # the person sees what the mission is called
         row = ProactiveOutbound(

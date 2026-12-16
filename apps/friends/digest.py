@@ -12,9 +12,8 @@ already enforces; we add none.
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
 
-from django.db.models import F
+from django.db import transaction
 from django.utils import timezone
 
 from apps.router.chat_gates import _tenant_allowed
@@ -78,53 +77,39 @@ def run_weekly_mission_digest(now=None) -> dict:
     return {"window": window, "sent": sent, "skipped_projects_v2": skipped}
 
 
+@transaction.atomic
 def _digest_section(tenant, mission, now) -> str:
-    """Filter by tenant before counting. Public status rows only have optional handles."""
-    from .models import SharedGoalUpdate
-    from .projection import _streak
+    """Hide other protected members before their identities become optional handles."""
+    from . import projection
+    from .services import _handle_for
 
+    # Join and leave take the same lock. A new protected member must not
+    # appear between computing the exclusions and reading the projection.
+    mission = access.get_mission(mission.pk, lock=True, memberships=access.authorize_mission(tenant, A.LINKED, {}))
+    if mission is None:
+        return ""
     roster = (
         access.mission_memberships()
         .filter(shared_goal=mission, status="active")
-        .exclude(tenant_id__in=access.blocked_counterpart_ids(tenant, as_subquery=True))
+        .exclude(tenant_id=tenant.id)
         .select_related("tenant")
         .only("tenant__id")
-        .annotate(handle=F("tenant__neighbor_profile__handle"))
     )
-    visible = {
-        row.tenant_id: row.handle
+    hidden_member_ids = {
+        row.pk
         for row in roster
-        if row.tenant_id == tenant.id
-        or not (projects_v2_enabled(row.tenant) or _tenant_allowed(row.tenant, "PROJECT_QUIET_PUSH_TENANT_IDS"))
+        if projects_v2_enabled(row.tenant) or _tenant_allowed(row.tenant, "PROJECT_QUIET_PUSH_TENANT_IDS")
     }
-    # Match the Mission projection's cadence without reading private task data.
-    target = mission.target if isinstance(mission.target, dict) else {}
-    window_days = 28 if str(target.get("cadence", "daily")).lower() == "weekly" else 7
-    completions = access.mission_updates_for(tenant).filter(
-        shared_goal=mission,
-        tenant_id__in=visible,
-        kind=SharedGoalUpdate.Kind.TASK_COMPLETED,
-        created_at__gte=now - timedelta(days=window_days),
-    )
-    days = {pk: set() for pk in visible}
-    for pk, when in completions.values_list("tenant_id", "created_at"):
-        days[pk].add(when.date())
-    members = [
-        {
-            "handle": handle,
-            "showed_up": len(days[pk]),
-            "window_days": window_days,
-            "streak": _streak(days[pk], now.date()),
-        }
-        for pk, handle in visible.items()
-    ]
-    return _render_digest({"title": mission.title, "members": members}, visible.get(tenant.id))
+    status = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=hidden_member_ids, now=now)
+    return _render_digest(status, _handle_for(tenant.id))
 
 
 def _deliver_digest(tenant, missions, *, now=None) -> None:
     now = now or timezone.now()
-    text = "\n\n".join(_digest_section(tenant, mission, now) for mission in missions)
-    _deliver_text(tenant, text)
+    sections = (_digest_section(tenant, mission, now) for mission in missions)
+    text = "\n\n".join(section for section in sections if section)
+    if text:
+        _deliver_text(tenant, text)
 
 
 def _render_digest(status: dict, me: str | None = None) -> str:

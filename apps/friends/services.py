@@ -1993,7 +1993,7 @@ def get_mission_detail(tenant, mission_id) -> dict:
             "updates": [],
         }
     else:
-        data = projection.build_mission_status(mission, viewer=tenant)
+        data = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=set())
         updates = _mission_learning_updates(mission, viewer=tenant)
         profiles = {
             p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in={u.tenant_id for u, _ in updates})
@@ -2225,7 +2225,7 @@ def runtime_missions(tenant) -> list[dict]:
     out: list[dict] = []
     for mission in access.authorize_mission(tenant, A.NBHD_MISSION_CONTEXT, {}):
         membership = access.mission_memberships().filter(shared_goal=mission, tenant=tenant, status="active").first()
-        status = projection.build_mission_status(mission, viewer=tenant)
+        status = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=set())
         status["my_commitment"] = membership.commitment if membership else ""
         out.append(_fence_mission_status(status, _handle_for(tenant.id), _handle_for(mission.created_by_id)))
     return out

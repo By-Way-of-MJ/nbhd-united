@@ -1424,11 +1424,20 @@ def mission_updates_all():
     return SharedGoalUpdate.objects.all()
 
 
+# Internal throttle records use the existing activity clock but are never member activity.
+STEP_CHANGE_PUSH = "step_changed_push"
+STEP_CANCEL_PUSH = "step_cancelled_push"
+
+
 def mission_updates_for(viewer):
-    """Exclude blocked authors before counting or paging a viewer's activity."""
+    """Exclude internal receipts and blocked authors before counting or paging activity."""
     if viewer is None:
         raise TypeError("Mission activity requires a viewer.")
-    return mission_updates_all().exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
+    return (
+        mission_updates_all()
+        .exclude(kind__in=(STEP_CHANGE_PUSH, STEP_CANCEL_PUSH))
+        .exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
+    )
 
 
 def pending_goal_actions():
