@@ -2142,28 +2142,42 @@ def delete_step_prep_pages(tenant, prep_ids):
     ).delete()
 
 
-@transaction.atomic
-def stop_ineligible_step_preps(tenant):
-    """Stop ineligible rows and remove their owner-only pages in bulk."""
+def _step_prep_eligibility():
     from .models import SharedGoalStepAssignment
 
     accepted = SharedGoalStepAssignment.objects.filter(
         membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
     )
-    rows = (
-        my_step_preps(tenant)
-        .exclude(status="stopped")
-        .annotate(_held=Exists(accepted))
-        .exclude(
-            membership__status="active",
-            step__status__in=["open", "in_progress"],
-            step__shared_goal__status="active",
-            _held=True,
-        )
-        .select_for_update(of=("self",))
+    return Q(
+        Exists(accepted),
+        membership__status="active",
+        step__status__in=["open", "in_progress"],
+        step__shared_goal__status="active",
     )
+
+
+def eligible_step_preps(tenant):
+    """Check current holding independently of whether a prep was manually stopped."""
+    return my_step_preps(tenant).filter(_step_prep_eligibility())
+
+
+def _stop_step_preps(tenant, rows):
+    """Lock the selected preps and retire only their tenant-scoped pages."""
+    rows = rows.exclude(status="stopped").order_by("id").select_for_update(of=("self",))
     ids = list(rows.values_list("id", flat=True))
     if not ids:
         return 0
     delete_step_prep_pages(tenant, ids)
     return my_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+
+
+def stop_released_step_preps(member, step_ids):
+    """Called inside the project release transaction, before the holder can be reassigned."""
+    rows = my_step_preps(member.tenant_id).filter(membership=member, step_id__in=step_ids)
+    return _stop_step_preps(member.tenant_id, rows)
+
+
+@transaction.atomic
+def stop_ineligible_step_preps(tenant):
+    """Stop ineligible rows and remove their owner-only pages in bulk."""
+    return _stop_step_preps(tenant, my_step_preps(tenant).exclude(_step_prep_eligibility()))

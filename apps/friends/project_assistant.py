@@ -448,7 +448,9 @@ def update_draft(tenant, draft_id, raw) -> dict:
 
 
 def delete_draft(tenant, draft_id) -> None:
-    access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).delete()
+    deleted, _ = access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).delete()
+    if not deleted:
+        raise NotFound("No such draft.")
 
 
 def publish_draft(tenant, user, draft_id, extra_member_friendship_ids=None) -> dict:

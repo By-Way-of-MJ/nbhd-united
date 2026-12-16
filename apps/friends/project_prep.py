@@ -264,11 +264,13 @@ def start(tenant, user, mission_id, step_id):
 
 
 def _mine(tenant, mission_id, step_id):
+    # Serialize the holding check with step-back and removal (project, then prep).
+    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
     prep = (
-        access.my_step_preps(tenant)
+        access.eligible_step_preps(tenant)
         .select_related("step__shared_goal")
         .select_for_update(of=("self",))
-        .filter(step_id=step_id, step__shared_goal_id=mission_id)
+        .filter(membership=member, step_id=step_id, step__shared_goal=goal)
         .first()
     )
     if prep is None:

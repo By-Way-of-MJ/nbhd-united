@@ -132,11 +132,11 @@ def edit(tenant, mission_id, note_id, data):
 @transaction.atomic
 def delete(tenant, mission_id, note_id):
     goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    note = _row(access.project_notes_all(goal), note_id)
+    note = _row(access.project_notes_all(goal).select_related("author"), note_id)
     if note.author_id != member.id:
         access.assert_project_writable(goal)
-    if note.author_id != member.id and member.role != "owner":
-        raise PermissionDenied("Only the author or a project owner can delete this note.")
+        if member.role != "owner" or note.author.role != "member":
+            raise PermissionDenied("You cannot delete this person's note.")
     note.deleted_at = timezone.now()
     note.save(update_fields=["deleted_at"])
     access.mission_updates_all().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(

@@ -2,7 +2,8 @@
 
 Text authoring for a private journal mirror runs before the transaction. The
 locked recheck is the lease validation: a changed step asks the caller to retry.
-No other tenant's journal is ever loaded or changed.
+Private Task mirrors are owner-only. Releasing an assignment also retires that
+holder's step preparation and its generated page.
 """
 
 import logging
@@ -845,6 +846,8 @@ def _unpark(tenant, user, mission_id, step_id):
         raise PermissionDenied("Only an accepted owner can complete or reopen this step.")
     # The people who held it are gone: their rows become "had this", so the step
     # shows as open again and its creator can edit it.
+    for assignment in held.select_related("membership"):
+        access.stop_released_step_preps(assignment.membership, [step.id])
     held.update(status="released", released_at=timezone.now(), note="")
     _finish(goal, step, tenant, user, reopen=True)
     return step
@@ -1027,6 +1030,8 @@ def _release(goal, member, *, picks=None):
             released.append(row.step)
         else:
             declined.append(row)
+    if released:
+        access.stop_released_step_preps(member, [step.id for step in released])
     return released, declined
 
 
@@ -1038,7 +1043,8 @@ def step_back(tenant, user, mission_id, data):
     goal, member = access.lock_project(tenant, mission_id)
     data = data or {}
     picks = None
-    if data.get("all") is not True:
+    release_all = data.get("all") is True
+    if not release_all or data.get("steps"):
         items = data.get("steps")
         if not isinstance(items, list) or not items or len(items) > 60:
             raise ValidationError("Choose the steps to let go of.")
@@ -1047,7 +1053,10 @@ def step_back(tenant, user, mission_id, data):
             if not isinstance(item, dict):
                 raise ValidationError("Choose the steps to let go of.")
             picks[_uuid(item.get("step_id"))] = clean_text(item.get("note"), limit=500)
-    released, declined = _release(goal, member, picks=picks)
+        # Validate every supplied ID before acting, including mixed selections.
+        if access.project_steps(goal).filter(pk__in=picks).count() != len(picks):
+            raise NotFound("No such project item.")
+    released, declined = _release(goal, member, picks=None if release_all else picks)
     for step in released:
         services._append_update(
             goal, tenant, user, "step_released", payload={"step_id": str(step.id), "membership_id": str(member.id)}

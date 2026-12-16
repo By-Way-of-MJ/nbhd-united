@@ -286,10 +286,6 @@ KNOWN_GAPS = [
     Gap("0c", ("nbhd_project_context",), ACTIVE, "foreign-task-link"),
     Gap("0d", ("missions", "invitations", "detail"), ACTIVE, "nested-target"),
     Gap("0d", ("invitations", "detail"), ("invited",), "nested-target"),
-    Gap("1a", ("release",), ACTIVE, "wrong-step_id"),
-    Gap("1a", ("delete-draft",), ROLES, "foreign"),
-    Gap("1a", ("delete-note",), ("co-owner",)),
-    Gap("1a", ("stop", "choose"), ACTIVE, "released"),
     Gap("3", ("create-step", "ask", "create-milestone", "dependency"), ("member",)),
     Gap("3", ("edit-step", "delete-step"), ("member",), "holder"),
     Gap("3", ("edit-step", "delete-step", "edit-milestone", "delete-milestone", "unlink"), ("member",), "creator"),
@@ -852,9 +848,17 @@ class MissionAccessMatrixTests(TestCase):
         if not allowed:
             if actor == WRONG_TENANT:
                 self.assertEqual(code, 401, content)
-            elif (route.name, actor, variant) == ("decline", "blocked", "normal"):
-                self.assertEqual(code, 403, content)
             elif (route.name, actor, variant) in {
+                ("decline", "blocked", "normal"),
+                ("delete-note", "co-owner", "normal"),
+            }:
+                self.assertEqual(code, 403, content)
+            elif (route.name, variant) in {
+                ("release", "wrong-step_id"),
+                ("delete-draft", "foreign"),
+                ("stop", "released"),
+                ("choose", "released"),
+            } or (route.name, actor, variant) in {
                 ("photo", "blocked", "blocked-author"),
                 ("join", "left", "normal"),
                 ("join", "invited", "expired"),
