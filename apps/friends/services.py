@@ -2100,6 +2100,7 @@ def leave_mission(tenant, mission_id) -> dict:
             "step_released",
             payload={"step_id": str(step.id), "membership_id": str(membership.id)},
         )
+    access.retire_member_work(membership)
     membership.status = "left"
     membership.left_at = timezone.now()
     membership.save(update_fields=["status", "left_at"])
@@ -2200,12 +2201,7 @@ def propose_mission_task(tenant, mission_id, *, title, description="", due_date=
 
 
 def list_pending_goal_actions(tenant) -> list[dict]:
-    actions = (
-        access.pending_goal_actions()
-        .filter(tenant=tenant, status="pending", shared_goal__in=access.missions_for(tenant))
-        .select_related("shared_goal")
-        .order_by("-created_at")
-    )
+    actions = access.my_pending_goal_actions(tenant).select_related("shared_goal").order_by("-created_at")
     return [
         {
             "id": str(action.id),
@@ -2223,11 +2219,7 @@ def approve_goal_action(tenant, action_id) -> dict:
     from datetime import date
 
     try:
-        action = (
-            access.pending_goal_actions()
-            .select_related("shared_goal")
-            .get(id=action_id, tenant=tenant, status="pending")
-        )
+        action = access.my_pending_goal_actions(tenant).select_related("shared_goal").get(id=action_id)
     except (PendingGoalAction.DoesNotExist, ValueError, DjangoValidationError) as exc:
         raise NotFound("No such proposal.") from exc
     mission = action.shared_goal
@@ -2245,12 +2237,7 @@ def approve_goal_action(tenant, action_id) -> dict:
 
     with transaction.atomic():
         access.lock_project(tenant, mission.id)
-        action = (
-            access.pending_goal_actions()
-            .select_for_update()
-            .filter(id=action.id, tenant=tenant, status="pending")
-            .first()
-        )
+        action = access.my_pending_goal_actions(tenant).select_for_update().filter(id=action.id).first()
         if action is None:
             raise NotFound("No such proposal.")
         _step, task = project_services.add_owned_step(
@@ -2265,13 +2252,13 @@ def approve_goal_action(tenant, action_id) -> dict:
 
 @transaction.atomic
 def reject_goal_action(tenant, action_id) -> dict:
-    action = access.pending_goal_actions().filter(id=action_id, tenant=tenant, status="pending").first()
+    pending = access.my_pending_goal_actions(tenant).filter(id=action_id)
+    action = pending.first()
     if action is None:
         raise NotFound("No such proposal.")
     access.lock_project(tenant, action.shared_goal_id, allow_finished=True)
-    action.status = "rejected"
-    action.resolved_at = timezone.now()
-    action.save(update_fields=["status", "resolved_at"])
+    if not pending.update(status="rejected", resolved_at=timezone.now()):
+        raise NotFound("No such proposal.")
     return {"action_id": str(action.id), "status": "rejected"}
 
 

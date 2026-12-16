@@ -781,3 +781,105 @@ class ProjectExitTests(TestCase):
             membership=self.owner_member, step=self.step, status="accepted", asked_by=self.owner
         )
         self.assert_prep_hidden()
+
+    def pending_rows(self, tenant, goal):
+        from . import services
+
+        action, _ = services.propose_mission_task(tenant, goal.id, title="Buy tools")
+        proposal = access.create_project_proposal(
+            tenant,
+            goal,
+            payload={"summary": "Grow herbs", "changes": [{"kind": "add_step", "title": "Plant mint"}]},
+            expires_at=action.expires_at,
+        )
+        return action, proposal
+
+    def check_exit_cleanup(self, *, removed):
+        from . import services
+
+        pending = self.pending_rows(self.holder, self.goal)
+        other = services.create_mission(self.holder, self.holder.user, member_friendship_ids=[], title="Other")
+        unaffected = self.pending_rows(self.owner, self.goal) + self.pending_rows(self.holder, other)
+        self.assertEqual(self.save(self.next().json()["job"]).status_code, 200)
+        page = Document.objects.get(tenant=self.holder, kind="prep", slug=self.row().doc_slug)
+
+        if removed:
+            response = self.jwt(self.owner).post(
+                self.base + f"members/{self.member.id}/remove/", {"version": self.goal.version}, format="json"
+            )
+        else:
+            response = self.jwt().post(self.base + "leave/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        # Check persisted state before any list or runtime poll can trigger cleanup.
+        prep = self.row()
+        self.assertEqual((prep.status, prep.doc_slug), ("stopped", ""))
+        self.assertFalse(Document.objects.filter(pk=page.pk).exists())
+        for row in pending:
+            row.refresh_from_db()
+            self.assertEqual(row.status, "expired")
+            self.assertIsNotNone(row.resolved_at)
+        for row in unaffected:
+            row.refresh_from_db()
+            self.assertEqual((row.status, row.resolved_at), ("pending", None))
+
+    def test_leave_expires_work_before_rejoin(self):
+        self.check_exit_cleanup(removed=False)
+        client = self.jwt()
+        joined = client.post(self.base + "join/", {}, format="json")
+        self.assertEqual(joined.status_code, 200, joined.content)
+        self.assertEqual(joined.json()["status"], "active")
+        for path in ["mission-actions", "project-proposals"]:
+            response = client.get(f"/api/v1/friends/{path}/")
+            self.assertContains(response, "Other")
+            self.assertNotContains(response, str(self.goal.id))
+            self.assertNotContains(response, self.goal.title)
+
+    def test_removal_expires_only_departing_members_work_and_deletes_prep_page(self):
+        self.check_exit_cleanup(removed=True)
+
+    def check_action_ids_after_exit(self, *, removed):
+        from uuid import uuid4
+
+        from apps.journal.models import Task
+
+        action, _ = self.pending_rows(self.holder, self.goal)
+        self.exit_project(removed=removed)
+        client = self.jwt()
+        rows = access.pending_goal_actions().filter(pk=action.pk)
+        for stale in [False, True]:
+            if stale:
+                # Simulate a departure before exit cleanup was deployed.
+                rows.update(status="pending", resolved_at=None)
+            before = rows.values().get()
+            for verb in ["approve", "reject"]:
+                with self.subTest(stale=stale, verb=verb):
+                    url = "/api/v1/friends/mission-actions/{}/" + verb + "/"
+                    missing = client.post(url.format(uuid4()), {}, format="json")
+                    response = client.post(url.format(action.pk), {}, format="json")
+                    self.assertEqual(response.status_code, 404, response.content)
+                    self.assertEqual(response.json(), {"detail": "No such proposal."})
+                    self.assertEqual(response.content, missing.content)
+                    self.assertEqual(rows.values().get(), before)
+                    self.assertFalse(Task.objects.filter(tenant=self.holder).exists())
+
+    def test_leave_hides_action_ids_even_for_unexpired_legacy_rows(self):
+        self.check_action_ids_after_exit(removed=False)
+
+    def test_removal_hides_action_ids_even_for_unexpired_legacy_rows(self):
+        self.check_action_ids_after_exit(removed=True)
+
+    def test_step_back_endpoint_denies_prep_after_another_holder_accepts(self):
+        self.waiting()
+        released = self.jwt().post(self.base + "step-back/", {"all": True}, format="json")
+        self.assertEqual(released.status_code, 200, released.content)
+        self.assertEqual(released.json()["released"], 1)
+        owner = self.jwt(self.owner)
+        step = self.base + f"steps/{self.step.id}/"
+        asked = owner.post(step + "ask/", {"membership_ids": [str(self.owner_member.id)]}, format="json")
+        self.assertEqual(asked.status_code, 200, asked.content)
+        accepted = owner.post(step + "respond/", {"answer": "yes"}, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(accepted.json()["status"], "accepted")
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.status, "active")
+        self.assert_prep_hidden()

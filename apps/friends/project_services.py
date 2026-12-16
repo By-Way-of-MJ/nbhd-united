@@ -964,6 +964,7 @@ def change_member(tenant, user, mission_id, membership_id, data, *, cancel=False
     # Match leave's release + member_left activity, without its notification.
     released, _declined = _release(goal, target)
     if not cancel:
+        access.retire_member_work(target)
         for step in released:
             services._append_update(
                 goal,

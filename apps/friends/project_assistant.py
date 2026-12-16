@@ -761,15 +761,16 @@ def approve(tenant, user, proposal_id) -> dict:
     the rules refuse is reported, never forced."""
     now = timezone.now()
     with transaction.atomic():
-        row = access.my_project_proposals(tenant).select_for_update().filter(id=_uuid(proposal_id)).first()
+        proposal = access.my_project_proposals(tenant).filter(id=_uuid(proposal_id))
+        row = proposal.first()
         if row is None:
             raise NotFound("No such suggestion.")
         if row.status != "pending" or row.expires_at <= now:
             raise ValidationError("This suggestion is no longer waiting.")
+        # Exit also locks the project before updating pending proposals.
         goal, member = _project_for(tenant, row.shared_goal_id, lock=True)
-        row.status = "approved"  # claim; refined below
-        row.resolved_at = now
-        row.save(update_fields=["status", "resolved_at"])
+        if not proposal.filter(status="pending").update(status="approved", resolved_at=now):
+            raise ValidationError("This suggestion is no longer waiting.")
     spec = ProjectProposalSpec.model_validate(row.payload)
     results = []
 

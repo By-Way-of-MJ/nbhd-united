@@ -1406,6 +1406,10 @@ def pending_goal_actions():
     return PendingGoalAction.objects.all()
 
 
+def my_pending_goal_actions(tenant):
+    return pending_goal_actions().filter(tenant=tenant, status="pending", shared_goal__in=missions_for(tenant))
+
+
 def assert_project_invitee(tenant, mission, membership=None):
     membership = membership or mission_memberships().filter(shared_goal=mission, tenant_id=_tenant_id(tenant)).first()
     if membership and membership.invited_by_id:
@@ -2134,21 +2138,38 @@ def delete_step_prep_pages(tenant, prep_ids):
     ).delete()
 
 
+def _stop_step_preps(tenant, rows):
+    ids = list(rows.select_for_update(of=("self",)).values_list("id", flat=True))
+    if not ids:
+        return 0
+    delete_step_prep_pages(tenant, ids)
+    return (
+        _tenant_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    )
+
+
 @transaction.atomic
 def stop_ineligible_step_preps(tenant):
     """Stop ineligible rows and remove their owner-only pages in bulk."""
-    owned = _tenant_step_preps(tenant)
     rows = (
-        owned.exclude(status="stopped")
+        _tenant_step_preps(tenant)
+        .exclude(status="stopped")
         .exclude(
             _active_prep_holder(),
             step__status__in=["open", "in_progress"],
             step__shared_goal__status="active",
         )
-        .select_for_update(of=("self",))
     )
-    ids = list(rows.values_list("id", flat=True))
-    if not ids:
-        return 0
-    delete_step_prep_pages(tenant, ids)
-    return owned.filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    return _stop_step_preps(tenant, rows)
+
+
+def retire_member_work(member):
+    """Run under the goal lock, before leaving hides the steps from the caller."""
+    from .models import PendingProjectAction
+
+    now = timezone.now()
+    for actions in (pending_goal_actions(), PendingProjectAction.objects.all()):
+        actions.filter(tenant_id=member.tenant_id, shared_goal_id=member.shared_goal_id, status="pending").update(
+            status="expired", resolved_at=now
+        )
+    _stop_step_preps(member.tenant_id, _tenant_step_preps(member.tenant_id).filter(membership=member))
