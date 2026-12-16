@@ -1,7 +1,6 @@
 """Shared mission and plan wire contracts. Keep these literals independent of production."""
 
 import json
-from unittest.mock import patch
 
 from django.core.serializers.json import DjangoJSONEncoder
 from django.test import TestCase, override_settings
@@ -12,7 +11,7 @@ from apps.fuel.models import Workout
 from apps.journal.models import Goal, Task
 from apps.router.models import AppChatMessage, ChatThread
 
-from . import access, plan_projection, project_services, projection, services
+from . import access, plan_projection, project_services, projection, public_contracts, services
 from .models import SharedGoalMembership, SharedGoalStepAssignment, SharedGoalStepNote, SharedGoalUpdate, StepPrep
 from .test_pr6 import _edge, _profile, _tenant
 
@@ -133,7 +132,8 @@ class PublicContractTests(TestCase):
         for person in (*cls.viewers, holder):
             profile = _profile(person, person.user.username)
             profile.bio = "CANARY_BIO"
-            profile.save(update_fields=["bio"])
+            profile.photo_version = 1
+            profile.save(update_fields=["bio", "photo_version"])
         cls.goal = services.create_mission(
             cls.owner,
             cls.owner.user,
@@ -388,7 +388,72 @@ class PublicContractTests(TestCase):
         self.assertEqual(plan["my_role"], self.members[viewer.id].role)
         self.assert_project(plan, viewer)
 
-    def test_build_plan_and_get_plan_reject_extra_snapshot_fields(self):
+    def test_populated_plan_rows_match_allowlists(self):
+        now = timezone.now()
+        day = now.date()
+        self.goal.description = "Community plot"
+        self.goal.target_date = day
+        self.goal.status = "achieved"
+        self.goal.achieved_at = now
+        self.goal.save(update_fields=["description", "target_date", "status", "achieved_at"])
+        self.goal.milestones.update(target_date=day, reached_at=now)
+        self.goal.steps.update(start_date=day, due_date=day, description="Prepare the beds")
+        dig = self.goal.steps.get(title="Dig")
+        # Saturate a persisted row for serialization. Keep review stamps while in
+        # review so the scheduler also produces non-null attention and slack.
+        self.goal.steps.filter(pk=dig.pk).update(
+            status="in_review",
+            completed_at=now,
+            completed_by=self.member,
+            done_note="Beds ready",
+            done_link="https://example.com/beds",
+            needs_review=True,
+            review_set_by=self.owner,
+            reviewed_at=now,
+            reviewed_by=self.owner,
+        )
+        SharedGoalStepNote.objects.create(
+            shared_goal=self.goal, step=dig, author=self.members[self.member.id], text="Ready for seeds"
+        )
+        self.goal.steps.get(title="Plant").assignments.update(
+            counter_start=day,
+            counter_due=day,
+            responded_at=now,
+            kept_at=now,
+            suggested_membership=self.members[self.member.id],
+        )
+
+        plan = project_services.get_plan(self.member, self.goal.id)
+        self.assert_plan(plan, self.member)  # Independent literal keys on every row.
+
+        # Also check the production allowlists, including any newly declared fields.
+        def populated(row, fields):
+            self.assertEqual(set(row), set(fields))
+            for key, value in row.items():
+                self.assertIsNotNone(value, key)
+
+        populated(plan, set(public_contracts._PLAN_FIELDS) | VIEWER | {"members", "milestones", "steps", "edges"})
+        populated(plan["edges"][0], public_contracts.EDGE_FIELDS)
+        populated(
+            plan["milestones"][0],
+            set(public_contracts.MILESTONE_COLUMNS) | {"can_edit", "done_count", "total", "projected_date"},
+        )
+        person = set(public_contracts._MEMBER_FIELDS) | set(public_contracts._SELF_FIELDS)
+        populated(next(m for m in plan["members"] if m["id"] == plan["my_membership_id"]), person)
+        reviewed = next(s for s in plan["steps"] if s["title"] == "Dig")
+        released = next(s for s in plan["steps"] if s["title"] == "Plant")
+        populated(
+            reviewed,
+            set(public_contracts._STEP_FIELDS)
+            | {"assignments", "owners", "released", "blocked_by_open", "moves_if_late"},
+        )
+        populated(
+            next(o for o in reviewed["owners"] if o["id"] == plan["my_membership_id"]), person | {"assignment_status"}
+        )
+        populated(released["assignments"][0], public_contracts.ASSIGNMENT_FIELDS)
+        populated(released["released"][0], {"membership_id", "note", "released_at"})
+
+    def test_build_plan_and_public_plan_reject_extra_snapshot_fields(self):
         for viewer in self.active:
             with self.subTest(viewer=viewer.user.username):
                 snapshot = access.project_snapshot(self.goal, viewer=viewer)
@@ -400,9 +465,15 @@ class PublicContractTests(TestCase):
                 for member in snapshot["members"]:
                     if member["id"] != self.members[viewer.id].id:
                         member.update(muted=True, linked_goal_id=self.private_ids[0], linked_goal_title="CANARY_LINK")
-                with self.subTest(output="build_plan"):
-                    built = plan_projection.build_plan(snapshot, today=timezone.now().date())
-                    self.assert_fields(built, PLAN, {"members", "milestones", "steps", "edges"})
-                    self.assert_project(built, viewer)
-                with self.subTest(output="get_plan"), patch.object(access, "project_snapshot", return_value=snapshot):
-                    self.assert_plan(project_services.get_plan(viewer, self.goal.id), viewer)
+                built = plan_projection.build_plan(snapshot, today=timezone.now().date())
+                self.assert_fields(built, PLAN, {"members", "milestones", "steps", "edges"})
+                self.assert_project(built, viewer)
+
+                # Owners and releases exist only after scheduling.
+                built["viewer_membership_id"] = str(snapshot["viewer_membership_id"])
+                for step in built["steps"]:
+                    for row in step["owners"] + step["released"] + step["assignments"]:
+                        row["unexpected"] = "CANARY_SCHEDULED"
+                public = public_contracts.public_plan(built)
+                self.assert_fields(public, PLAN, {"members", "milestones", "steps", "edges"})
+                self.assert_project(public, viewer)
