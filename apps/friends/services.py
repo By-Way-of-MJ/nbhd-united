@@ -48,6 +48,7 @@ from .models import (
     compute_pair_key,
 )
 from .project_hygiene import UNTRUSTED_RULE, clean_payload, clean_text, fence
+from .public_contracts import mission_target
 from .scrub import _content_hash
 
 if TYPE_CHECKING:
@@ -1909,7 +1910,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
             "title": mission.title,
             "status": "finished" if mission.status == "achieved" else mission.status,
             "finished_at": mission.achieved_at,
-            "target": mission.target,
+            "target": mission_target(mission.target),
             "target_date": mission.target_date,
             "version": mission.version,
             "my_commitment": memberships[mission.id].commitment,
@@ -2007,7 +2008,7 @@ def get_mission_detail(tenant, mission_id) -> dict:
             "title": mission.title,
             "status": "finished" if mission.status == "achieved" else mission.status,
             "finished_at": mission.achieved_at,
-            "target": mission.target,
+            "target": mission_target(mission.target),
             "members": [],
             "updates": [],
         }
@@ -2288,9 +2289,6 @@ def runtime_missions(tenant) -> list[dict]:
     return out
 
 
-_MISSION_TARGET_KEYS = frozenset({"metric", "unit", "cadence", "value", "aid_kind"})
-
-
 def _fence_mission_status(status: dict, my_handle, creator_handle) -> dict:
     """Everything in a mission another member wrote — or can edit — reaches the
     assistant as fenced data. Any active owner can rename a mission, so the title
@@ -2298,18 +2296,10 @@ def _fence_mission_status(status: dict, my_handle, creator_handle) -> dict:
     # Any member may have written these; name no author unless it is someone else's.
     author = None if creator_handle == my_handle else creator_handle
     status["title"] = fence(status.get("title", ""), None)
-    target = status.get("target")
-    # Only the keys the product defines, numbers kept, every string fenced; anything
-    # else (extra keys, nested objects, lists) is dropped — the key itself is free text.
-    status["target"] = (
-        {
-            key: fence(value, author) if isinstance(value, str) else value
-            for key, value in target.items()
-            if key in _MISSION_TARGET_KEYS and isinstance(value, (str, int, float, bool))
-        }
-        if isinstance(target, dict)
-        else {}
-    )
+    status["target"] = {
+        key: fence(value, author) if isinstance(value, str) else value
+        for key, value in mission_target(status.get("target")).items()
+    }
     for member in status.get("members", []):
         if my_handle and member.get("handle") == my_handle:
             continue
