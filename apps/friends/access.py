@@ -29,7 +29,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, Window
+from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 
@@ -134,18 +134,17 @@ def assert_neighbors(viewer_tenant, friendship_id) -> Friendship:
     return edge
 
 
-def blocked_counterpart_ids(viewer_tenant) -> set:
+def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QuerySet:
     """Tenant ids the viewer has a ``blocked`` edge with, EITHER direction (they
     blocked the viewer, or the viewer blocked them). Inside a shared Circle these
     counterparts are quietly hidden both ways (PR10) — no ejection, no reveal.
-    Empty set when there are no blocks."""
+    Use the lazy form for SQL exclusions so the block and content are read in
+    the same statement, before aggregation, ranking or pagination."""
     vid = _tenant_id(viewer_tenant)
-    out: set = set()
-    for requester_id, addressee_id in Friendship.objects.filter(
+    ids = Friendship.objects.filter(
         Q(requester_id=vid) | Q(addressee_id=vid), status=Friendship.Status.BLOCKED
-    ).values_list("requester_id", "addressee_id"):
-        out.add(addressee_id if requester_id == vid else requester_id)
-    return out
+    ).values_list(Case(When(requester_id=vid, then="addressee_id"), default="requester_id"), flat=True)
+    return ids if as_subquery else set(ids)
 
 
 def _is_blocked_pair(a_id, b_id) -> bool:
@@ -1394,9 +1393,12 @@ def mission_memberships():
     return SharedGoalMembership.objects.all()
 
 
-def mission_updates():
+def mission_updates(*, viewer=None):
+    """Pass the recipient on reads. Internal writes and deduplication use the full stream."""
     from .models import SharedGoalUpdate
 
+    if viewer is not None:
+        return SharedGoalUpdate.objects.exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
     return SharedGoalUpdate.objects.all()
 
 
@@ -1578,11 +1580,15 @@ def project_notes_all(goal):
 
 
 def project_notes_visible(goal, viewer):
-    """Live notes the viewer may read — notes the viewer reported are excluded."""
-    return project_notes_all(goal).exclude(
-        id__in=ContentReport.objects.filter(
-            reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
-        ).values("project_note_id")
+    """Live notes, excluding reports by this viewer and blocks in either direction."""
+    return (
+        project_notes_all(goal)
+        .exclude(author__tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
+        .exclude(
+            id__in=ContentReport.objects.filter(
+                reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
+            ).values("project_note_id")
+        )
     )
 
 

@@ -43,6 +43,7 @@ from .models import (
     NeighborProfile,
     PendingGoalAction,
     PendingShare,
+    SharedGoal,
     SharedGoalUpdate,
     SharedLesson,
     compute_pair_key,
@@ -1932,7 +1933,7 @@ def _mission_learning_updates(mission, *, viewer):
             return None
 
     candidates = (
-        access.mission_updates()
+        access.mission_updates(viewer=viewer)
         .filter(shared_goal=mission, kind__in=_HUMAN_UPDATE_KINDS | {"step_note"})
         .exclude(kind__in=_HUMAN_UPDATE_KINDS, text="")
         .order_by("-created_at", "-id")
@@ -2012,7 +2013,7 @@ def get_mission_detail(tenant, mission_id) -> dict:
             "updates": [],
         }
     else:
-        data = projection.build_mission_status(mission)
+        data = projection.build_mission_status(mission, viewer=tenant)
         updates = _mission_learning_updates(mission, viewer=tenant)
         profiles = {
             p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in={u.tenant_id for u, _ in updates})
@@ -2039,35 +2040,52 @@ def get_mission_detail(tenant, mission_id) -> dict:
     return data
 
 
+def _lock_mission_response(tenant, mission_id, *, joining):
+    """Lock the project and actor's current membership before checking consent."""
+    missing = "No such mission." if joining else "No such invitation."
+    mission = access.get_mission(mission_id, lock=True)
+    if mission is None:
+        raise NotFound(missing)
+    membership = access.mission_memberships().select_for_update().filter(shared_goal=mission, tenant=tenant).first()
+    if membership is None:
+        raise NotFound(missing)
+    if membership.status == ("active" if joining else "declined"):
+        return mission, membership  # Idempotent retry, no transition.
+
+    # Expiry belongs to SharedGoal. Memberships have no separate invitation clock.
+    if mission.status in {SharedGoal.Status.EXPIRED, SharedGoal.Status.ABANDONED}:
+        raise NotFound(missing)
+    if membership.status == "invited":
+        access.assert_project_invitee(tenant, mission, membership)
+    elif joining and membership.status == "left" and mission.status == SharedGoal.Status.ACTIVE:
+        # Only the creator or a party to the original, still accepted pair
+        # can return without a fresh invitation. Never reuse an old invited_by.
+        if mission.friendship_id:
+            access.assert_neighbors(tenant, mission.friendship_id)
+        elif tenant.id != mission.created_by_id:
+            raise NotFound(missing)
+    else:
+        raise NotFound(missing)
+    return mission, membership
+
+
 @transaction.atomic
 def decline_mission(tenant, mission_id) -> dict:
-    mission = access.get_mission(mission_id, lock=True)
-    membership = (
-        access.mission_memberships().select_for_update().filter(shared_goal=mission, tenant=tenant).first()
-        if mission
-        else None
-    )
-    if membership is None or membership.status not in {"invited", "declined"}:
-        raise NotFound("No such invitation.")
-    membership.status = "declined"
-    membership.save(update_fields=["status"])
+    mission, membership = _lock_mission_response(tenant, mission_id, joining=False)
+    if membership.status != "declined":
+        membership.status = "declined"
+        membership.save(update_fields=["status"])
     return {"mission_id": str(mission.id), "status": "declined"}
 
 
 @transaction.atomic
 def join_mission(tenant, user, mission_id, commitment="") -> dict:
-    mission = access.get_mission(mission_id, lock=True)
-    if mission is None:
-        raise NotFound("No such mission.")
-    membership = access.mission_memberships().select_for_update().filter(shared_goal=mission, tenant=tenant).first()
-    if membership is None or membership.status in {"declined", "removed"}:
-        raise NotFound("No such mission.")  # only invited members (friendship party) can join
+    mission, membership = _lock_mission_response(tenant, mission_id, joining=True)
     if mission.status == "achieved":
         from .project_services import Conflict
 
         raise Conflict("This project is finished, so it can't be joined.")
     if membership.status != "active":
-        access.assert_project_invitee(tenant, mission, membership)
         membership.status = "active"
         membership.left_at = None
         if commitment:
@@ -2282,7 +2300,7 @@ def runtime_missions(tenant) -> list[dict]:
     out: list[dict] = []
     for mission in access.missions_for(tenant):
         membership = access.mission_memberships().filter(shared_goal=mission, tenant=tenant, status="active").first()
-        status = projection.build_mission_status(mission)
+        status = projection.build_mission_status(mission, viewer=tenant)
         status["my_commitment"] = membership.commitment if membership else ""
         out.append(_fence_mission_status(status, _handle_for(tenant.id), _handle_for(mission.created_by_id)))
     return out

@@ -324,7 +324,7 @@ def _project_context(tenant, membership, today) -> dict:
         for s in plan["steps"]
         if any(a["membership_id"] == str(membership.id) and a["status"] == "asked" for a in s.get("assignments", []))
     ]
-    note_count = access.mission_updates().filter(shared_goal=goal, kind=SharedGoalUpdate.Kind.NOTE).count()
+    note_count = access.mission_updates(viewer=tenant).filter(shared_goal=goal, kind=SharedGoalUpdate.Kind.NOTE).count()
     return {
         "mission_id": str(goal.id),
         "status": plan["status"],

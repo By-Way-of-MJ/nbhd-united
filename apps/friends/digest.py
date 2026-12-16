@@ -79,7 +79,7 @@ def _deliver_digest(tenant, missions) -> None:
     from .services import _handle_for
 
     me = _handle_for(tenant.id)
-    text = "\n\n".join(_render_digest(projection.build_mission_status(m), me) for m in missions)
+    text = "\n\n".join(_render_digest(projection.build_mission_status(m, viewer=tenant), me) for m in missions)
     _deliver_text(tenant, text)
 
 

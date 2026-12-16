@@ -286,10 +286,6 @@ KNOWN_GAPS = [
     Gap("0c", ("nbhd_project_context",), ACTIVE, "foreign-task-link"),
     Gap("0d", ("missions", "invitations", "detail"), ACTIVE, "nested-target"),
     Gap("0d", ("invitations", "detail"), ("invited",), "nested-target"),
-    Gap("1a", ("join",), ("left",)),
-    Gap("1a", ("join",), ("invited",), "expired"),
-    Gap("1a", ("decline",), ("blocked",)),
-    Gap("1a", ("notes", "photo"), ("blocked",), "blocked-author"),
     Gap("1a", ("release",), ACTIVE, "wrong-step_id"),
     Gap("1a", ("delete-draft",), ROLES, "foreign"),
     Gap("1a", ("delete-note",), ("co-owner",)),
@@ -856,6 +852,14 @@ class MissionAccessMatrixTests(TestCase):
         if not allowed:
             if actor == WRONG_TENANT:
                 self.assertEqual(code, 401, content)
+            elif (route.name, actor, variant) == ("decline", "blocked", "normal"):
+                self.assertEqual(code, 403, content)
+            elif (route.name, actor, variant) in {
+                ("photo", "blocked", "blocked-author"),
+                ("join", "left", "normal"),
+                ("join", "invited", "expired"),
+            }:
+                self.assertEqual(code, 404, content)
             elif variant == "forge-link":
                 self.assertEqual(code, 400, content)
                 self.assertEqual(response.json(), {"related_ref": ["Manage shared task links from the project."]})

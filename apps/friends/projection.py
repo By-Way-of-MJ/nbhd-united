@@ -49,7 +49,7 @@ def _next_step(updates: list, tenant_id) -> str | None:
     return None
 
 
-def build_mission_status(mission, *, now=None) -> dict:
+def build_mission_status(mission, *, viewer=None, now=None) -> dict:
     """Fold the mission's update stream into a crew snapshot. ``mission`` is a
     ``SharedGoal`` instance (its ``.objects`` access already went through the
     accessor)."""
@@ -61,7 +61,7 @@ def build_mission_status(mission, *, now=None) -> dict:
     window_days = 28 if cadence == "weekly" else 7
     window_start = now - timedelta(days=window_days)
 
-    updates = list(access.mission_updates().filter(shared_goal=mission).order_by("created_at"))
+    updates = list(access.mission_updates(viewer=viewer).filter(shared_goal=mission).order_by("created_at"))
     memberships = list(
         access.mission_memberships()
         .filter(shared_goal=mission, status="active")
