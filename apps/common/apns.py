@@ -23,6 +23,7 @@ it fail-open besides.
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 from django.conf import settings
@@ -35,6 +36,8 @@ _JWT_TTL_SECONDS = 3000  # 50 min
 _APNS_CONNECT_TIMEOUT_SECONDS = 2.0
 _APNS_REQUEST_TIMEOUT_SECONDS = 3.0
 _APNS_POOL_TIMEOUT_SECONDS = 1.0
+
+_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 
 # Module-level cache of the signed provider JWT. {"token": str, "iat": int}.
 _jwt_cache: dict = {"token": None, "iat": 0}
@@ -135,6 +138,38 @@ def _reason(resp) -> str:
         return reason if reason in APNS_REASONS else "other"
     except Exception:
         return "other"
+
+
+def _uuid_header(resp, name: str) -> str:
+    """The named response header if it is a UUID, else ``"-"``."""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return "-"
+    try:
+        value = headers.get(name)
+    except Exception:
+        return "-"
+    if isinstance(value, str) and _UUID_RE.fullmatch(value):
+        return value
+    return "-"
+
+
+def _gone_ts_age(resp) -> int:
+    """Seconds since Apple's 410 timestamp (ms epoch), or -1 if unavailable."""
+    try:
+        body = resp.json()
+        timestamp = body["timestamp"]
+        if isinstance(timestamp, bool):
+            return -1
+        if isinstance(timestamp, int):
+            ts_ms = timestamp
+        elif isinstance(timestamp, str):
+            ts_ms = int(timestamp)
+        else:
+            return -1
+        return int(time.time()) - ts_ms // 1000
+    except Exception:
+        return -1
 
 
 def send_push(
@@ -246,11 +281,26 @@ def send_push(
                     logger.warning("apns: transport_error type=%s", type(exc).__name__)
                     result["failed"] += 1
                     continue
+                apns_id = _uuid_header(resp, "apns-id")
+                unique_id = _uuid_header(resp, "apns-unique-id")
+                logger.info(
+                    "apns: send status=%d host=%s apns_id=%s unique_id=%s",
+                    resp.status_code,
+                    "sandbox" if sandbox else "production",
+                    apns_id,
+                    unique_id,
+                )
                 if resp.status_code == 200:
                     result["sent"] += 1
                 elif resp.status_code == 410:
                     result["unregistered"].append(tok)
                     result["failed"] += 1
+                    logger.info(
+                        "apns: gone reason=%s ts_age_s=%d apns_id=%s",
+                        _reason(resp),
+                        _gone_ts_age(resp),
+                        apns_id,
+                    )
                 elif resp.status_code == 400 and _reason(resp) == "BadDeviceToken":
                     # Usually a wrong stored environment, not a dead token — the
                     # caller retries once on the other host before pruning.
