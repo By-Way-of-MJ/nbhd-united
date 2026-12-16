@@ -16,7 +16,9 @@ import logging
 import threading
 
 from django.conf import settings
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
+from django.db.models import Q
 
 from apps.router.chat_gates import _tenant_allowed
 
@@ -39,6 +41,8 @@ _ATTENTION_PUSH_TYPES = {
     "prep_result",
     "project_invite",
     "step_ask",
+    "step_changed",
+    "step_cancelled",
     "step_unblocked",
     "step_needs_look",
     "step_question",
@@ -213,6 +217,53 @@ def notify_step_ask(goal, step, membership_ids, actor_tenant) -> None:
             body=body,
             mission_id=goal.id,
             step_id=step.id,
+            actor_tenant_id=actor_tenant.id,
+        )
+
+    _dispatch(fn)
+
+
+def notify_step_change(goal, step_id, actor_tenant, *, cancelled=False) -> None:
+    """Snapshot direct targets under the project lock, before a possible cascade."""
+    from . import access
+
+    def targets():
+        rows = (
+            access.project_assignments(goal)
+            .filter(step_id=step_id, status__in=("accepted", "asked"))
+            .filter(Q(membership__status="active") | Q(membership__status="invited", status="asked"))
+            .exclude(membership__tenant_id=actor_tenant.id)
+        )
+        # A re-ask can reuse an assignment row. Don't send an older edit to it.
+        return {member: (pk, asked) for member, pk, asked in rows.values_list("membership_id", "id", "asked_at")}
+
+    affected = targets()
+    if not affected:
+        return
+
+    def fn():
+        with access.backstop_service_context():
+            ids = list(affected)
+            if not cancelled:
+                current = targets()
+                ids = [pk for pk, assignment in affected.items() if current.get(pk) == assignment]
+            members = []
+            for member in _members(goal, ids=ids, statuses=("active", "invited")):
+                if member.status == "invited":
+                    try:
+                        access.assert_project_invitee(member.tenant, goal, member)
+                    except PermissionDenied:
+                        continue
+                members.append(member)
+        _deliver(
+            members,
+            ptype="step_cancelled" if cancelled else "step_changed",
+            body="A project step was cancelled." if cancelled else "A project step changed.",
+            mission_id=goal.id,
+            # A deleted step no longer opens. Route to the project, but keep
+            # separate cancellations in that project distinct on the device.
+            step_id=None if cancelled else step_id,
+            collapse_id=f"step_cancelled-{step_id}" if cancelled else None,
             actor_tenant_id=actor_tenant.id,
         )
 

@@ -468,7 +468,8 @@ def patch_step(tenant, mission_id, step_id, data):
     _check_step_version(step, data)
     fields = _fields(data)
     _validate_step(fields, step)
-    mirror = bool({"title", "start_date", "due_date"} & fields.keys())
+    material_fields = {"title", "start_date", "due_date"} & fields.keys()
+    mirror = bool(material_fields)
     linked_task_id = assignment.task_id if assignment and mirror else None
     # Journal authoring may do external work. Prepare before taking either lock.
     authored_title = (
@@ -491,6 +492,7 @@ def patch_step(tenant, mission_id, step_id, data):
         if mirror and (assignment.task_id if assignment else None) != linked_task_id:
             raise Conflict()
         _validate_step(fields, step)
+        material_change = any(getattr(step, key) != fields[key] for key in material_fields)
         status = fields.pop("status", None)
         for key, value in fields.items():
             setattr(step, key, value)
@@ -509,15 +511,22 @@ def patch_step(tenant, mission_id, step_id, data):
                 task.pii_receipts = {**(task.pii_receipts or {}), "title": authored_title.receipt}
                 update_fields.extend(["title", "pii_receipts"])
             task.save(update_fields=update_fields)
+        if material_change:
+            from .project_notifications import notify_step_change
+
+            notify_step_change(goal, step.id, tenant)
         _refresh_milestones(goal, tenant, None)
         return step
 
 
 @transaction.atomic
 def delete_step(tenant, mission_id, step_id):
+    from .project_notifications import notify_step_change
+
     grant = access.authorize_mission(tenant, A.DELETE_STEP, {"mission_id": mission_id, "step_id": step_id})
     goal, step = grant.goal, grant.step
     access.retire_step_preps(goal, [step.id])
+    notify_step_change(goal, step.id, tenant, cancelled=True)
     step.delete()
     _refresh_milestones(goal, tenant, None)
 
