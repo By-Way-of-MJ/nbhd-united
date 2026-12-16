@@ -1003,9 +1003,14 @@ def create_mission(creator_tenant, friendship, *, title, description="", pillar=
     )
 
 
+def _available_missions():
+    """Deletion overrides even a stale active membership or invitation."""
+    return SharedGoal.objects.exclude(status=SharedGoal.Status.ABANDONED)
+
+
 def get_mission(mission_id, *, lock=False):
     try:
-        qs = SharedGoal.objects.select_related("friendship")
+        qs = _available_missions().select_related("friendship")
         if lock:
             qs = qs.select_for_update(of=("self",))
         return qs.get(id=mission_id)
@@ -1026,7 +1031,7 @@ def missions_for(tenant, *, include_invited=False):
                 & (Q(friendship__status="accepted") | Q(friendship__isnull=True, created_by_id__in=counterparts))
             )
         )
-    return SharedGoal.objects.filter(states, memberships__tenant=tenant).distinct().order_by("-created_at")
+    return _available_missions().filter(states, memberships__tenant=tenant).distinct().order_by("-created_at")
 
 
 def update_mission(mission, *, expected_version, editor_owner, fields):
@@ -1252,6 +1257,7 @@ def bond_by_counterpart(viewer_tenant, edges) -> dict:
     # 2. Missions both are ACTIVE in (goal still live or touched in the window).
     my_goal_ids = list(
         SharedGoalMembership.objects.filter(tenant_id=viewer_id, status="active")
+        .exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
         .filter(Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since))
         .values_list("shared_goal_id", flat=True)
     )
@@ -1403,7 +1409,7 @@ def mission_updates():
 def pending_goal_actions():
     from .models import PendingGoalAction
 
-    return PendingGoalAction.objects.all()
+    return PendingGoalAction.objects.filter(shared_goal__in=_available_missions())
 
 
 def assert_project_invitee(tenant, mission, membership=None):
@@ -1431,7 +1437,7 @@ def assert_project_writable(goal):
 def lock_project(tenant, mission_id, *, allow_finished=False):
     from rest_framework.exceptions import NotFound
 
-    goal = SharedGoal.objects.select_for_update().filter(id=mission_id).first()
+    goal = _available_missions().select_for_update().filter(id=mission_id).first()
     member = mission_memberships().filter(shared_goal=goal, tenant=tenant, status="active").first() if goal else None
     if member is None:
         raise NotFound("No such mission.")
@@ -1485,6 +1491,7 @@ def task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
                 row["shared_goal_id"]: row["shared_goal__title"]
                 for row in mission_memberships()
                 .filter(tenant=tenant, status="active", shared_goal_id__in=all_goal_ids)
+                .exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
                 .values("shared_goal_id", "shared_goal__title")
             }
         # Same restore discipline as backstop_service_context: rollback already
@@ -1707,11 +1714,7 @@ def due_nudge_candidates():
 
 def claim_due_nudge(assignment_id, due) -> bool:
     """Compare-and-set: True only for the one run that records this due date."""
-    from .models import SharedGoalStepAssignment
-
-    return bool(
-        SharedGoalStepAssignment.objects.filter(id=assignment_id).exclude(due_nudged_for=due).update(due_nudged_for=due)
-    )
+    return bool(due_nudge_candidates().filter(id=assignment_id).exclude(due_nudged_for=due).update(due_nudged_for=due))
 
 
 def still_yours_candidates(now):
@@ -1732,10 +1735,9 @@ def still_yours_candidates(now):
 
 def claim_still_yours_nudge(assignment_id, due) -> bool:
     """Compare-and-set: True only for the one run that records this overdue date."""
-    from .models import SharedGoalStepAssignment
-
     return bool(
-        SharedGoalStepAssignment.objects.filter(id=assignment_id)
+        due_nudge_candidates()
+        .filter(id=assignment_id)
         .exclude(still_yours_nudged_for=due)
         .update(still_yours_nudged_for=due)
     )
@@ -1902,6 +1904,7 @@ def assignment_for_task(task):
             membership__status="active",
             status="accepted",
         )
+        .exclude(step__shared_goal__status=SharedGoal.Status.ABANDONED)
         .select_related("step", "membership")
         .first()
     )
@@ -1931,7 +1934,7 @@ def my_project_drafts(tenant):
 def my_project_proposals(tenant):
     from .models import PendingProjectAction
 
-    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant))
+    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=_available_missions())
 
 
 def expire_project_proposals(goal):
@@ -2051,6 +2054,11 @@ def can_view_photo(viewer, profile) -> bool:
 
 # Private StepPrep access: even fellow project members cannot read these rows.
 def my_step_preps(tenant):
+    return _tenant_step_preps(tenant).filter(step__shared_goal__in=_available_missions())
+
+
+def _tenant_step_preps(tenant):
+    """Cleanup must still reach private pages after project deletion."""
     from .models import StepPrep
 
     return StepPrep.objects.filter(
@@ -2129,7 +2137,7 @@ def stop_ineligible_step_preps(tenant):
         membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
     )
     rows = (
-        my_step_preps(tenant)
+        _tenant_step_preps(tenant)
         .exclude(status="stopped")
         .annotate(_held=Exists(accepted))
         .exclude(
@@ -2144,4 +2152,6 @@ def stop_ineligible_step_preps(tenant):
     if not ids:
         return 0
     delete_step_prep_pages(tenant, ids)
-    return my_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    return (
+        _tenant_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    )

@@ -56,10 +56,7 @@ def run_weekly_mission_digest(now=None) -> dict:
         missions = [
             m.shared_goal
             for m in rows
-            if access.mission_memberships()
-            .filter(id=m.id)
-            .exclude(last_digest_window=window)
-            .update(last_digest_window=window)
+            if memberships.filter(id=m.id).exclude(last_digest_window=window).update(last_digest_window=window)
         ]
         if not missions:
             continue
