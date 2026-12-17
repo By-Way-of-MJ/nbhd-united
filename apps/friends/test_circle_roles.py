@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from django.test import TestCase
+from rest_framework.exceptions import PermissionDenied
 
 from apps.tenants.models import Tenant, User
 
@@ -107,3 +108,32 @@ class CircleRolesTest(TestCase):
         self.assertEqual(self._membership(self.cedar).role, "admin")
         self.assertEqual(self._membership(self.birch).role, "member")
         self.assertEqual(self._membership(oak).role, "member")
+
+    def test_rejoin_goes_to_the_back_of_the_host_line(self):
+        circles.leave_circle(self.cedar, self.circle.id)
+        circles.join_circle(self.cedar, self.cedar.user, self.circle.invite_code)
+        circles.leave_circle(self.maple, self.circle.id)
+        self.assertEqual(self._membership(self.birch).role, "admin")
+        cedar = self._membership(self.cedar)
+        self.assertEqual(cedar.role, "member")
+        self.assertEqual(cedar.status, "active")
+
+    def test_friend_of_the_current_host_can_join(self):
+        circles.leave_circle(self.maple, self.circle.id)
+        oak = _tenant("oak")
+        _accepted(self.cedar, oak)
+        try:
+            circles.join_circle(oak, oak.user, self.circle.invite_code)
+        except PermissionDenied:
+            self.fail("a friend of the current host was refused")
+        oak_membership = self._membership(oak)
+        self.assertEqual(oak_membership.status, "active")
+        self.assertEqual(oak_membership.role, "member")
+
+    def test_friend_of_a_creator_who_left_cannot_join(self):
+        circles.leave_circle(self.maple, self.circle.id)
+        oak = _tenant("oak")
+        _accepted(self.maple, oak)
+        with self.assertRaises(PermissionDenied):
+            circles.join_circle(oak, oak.user, self.circle.invite_code)
+        self.assertFalse(CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists())
