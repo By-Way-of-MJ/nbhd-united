@@ -24,6 +24,7 @@ a party (IDOR defeated by construction, design §4.5).
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -67,6 +68,8 @@ from .project_permissions import (
     can_edit_step,
     can_remove_member,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _tenant_id(value):
@@ -2249,16 +2252,27 @@ def claim_still_yours_nudge(tenant, assignment_id, due) -> bool:
     )
 
 
+def _same_tenant_task_links(links):
+    """Check persisted ownership even under service RLS. Never log private fields."""
+    same_tenant = Q(task__tenant_id=F("membership__tenant_id"))
+    if links.exclude(same_tenant).exists():
+        logger.warning("project_task_tenant_mismatch")
+    # The projection itself must enforce this, independently of the diagnostic.
+    return links.filter(same_tenant)
+
+
 def my_linked_step_tasks(membership):
     """This member's own accepted step assignments that carry a private journal Task."""
     from .models import SharedGoalStepAssignment
 
-    return SharedGoalStepAssignment.objects.filter(
+    links = SharedGoalStepAssignment.objects.filter(
         membership=membership,
+        membership__tenant_id=membership.tenant_id,
         step__shared_goal_id=membership.shared_goal_id,
         status="accepted",
-        task__tenant_id=membership.tenant_id,
+        task__isnull=False,
     )
+    return _same_tenant_task_links(links)
 
 
 def project_dependencies(goal):
@@ -2418,20 +2432,15 @@ def assignment_for_task(task):
     """Trusted receiver lookup: exact task link AND accepted active tenant owner."""
     from .models import SharedGoalStepAssignment
 
-    return (
-        SharedGoalStepAssignment.objects.filter(
-            task_id=task.id,
-            membership__tenant_id=task.tenant_id,
-            membership__user_id=F("membership__tenant__user_id"),
-            task__tenant_id=task.tenant_id,
-            membership__shared_goal_id=F("step__shared_goal_id"),
-            membership__status="active",
-            status="accepted",
-        )
-        .exclude(step__shared_goal__status=SharedGoal.Status.ABANDONED)
-        .select_related("step", "membership")
-        .first()
-    )
+    links = SharedGoalStepAssignment.objects.filter(
+        task_id=task.id,
+        membership__user_id=F("membership__tenant__user_id"),
+        task__tenant_id=task.tenant_id,
+        membership__shared_goal_id=F("step__shared_goal_id"),
+        membership__status="active",
+        status="accepted",
+    ).exclude(step__shared_goal__status=SharedGoal.Status.ABANDONED)
+    return _same_tenant_task_links(links).select_related("step", "membership").first()
 
 
 def milestone_completion_rows(goal):
