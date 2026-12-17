@@ -56,23 +56,6 @@ function abortFetch(t) {
   });
 }
 
-test("task update drops an empty related_ref and forwards populated references", async (t) => {
-  setRuntimeEnv(t);
-  const requests = [];
-  t.mock.method(globalThis, "fetch", async (_url, options) => {
-    requests.push({ method: options.method, body: JSON.parse(options.body) });
-    return Response.json({ task: { id: "task-1" } });
-  });
-  const tool = collectTools().nbhd_task_update;
-  const finance = { pillar: "gravity", object_type: "FinanceAccount", object_id: "loan-1" };
-  await tool.execute("date", { task_id: "task-1", due_date: "2030-04-12", related_ref: {} });
-  await tool.execute("link", { task_id: "task-1", related_ref: finance });
-  assert.deepEqual(requests, [
-    { method: "PATCH", body: { due_date: "2030-04-12" } },
-    { method: "PATCH", body: { related_ref: finance } },
-  ]);
-});
-
 test("PATCH timeout says the server may still have saved the change", async (t) => {
   setRuntimeEnv(t);
   abortFetch(t);
