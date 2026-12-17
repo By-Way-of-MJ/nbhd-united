@@ -209,10 +209,14 @@ def get_circle_detail(tenant, circle_id) -> dict:
 
 @transaction.atomic
 def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict:
-    circle = Circle.objects.filter(invite_code=(invite_code or "").strip()).first()
+    code = (invite_code or "").strip()
+    circle = Circle.objects.filter(invite_code=code).first()
     if circle is None:
         raise NotFound("Invite code not found.")
     circle = Circle.objects.select_for_update().get(id=circle.id)
+    # Decide under the lock: a code regenerated while we waited no longer opens the circle.
+    if circle.invite_code != code:
+        raise NotFound("Invite code not found.")
     # Built ON edges: a joiner must be an accepted neighbor of a CURRENT host
     # (not the creator, who may have left). A circle with no host yet (older data)
     # can be joined through any active member; the earliest member then becomes host.
@@ -237,6 +241,7 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
     """A member waves a neighbor into the circle — the target must be an accepted
     neighbor of the adder (built on edges)."""
     circle, _membership = _assert_circle_member(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=False)
     profile = (
         NeighborProfile.objects.select_related("tenant", "tenant__user")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -247,7 +252,6 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
         raise NotFound("No neighbor with that handle.")
     if not access.are_neighbors(tenant, profile.tenant_id):
         raise PermissionDenied("You can only add a neighbor you're connected with.")
-    circle, _membership = _lock_and_recheck(circle, tenant, admin=False)
     _assert_circle_has_room(circle, profile.tenant)
     _add_active_member(circle, profile.tenant, profile.tenant.user, role="member")
     _ensure_circle_host(circle)
