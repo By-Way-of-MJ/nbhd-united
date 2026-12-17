@@ -1,5 +1,6 @@
 """Journal and runtime Task writes must not grant access to shared activity."""
 
+from datetime import UTC, datetime
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -114,19 +115,23 @@ class TaskLinkAuthorityTests(TestCase):
                     self.assertEqual(stored.related_ref, original)
         self.assert_unchanged()
 
-    def test_patch_rejects_empty_shared_link_without_saving_due_date(self):
+    def test_patch_ignores_empty_ref_and_saves_due_date_and_title_on_shared_task(self):
+        self.enterContext(patch("django.utils.timezone.now", return_value=datetime(2026, 12, 17, 12, tzinfo=UTC)))
         tasks = Task.objects.filter(pk=self.linked.pk)
         for original in (self.linked.related_ref, self.legacy):
-            tasks.update(related_ref=original, due_date=None)
-            before = tasks.values().get()
             for client, base in self.writers:
                 with self.subTest(base=base, original=original):
+                    tasks.update(related_ref=original, due_date=None, title=self.step.title)
                     response = client.patch(
-                        f"{base}{self.linked.pk}/", {"related_ref": {}, "due_date": "2030-04-12"}, format="json"
+                        f"{base}{self.linked.pk}/",
+                        {"related_ref": {}, "due_date": "2030-04-12", "title": PRIVATE},
+                        format="json",
                     )
-                    self.assertEqual(response.status_code, 400, response.content)
-                    self.assertEqual(response.json(), ERROR)
-                    self.assertEqual(tasks.values().get(), before)
+                    self.assertEqual(response.status_code, 200, response.content)
+                    stored = tasks.get()
+                    self.assertEqual(stored.due_date.isoformat(), "2030-04-12")
+                    self.assertEqual(stored.title, PRIVATE)
+                    self.assertEqual(stored.related_ref, original)
         self.assert_unchanged()
 
     def test_patch_cannot_replace_or_clear_server_links(self):
@@ -135,7 +140,6 @@ class TaskLinkAuthorityTests(TestCase):
             for client, base in self.writers:
                 for replacement in (
                     None,
-                    {},
                     {**original, "extra": True},
                     self.finance,
                     {**original, "object_id": str(uuid4())},
@@ -168,6 +172,20 @@ class TaskLinkAuthorityTests(TestCase):
                     self.assertEqual(response.status_code, 200, response.content)
                     task.refresh_from_db()
                     self.assertEqual(task.related_ref, ref)
+        self.assert_unchanged()
+
+    def test_empty_ref_still_clears_a_non_shared_link(self):
+        for title, (client, base) in zip(("Check loan", "Review bank statement"), self.writers, strict=True):
+            with self.subTest(base=base):
+                response = client.post(base, {"title": title, "related_ref": self.finance}, format="json")
+                self.assertEqual(response.status_code, 201, response.content)
+                payload = response.json()
+                task = Task.objects.get(pk=payload.get("task", payload)["id"])
+                self.assertEqual(task.related_ref, self.finance)
+                response = client.patch(f"{base}{task.pk}/", {"related_ref": {}}, format="json")
+                self.assertEqual(response.status_code, 200, response.content)
+                task.refresh_from_db()
+                self.assertEqual(task.related_ref, {})
         self.assert_unchanged()
 
     def test_journal_patch_rechecks_a_link_adopted_during_authoring(self):

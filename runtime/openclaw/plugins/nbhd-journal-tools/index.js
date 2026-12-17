@@ -1934,7 +1934,7 @@ export default function register(api) {
   api.registerTool(wrap({
       name: "nbhd_task_update",
       description:
-        "Update a task — change title, description, pillar, due_date, or parent goal. Links to shared projects are managed by the project. REQUIRED: `task_id` (the task UUID to update) — must be set in every call. PATCH semantics. For status changes, prefer nbhd_task_complete / nbhd_task_skip / nbhd_task_defer.",
+        "Update a task — change title, description, pillar, due_date, parent goal, or related_ref. REQUIRED: `task_id` (the task UUID to update) — must be set in every call. PATCH semantics. For status changes, prefer nbhd_task_complete / nbhd_task_skip / nbhd_task_defer.",
       parameters: {
         type: "object",
         additionalProperties: false,
@@ -1958,9 +1958,7 @@ export default function register(api) {
           const v = asTrimmedString(input[k]);
           if (v) body[k] = v;
         }
-        const ref = input.related_ref;
-        const emptyRef = ref !== null && typeof ref === "object" && !Array.isArray(ref) && Object.keys(ref).length === 0;
-        if (ref !== undefined && !emptyRef) body.related_ref = ref;
+        if (input.related_ref !== undefined) body.related_ref = input.related_ref;
         const payload = await callRuntime(api, {
           path: tenantPath(api, `/tasks/${encodeURIComponent(taskId)}/`),
           method: "PATCH",

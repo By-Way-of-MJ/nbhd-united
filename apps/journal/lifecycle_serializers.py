@@ -238,6 +238,10 @@ class TaskSerializer(_RehydrateTitleDescriptionMixin, serializers.ModelSerialize
         # Both Journal and runtime use this serializer. Project services mint
         # or adopt Tasks directly. Omitted fields on PATCH stay untouched.
         stored = getattr(self.instance, "related_ref", None)
+        if self.partial and value == {} and _is_shared_task_ref(stored):
+            # The runtime sends an empty object when editing unrelated fields.
+            # Only the project changes a shared link, so this is "no change".
+            raise serializers.SkipField
         if _is_shared_task_ref(stored) or _is_shared_task_ref(value):
             if value == stored:
                 # Treat an exact echo like an omitted field on PATCH.
