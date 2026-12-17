@@ -97,7 +97,8 @@ def _add_active_member(circle, tenant, user, role="member"):
     if not created and membership.status != "active":
         membership.status = "active"
         membership.left_at = None
-        membership.save(update_fields=["status", "left_at"])
+        membership.role = role
+        membership.save(update_fields=["status", "left_at", "role"])
     _sync_circle_thread_membership(circle, tenant, user, active=True)
     return membership
 
@@ -233,8 +234,23 @@ def _depart(circle, tenant, membership, *, purge, new_status):
         )
 
 
+@transaction.atomic
 def leave_circle(tenant, circle_id, *, purge=True) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
+    Circle.objects.select_for_update().get(id=circle.id)
+    # The last host leaving hands the circle to whoever joined first (same rule as missions).
+    if membership.role == "admin" and not (
+        CircleMembership.objects.filter(circle=circle, status="active", role="admin").exclude(tenant=tenant).exists()
+    ):
+        successor = (
+            CircleMembership.objects.filter(circle=circle, status="active")
+            .exclude(tenant=tenant)
+            .order_by("joined_at", "id")
+            .first()
+        )
+        if successor is not None:
+            successor.role = "admin"
+            successor.save(update_fields=["role"])
     _depart(circle, tenant, membership, purge=purge, new_status="left")
     return {"circle_id": str(circle.id), "status": "left", "purged": bool(purge)}
 
