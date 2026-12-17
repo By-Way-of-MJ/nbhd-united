@@ -341,6 +341,10 @@ class ProjectChildTests(TestCase):
             step = access.project_steps(self.goal).create(
                 shared_goal=self.goal, created_by=self.owner, title=status, status=status
             )
+            # A prep only exists for a step its author holds (0b).
+            access.project_assignments(self.goal).create(
+                membership=self.members[self.holder.pk], step=step, asked_by=self.owner, status="accepted"
+            )
             closed.append(self.waiting(self.holder, step))
         other = Document.objects.create(tenant=self.peer, kind="prep", slug=closed[0].doc_slug, title="Unrelated")
         # An old page can outlive its stored coordinate.

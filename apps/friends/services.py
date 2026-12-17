@@ -2068,6 +2068,7 @@ def leave_mission(tenant, mission_id) -> dict:
             "step_released",
             payload={"step_id": str(step.id), "membership_id": str(membership.id)},
         )
+    access.expire_member_actions(membership)
     membership.status = "left"
     membership.left_at = timezone.now()
     membership.save(update_fields=["status", "left_at"])

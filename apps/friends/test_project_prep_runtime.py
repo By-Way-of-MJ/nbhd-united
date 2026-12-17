@@ -13,8 +13,9 @@ from apps.journal.models import Document
 from apps.tenants.test_utils import seed_internal_key
 
 from . import access, project_prep
+from . import project_services as projects
 from . import test_project_prep as app_tests
-from .models import ContentReport, SharedGoalMembership, SharedGoalStep, SharedGoalStepAssignment, StepPrep
+from .models import ContentReport, Friendship, SharedGoalMembership, SharedGoalStep, SharedGoalStepAssignment, StepPrep
 from .project_hygiene import fence
 
 
@@ -660,3 +661,231 @@ class StepPrepSaveTransactionTests(TransactionTestCase):
                 self.assertEqual(response.status_code, 400, response.content)
                 self.assertFalse(Document.objects.filter(tenant=self.holder, kind="prep").exists())
                 self.assertEqual(self.row().doc_slug, "")
+
+
+@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+class ProjectExitTests(TestCase):
+    setUp = StepPrepRuntimeTests.setUp
+    jwt = StepPrepRuntimeTests.jwt
+    start = StepPrepRuntimeTests.start
+    row = StepPrepRuntimeTests.row
+    waiting = app_tests.StepPrepTests.waiting
+    runtime = StepPrepRuntimeTests.runtime
+    next = StepPrepRuntimeTests.next
+    save = StepPrepRuntimeTests.save
+    report = StepPrepRuntimeTests.report
+
+    def exit_project(self, *, removed):
+        owner = self.jwt(self.owner)
+        if removed:
+            response = owner.post(
+                self.base + f"members/{self.member.id}/remove/", {"version": self.goal.version}, format="json"
+            )
+        else:
+            response = self.jwt().post(self.base + "leave/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json()["status"], "removed" if removed else "left")
+        renamed = owner.patch(self.base, {"title": "Private rename after exit"}, format="json")
+        self.assertEqual(renamed.status_code, 200, renamed.content)
+
+    def assert_prep_hidden(self):
+        before = StepPrep.objects.values().get(step=self.step, membership=self.member)
+        for action, data in [("choose", {"choice": "Local"}), ("stop", {})]:
+            with self.subTest(action=action):
+                response = self.jwt().post(self.url + action + "/", data, format="json")
+                self.assertEqual(response.status_code, 404, response.content)
+                self.assertEqual(response.json(), {"detail": "No such preparation."})
+                self.assertEqual(StepPrep.objects.values().get(pk=before["id"]), before)
+
+    def check_project_exit(self, *, removed):
+        self.holder.friends_agent_propose_enabled = True
+        self.holder.save(update_fields=["friends_agent_propose_enabled"])
+        runtime = APIClient()
+        runtime.credentials(
+            HTTP_X_NBHD_INTERNAL_KEY=self.holder.internal_api_key, HTTP_X_NBHD_TENANT_ID=str(self.holder.id)
+        )
+        base = f"/api/v1/integrations/runtime/{self.holder.id}/"
+        proposals = {
+            f"missions/{self.goal.id}/propose-task/": {"title": "Buy tools"},
+            f"projects/{self.goal.id}/propose/": {
+                "summary": "Finish digging",
+                "changes": [{"kind": "mark_done", "step_id": str(self.step.id)}],
+            },
+        }
+        for path, body in proposals.items():
+            response = runtime.post(base + path, body, format="json")
+            self.assertEqual(response.status_code, 201, response.content)
+
+        self.waiting()
+        app = self.jwt()
+        lists = [
+            (app, "/api/v1/friends/mission-actions/"),
+            (app, "/api/v1/friends/project-proposals/"),
+            (app, f"/api/v1/friends/project-proposals/?mission_id={self.goal.id}"),
+            (app, self.list_url),
+            (runtime, base + "missions/"),
+            (runtime, base + "projects/"),
+        ]
+        for client, url in lists:
+            self.assertContains(client.get(url), self.goal.title)
+
+        self.exit_project(removed=removed)
+        self.assert_prep_hidden()  # Before any list or poll can clean up the row.
+        for client, url in lists:
+            with self.subTest(url=url):
+                response = client.get(url)
+                self.assertNotContains(response, "Private rename after exit")
+                self.assertNotContains(response, self.goal.title)
+                self.assertNotContains(response, str(self.goal.id))
+        self.assertEqual(self.row().status, "stopped")
+        for path, body in proposals.items():
+            response = runtime.post(base + path, body, format="json")
+            self.assertNotContains(response, "Private rename after exit", status_code=404)
+
+    def test_lists_and_prep_after_leave(self):
+        self.check_project_exit(removed=False)
+
+    def test_lists_and_prep_after_removal(self):
+        self.check_project_exit(removed=True)
+
+    def check_runtime_exit(self, *, removed):
+        job = self.next().json()["job"]
+        self.assertEqual(self.save(job).status_code, 200)
+        self.exit_project(removed=removed)
+        before = StepPrep.objects.values().get(pk=job["id"])
+        for operation in [self.save, self.report]:
+            with self.subTest(operation=operation.__name__):
+                response = operation(job)
+                self.assertEqual(response.status_code, 404, response.content)
+                self.assertEqual(response.json(), {"detail": "No such preparation."})
+                self.assertEqual(StepPrep.objects.values().get(pk=job["id"]), before)
+        self.assertEqual(self.next().json(), {"job": None})
+        self.assertEqual(self.next("update").json(), {"job": None})
+        self.assertEqual(self.row().status, "stopped")
+        self.assertFalse(Document.objects.filter(tenant=self.holder, slug=before["doc_slug"]).exists())
+
+    def test_runtime_prep_after_leave(self):
+        self.check_runtime_exit(removed=False)
+
+    def test_runtime_prep_after_removal(self):
+        self.check_runtime_exit(removed=True)
+
+    def test_inactive_member_with_stale_accepted_assignment_cannot_control_prep(self):
+        self.waiting()
+        SharedGoalMembership.objects.filter(pk=self.member.pk).update(status="left")
+        self.assert_prep_hidden()
+
+    def test_active_member_cannot_control_prep_after_releasing_step_to_another_holder(self):
+        self.waiting()
+        SharedGoalStepAssignment.objects.filter(pk=self.assignment.pk).update(status="released")
+        SharedGoalStepAssignment.objects.create(
+            membership=self.owner_member, step=self.step, status="accepted", asked_by=self.owner
+        )
+        self.assert_prep_hidden()
+
+    def pending_rows(self, tenant, goal):
+        from . import services
+
+        action, _ = services.propose_mission_task(tenant, goal.id, title="Buy tools")
+        proposal = access.create_project_proposal(
+            tenant,
+            goal,
+            payload={"summary": "Grow herbs", "changes": [{"kind": "add_step", "title": "Plant mint"}]},
+            expires_at=action.expires_at,
+        )
+        return action, proposal
+
+    def check_exit_cleanup(self, *, removed):
+        from . import services
+
+        pending = self.pending_rows(self.holder, self.goal)
+        other = services.create_mission(self.holder, self.holder.user, member_friendship_ids=[], title="Other")
+        unaffected = self.pending_rows(self.owner, self.goal) + self.pending_rows(self.holder, other)
+        self.assertEqual(self.save(self.next().json()["job"]).status_code, 200)
+        page = Document.objects.get(tenant=self.holder, kind="prep", slug=self.row().doc_slug)
+
+        if removed:
+            response = self.jwt(self.owner).post(
+                self.base + f"members/{self.member.id}/remove/", {"version": self.goal.version}, format="json"
+            )
+        else:
+            response = self.jwt().post(self.base + "leave/", {}, format="json")
+        self.assertEqual(response.status_code, 200, response.content)
+        # Check persisted state before any list or runtime poll can trigger cleanup.
+        prep = self.row()
+        self.assertEqual((prep.status, prep.doc_slug), ("stopped", ""))
+        self.assertFalse(Document.objects.filter(pk=page.pk).exists())
+        for row in pending:
+            row.refresh_from_db()
+            self.assertEqual(row.status, "expired")
+            self.assertIsNotNone(row.resolved_at)
+        for row in unaffected:
+            row.refresh_from_db()
+            self.assertEqual((row.status, row.resolved_at), ("pending", None))
+
+    def test_leave_expires_work_before_rejoin(self):
+        self.check_exit_cleanup(removed=False)
+        client = self.jwt()
+        # Leaving needs a fresh invitation before a rejoin (1a).
+        refused = client.post(self.base + "join/", {}, format="json")
+        self.assertEqual(refused.status_code, 404, refused.content)
+        edge = Friendship.objects.get(requester=self.owner, addressee=self.holder)
+        projects.add_members(self.owner, self.goal.pk, [edge.pk])
+        joined = client.post(self.base + "join/", {}, format="json")
+        self.assertEqual(joined.status_code, 200, joined.content)
+        self.assertEqual(joined.json()["status"], "active")
+        for path in ["mission-actions", "project-proposals"]:
+            response = client.get(f"/api/v1/friends/{path}/")
+            self.assertContains(response, "Other")
+            self.assertNotContains(response, str(self.goal.id))
+            self.assertNotContains(response, self.goal.title)
+
+    def test_removal_expires_only_departing_members_work_and_deletes_prep_page(self):
+        self.check_exit_cleanup(removed=True)
+
+    def check_action_ids_after_exit(self, *, removed):
+        from uuid import uuid4
+
+        from apps.journal.models import Task
+
+        action, _ = self.pending_rows(self.holder, self.goal)
+        self.exit_project(removed=removed)
+        client = self.jwt()
+        rows = access.pending_goal_actions().filter(pk=action.pk)
+        for stale in [False, True]:
+            if stale:
+                # Simulate a departure before exit cleanup was deployed.
+                rows.update(status="pending", resolved_at=None)
+            before = rows.values().get()
+            for verb in ["approve", "reject"]:
+                with self.subTest(stale=stale, verb=verb):
+                    url = "/api/v1/friends/mission-actions/{}/" + verb + "/"
+                    missing = client.post(url.format(uuid4()), {}, format="json")
+                    response = client.post(url.format(action.pk), {}, format="json")
+                    self.assertEqual(response.status_code, 404, response.content)
+                    self.assertEqual(response.json(), {"detail": "No such proposal."})
+                    self.assertEqual(response.content, missing.content)
+                    self.assertEqual(rows.values().get(), before)
+                    self.assertFalse(Task.objects.filter(tenant=self.holder).exists())
+
+    def test_leave_hides_action_ids_even_for_unexpired_legacy_rows(self):
+        self.check_action_ids_after_exit(removed=False)
+
+    def test_removal_hides_action_ids_even_for_unexpired_legacy_rows(self):
+        self.check_action_ids_after_exit(removed=True)
+
+    def test_step_back_endpoint_denies_prep_after_another_holder_accepts(self):
+        self.waiting()
+        released = self.jwt().post(self.base + "step-back/", {"all": True}, format="json")
+        self.assertEqual(released.status_code, 200, released.content)
+        self.assertEqual(released.json()["released"], 1)
+        owner = self.jwt(self.owner)
+        step = self.base + f"steps/{self.step.id}/"
+        asked = owner.post(step + "ask/", {"membership_ids": [str(self.owner_member.id)]}, format="json")
+        self.assertEqual(asked.status_code, 200, asked.content)
+        accepted = owner.post(step + "respond/", {"answer": "yes"}, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.content)
+        self.assertEqual(accepted.json()["status"], "accepted")
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.status, "active")
+        self.assert_prep_hidden()

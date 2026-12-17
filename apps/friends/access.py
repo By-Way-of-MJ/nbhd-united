@@ -1452,6 +1452,17 @@ def pending_goal_actions():
     return PendingGoalAction.objects.filter(shared_goal__in=_available_missions())
 
 
+def expire_member_actions(member):
+    """Expire both kinds of pending work under the project lock on leave or removal."""
+    from .models import PendingProjectAction
+
+    now = timezone.now()
+    for actions in (pending_goal_actions(), PendingProjectAction.objects.all()):
+        actions.filter(tenant_id=member.tenant_id, shared_goal_id=member.shared_goal_id, status="pending").update(
+            status="expired", resolved_at=now
+        )
+
+
 def assert_project_invitee(tenant, mission, membership=None):
     membership = membership or mission_memberships().filter(shared_goal=mission, tenant_id=_tenant_id(tenant)).first()
     if membership and membership.invited_by_id:
@@ -1519,26 +1530,26 @@ def _invitation(actor, action, goal, member):
     raise NotFound("No such mission.")
 
 
-def _project_grant(actor, action, mission_id, *, lock):
+def _project_grant(actor, action, mission_id, *, lock, missing="No such mission."):
     members = _active_memberships(actor)
     if action in {A.JOIN, A.DECLINE, A.DETAIL}:
         members = mission_memberships().filter(tenant=actor, user_id=actor.user_id)
     goal = get_mission(mission_id, lock=lock, memberships=members)
     if goal is None:
-        raise NotFound("No such mission.")
+        raise NotFound(missing)
     # The membership might have changed while waiting on the project lock.
     members = members.filter(shared_goal=goal)
     if lock and action in {A.JOIN, A.DECLINE}:
         members = members.select_for_update()
     member = members.first()
     if member is None:
-        raise NotFound("No such mission.")
+        raise NotFound(missing)
     if action in {A.JOIN, A.DECLINE}:
         _invitation(actor, action, goal, member)
     elif member.status == "invited" and action == A.DETAIL:
         assert_project_invitee(actor, goal, member)
     elif member.status != "active":
-        raise NotFound("No such mission.")
+        raise NotFound(missing)
     if action == A.JOIN and goal.status == "achieved":
         from .project_services import Conflict
 
@@ -1755,10 +1766,18 @@ def _private_action(actor, action, scope, lock):
     rows = rows.filter(pk=pk)
     if scope.get("mission_id"):
         rows = rows.filter(shared_goal_id=scope["mission_id"])
-    grant = _project_grant(actor, action, Subquery(rows.values("shared_goal_id")[:1]), lock=lock)
+    grant = _project_grant(
+        actor,
+        action,
+        Subquery(rows.values("shared_goal_id")[:1]),
+        lock=lock,
+        missing="No such proposal." if legacy else "No such mission.",
+    )
     if lock:
         rows = rows.select_for_update()
-    row = _item(rows.filter(shared_goal=grant.goal), pk)
+    row = _item(
+        rows.filter(shared_goal=grant.goal), pk, missing="No such proposal." if legacy else "No such project item."
+    )
     if action == A.APPROVE and (row.status != "pending" or row.expires_at <= timezone.now()):
         raise BadRequest("This suggestion is no longer waiting.")
     if action == A.REJECT and row.status != "pending":
@@ -1872,16 +1891,20 @@ def authorize_mission(actor: Tenant, action: A, scope: dict):
             rows = rows.select_for_update()
         return _item(rows, scope.get("draft_id"))
     if action in {A.ACTIONS, A.PROPOSALS, A.FILTERED}:
-        rows = pending_goal_actions().filter(tenant=actor) if action == A.ACTIONS else my_project_proposals(actor)
-        rows = rows.filter(status="pending", shared_goal_id__in=_active_memberships(actor).values("shared_goal_id"))
+        if action == A.ACTIONS:
+            rows = pending_goal_actions().filter(
+                tenant=actor, shared_goal_id__in=_active_memberships(actor).values("shared_goal_id")
+            )
+        else:
+            rows = my_project_proposals(actor)
         if action == A.FILTERED:
             rows = rows.filter(shared_goal_id=scope["mission_id"])
-        return rows
+        return rows.filter(status="pending")
     if action in {A.APPROVE_TASK, A.REJECT_TASK, A.APPROVE, A.REJECT}:
         return _private_action(actor, action, scope, lock)
     if action in {A.PREPS, A.NBHD_STEP_PREP_NEXT, A.NBHD_STEP_PREP_UPDATE_NEXT}:
         if action == A.NBHD_STEP_PREP_UPDATE_NEXT:
-            return step_preps_with_unseen_notes(actor).filter(_step_prep_eligibility())
+            return step_preps_with_unseen_notes(actor)
         return eligible_step_preps(actor)
     if action in {A.NBHD_STEP_PREP_SAVE, A.NBHD_STEP_PREP_REPORT}:
         return _authorize_prep_run(actor, scope)
@@ -1891,7 +1914,8 @@ def authorize_mission(actor: Tenant, action: A, scope: dict):
         # recheck the live note and author in that project.
         target = _note_write_metadata(actor).filter(pk=scope["note_id"])
         mission_id = Subquery(target.values("shared_goal_id")[:1])
-    grant = _project_grant(actor, action, mission_id, lock=lock)
+    missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such mission."
+    grant = _project_grant(actor, action, mission_id, lock=lock, missing=missing)
     if action == A.NBHD_PROJECT_PROPOSE_CHANGE:
         for change in scope.get("changes", ()):
             bind_project_change(actor, grant.goal, change)
@@ -2434,7 +2458,7 @@ def my_project_drafts(tenant):
 def my_project_proposals(tenant):
     from .models import PendingProjectAction
 
-    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=_available_missions())
+    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=missions_for(tenant))
 
 
 def expire_project_proposals(goal):
@@ -2554,12 +2578,8 @@ def can_view_photo(viewer, profile) -> bool:
 
 
 # Private StepPrep access: even fellow project members cannot read these rows.
-def my_step_preps(tenant):
-    return _tenant_step_preps(tenant).filter(step__shared_goal__in=_available_missions())
-
-
 def _tenant_step_preps(tenant):
-    """Cleanup must still reach private pages after project deletion."""
+    """Cleanup must still reach former holders' pages and deleted projects."""
     from .models import StepPrep
 
     return StepPrep.objects.filter(
@@ -2568,6 +2588,19 @@ def _tenant_step_preps(tenant):
         membership__user_id=F("membership__tenant__user_id"),
         membership__shared_goal_id=F("step__shared_goal_id"),
     )
+
+
+def _active_prep_holder():
+    from .models import SharedGoalStepAssignment
+
+    accepted = SharedGoalStepAssignment.objects.filter(
+        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
+    )
+    return Q(Exists(accepted), membership__status="active")
+
+
+def my_step_preps(tenant):
+    return _tenant_step_preps(tenant).filter(_active_prep_holder(), step__shared_goal__in=_available_missions())
 
 
 def create_step_prep(tenant, membership, step, brief):
@@ -2589,7 +2622,7 @@ def step_preps_with_unseen_notes(tenant):
         .values("created_at")[:1]
     )
     return (
-        my_step_preps(tenant)
+        eligible_step_preps(tenant)
         .alias(_newest_note_at=Subquery(newest))
         .filter(
             Q(last_seen_note_at__isnull=True, _newest_note_at__isnull=False)
@@ -2631,14 +2664,7 @@ def delete_step_prep_pages(tenant, prep_ids):
 
 
 def _step_prep_eligibility():
-    from .models import SharedGoalStepAssignment
-
-    accepted = SharedGoalStepAssignment.objects.filter(
-        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
-    )
-    return Q(
-        Exists(accepted),
-        membership__status="active",
+    return _active_prep_holder() & Q(
         step__status__in=["open", "in_progress"],
         step__shared_goal__status="active",
     )
@@ -2646,7 +2672,7 @@ def _step_prep_eligibility():
 
 def eligible_step_preps(tenant):
     """Check current holding independently of whether a prep was manually stopped."""
-    return my_step_preps(tenant).filter(_step_prep_eligibility())
+    return _tenant_step_preps(tenant).filter(_step_prep_eligibility())
 
 
 def _stop_step_preps(rows):
