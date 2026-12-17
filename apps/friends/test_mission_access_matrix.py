@@ -281,8 +281,6 @@ class Gap:
 # These cells retain the intended assertion. Remove the corresponding entry
 # when its fix lands. No test outcome is inferred from the response.
 KNOWN_GAPS = [
-    Gap("0d", ("missions", "invitations", "detail"), ACTIVE, "nested-target"),
-    Gap("0d", ("invitations", "detail"), ("invited",), "nested-target"),
     Gap("3", ("create-step", "ask", "create-milestone", "dependency"), ("member",)),
     Gap("3", ("edit-step", "delete-step"), ("member",), "holder"),
     Gap("3", ("edit-step", "delete-step", "edit-milestone", "delete-milestone", "unlink"), ("member",), "creator"),

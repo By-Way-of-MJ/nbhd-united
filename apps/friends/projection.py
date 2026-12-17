@@ -16,6 +16,7 @@ from django.utils import timezone
 from . import access
 from .models import NeighborProfile, SharedGoalUpdate
 from .project_hygiene import FINISHED_PROJECT_RULE
+from .public_contracts import mission_target
 
 
 def _handle_for(tenant_id) -> str | None:
@@ -57,7 +58,7 @@ def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -
     now = now or timezone.now()
     # ``target`` is member-editable JSON of any shape: never trust its type, and
     # never echo its free text as a top-level field.
-    target = mission.target if isinstance(mission.target, dict) else {}
+    target = mission_target(mission.target)
     cadence = "weekly" if str(target.get("cadence", "daily")).lower() == "weekly" else "daily"
     window_days = 28 if cadence == "weekly" else 7
     window_start = now - timedelta(days=window_days)
