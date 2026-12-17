@@ -6,8 +6,10 @@ import importlib
 from datetime import UTC, datetime
 
 import django.apps
+from django.db import connection
 from django.test import TestCase, TransactionTestCase
 
+from apps.friends.models import FriendMessage, FriendThread, FriendThreadMembership
 from apps.tenants.models import Tenant, User
 from apps.tenants.views import _do_hard_delete
 
@@ -65,6 +67,48 @@ class CircleAccountDeleteTest(TransactionTestCase):
         self._delete_account(self.birch)
         self.assertTrue(Circle.objects.filter(id=self.circle.id).exists())
         self.assertEqual(CircleMembership.objects.get(circle=self.circle, tenant=self.maple).role, "admin")
+        self.assertEqual(CircleMembership.objects.get(circle=self.circle, tenant=self.cedar).role, "member")
+
+    def _drop_hand_off_trigger(self):
+        with connection.cursor() as cur:
+            cur.execute("DROP TRIGGER IF EXISTS test_block_circle_hand_off ON friend_circle_memberships")
+            cur.execute("DROP FUNCTION IF EXISTS test_block_circle_hand_off()")
+
+    def test_creator_deleting_account_keeps_the_circle_chat(self):
+        thread = FriendThread.objects.get(circle=self.circle, kind=FriendThread.Kind.CIRCLE)
+        FriendMessage.objects.create(
+            thread=thread,
+            sender_tenant=self.cedar,
+            sender_user=self.cedar.user,
+            client_msg_id="cedar-1",
+            text="see you at the library",
+        )
+        self._delete_account(self.maple)
+        self.assertTrue(
+            FriendThread.objects.filter(id=thread.id).exists(), "the circle chat was deleted with its creator"
+        )
+        self.assertIsNone(FriendThread.objects.get(id=thread.id).created_by_id)
+        self.assertEqual(FriendMessage.objects.filter(thread_id=thread.id, sender_tenant=self.cedar).count(), 1)
+        for tenant in (self.cedar, self.birch):
+            membership = FriendThreadMembership.objects.get(thread_id=thread.id, tenant=tenant)
+            self.assertIsNone(membership.left_at)
+
+    def test_account_deletion_still_happens_when_the_circle_hand_off_fails(self):
+        with connection.cursor() as cur:
+            cur.execute(
+                "CREATE OR REPLACE FUNCTION test_block_circle_hand_off() RETURNS trigger AS $$ "
+                "BEGIN RAISE EXCEPTION 'blocked by test'; END; $$ LANGUAGE plpgsql"
+            )
+            cur.execute(
+                "CREATE TRIGGER test_block_circle_hand_off BEFORE UPDATE ON friend_circle_memberships "
+                "FOR EACH ROW EXECUTE FUNCTION test_block_circle_hand_off()"
+            )
+        self.addCleanup(self._drop_hand_off_trigger)
+        user_id = self.maple.user_id
+        self._delete_account(self.maple)
+        self.assertFalse(User.objects.filter(id=user_id).exists())
+        self.assertFalse(Tenant.objects.filter(id=self.maple.id).exists())
+        self.assertTrue(Circle.objects.filter(id=self.circle.id).exists())
         self.assertEqual(CircleMembership.objects.get(circle=self.circle, tenant=self.cedar).role, "member")
 
 
