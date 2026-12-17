@@ -214,11 +214,13 @@ def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict
         raise NotFound("Invite code not found.")
     circle = Circle.objects.select_for_update().get(id=circle.id)
     # Built ON edges: a joiner must be an accepted neighbor of a CURRENT host
-    # (not the creator, who may have left).
-    host_ids = CircleMembership.objects.filter(circle=circle, status="active", role="admin").values_list(
-        "tenant_id", flat=True
+    # (not the creator, who may have left). A circle with no host yet (older data)
+    # can be joined through any active member; the earliest member then becomes host.
+    active = CircleMembership.objects.filter(circle=circle, status="active")
+    gate_ids = list(active.filter(role="admin").values_list("tenant_id", flat=True)) or list(
+        active.values_list("tenant_id", flat=True)
     )
-    if not any(access.are_neighbors(tenant, host_id) for host_id in host_ids):
+    if not any(access.are_neighbors(tenant, host_id) for host_id in gate_ids):
         raise PermissionDenied("You can only join a circle through a neighbor you're connected with.")
     _assert_circle_has_room(circle, tenant)
     _add_active_member(circle, tenant, user, role="member")
