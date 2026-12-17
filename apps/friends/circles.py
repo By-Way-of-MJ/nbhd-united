@@ -70,6 +70,18 @@ def _assert_circle_admin(tenant, circle_id):
     return circle, membership
 
 
+def _lock_and_recheck(circle, tenant, *, admin):
+    """Take the circle row lock, then re-read the caller's membership under it.
+    Not an active member -> NotFound (no-reveal). admin=True and not host -> PermissionDenied."""
+    circle = Circle.objects.select_for_update().get(id=circle.id)
+    membership = CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").first()
+    if membership is None:
+        raise NotFound("No such circle.")
+    if admin and membership.role != "admin":
+        raise PermissionDenied("Only a circle admin can do that.")
+    return circle, membership
+
+
 def _circle_thread(circle):
     return FriendThread.objects.filter(circle=circle, kind=FriendThread.Kind.CIRCLE).first()
 
@@ -99,7 +111,9 @@ def _add_active_member(circle, tenant, user, role="member"):
         membership.status = "active"
         membership.left_at = None
         membership.role = role
-        membership.save(update_fields=["status", "left_at", "role"])
+        # A returning member joins the back of the host line.
+        membership.joined_at = timezone.now()
+        membership.save(update_fields=["status", "left_at", "role", "joined_at"])
     _sync_circle_thread_membership(circle, tenant, user, active=True)
     return membership
 
@@ -195,14 +209,23 @@ def get_circle_detail(tenant, circle_id) -> dict:
 
 @transaction.atomic
 def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict:
-    circle = Circle.objects.filter(invite_code=(invite_code or "").strip()).first()
+    code = (invite_code or "").strip()
+    circle = Circle.objects.filter(invite_code=code).first()
     if circle is None:
         raise NotFound("Invite code not found.")
-    # Built ON edges: a joiner must already be an accepted neighbor of the circle
-    # creator (the inviter) — you can't reach into a circle of strangers.
-    if not access.are_neighbors(tenant, circle.created_by_id):
-        raise PermissionDenied("You can only join a circle through a neighbor you're connected with.")
     circle = Circle.objects.select_for_update().get(id=circle.id)
+    # Decide under the lock: a code regenerated while we waited no longer opens the circle.
+    if circle.invite_code != code:
+        raise NotFound("Invite code not found.")
+    # Built ON edges: a joiner must be an accepted neighbor of a CURRENT host
+    # (not the creator, who may have left). A circle with no host yet (older data)
+    # can be joined through any active member; the earliest member then becomes host.
+    active = CircleMembership.objects.filter(circle=circle, status="active")
+    gate_ids = list(active.filter(role="admin").values_list("tenant_id", flat=True)) or list(
+        active.values_list("tenant_id", flat=True)
+    )
+    if not any(access.are_neighbors(tenant, host_id) for host_id in gate_ids):
+        raise PermissionDenied("You can only join a circle through a neighbor you're connected with.")
     _assert_circle_has_room(circle, tenant)
     _add_active_member(circle, tenant, user, role="member")
     _ensure_circle_host(circle)
@@ -218,6 +241,7 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
     """A member waves a neighbor into the circle — the target must be an accepted
     neighbor of the adder (built on edges)."""
     circle, _membership = _assert_circle_member(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=False)
     profile = (
         NeighborProfile.objects.select_related("tenant", "tenant__user")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -228,7 +252,6 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
         raise NotFound("No neighbor with that handle.")
     if not access.are_neighbors(tenant, profile.tenant_id):
         raise PermissionDenied("You can only add a neighbor you're connected with.")
-    circle = Circle.objects.select_for_update().get(id=circle.id)
     _assert_circle_has_room(circle, profile.tenant)
     _add_active_member(circle, profile.tenant, profile.tenant.user, role="member")
     _ensure_circle_host(circle)
@@ -270,9 +293,7 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
     """Admin removes a member by @handle. Same as leave with a default purge of
     the removed member's circle-scoped absorbed items."""
     circle, _membership = _assert_circle_admin(tenant, circle_id)
-    circle = Circle.objects.select_for_update().get(id=circle.id)
-    if not CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active", role="admin").exists():
-        raise PermissionDenied("Only a circle admin can do that.")
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
     profile = NeighborProfile.objects.filter(handle=(handle or "").strip().lower()).first()
     if profile is None:
         raise NotFound("No such member.")
@@ -291,8 +312,28 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
     return {"circle_id": str(circle.id), "removed": profile.handle}
 
 
+def release_tenant_from_circles(tenant) -> None:
+    """Account deletion: leave every circle the normal way (under each circle's
+    lock) so hosting passes on before the membership rows are deleted.
+    Must run inside the caller's transaction."""
+    circle_ids = list(
+        CircleMembership.objects.filter(tenant=tenant, status="active")
+        .order_by("circle_id")
+        .values_list("circle_id", flat=True)
+    )
+    for circle_id in circle_ids:
+        circle = Circle.objects.select_for_update().get(id=circle_id)
+        membership = CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").first()
+        if membership is None:
+            continue
+        _depart(circle, tenant, membership, purge=True, new_status="left")
+        _ensure_circle_host(circle)
+
+
+@transaction.atomic
 def regenerate_invite_code(tenant, circle_id) -> dict:
     circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
     circle.invite_code = secrets.token_urlsafe(16)
     circle.save(update_fields=["invite_code"])
     return {"circle_id": str(circle.id), "invite_code": circle.invite_code}
