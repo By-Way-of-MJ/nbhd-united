@@ -1,0 +1,108 @@
+"""Real-concurrency regression test for the last-host hand-off during leave."""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import UTC, datetime
+
+from django.db import connection, transaction
+from django.test import TransactionTestCase
+
+from apps.tenants.models import Tenant, User
+
+from . import circles
+from .models import Circle, CircleMembership, Friendship
+
+
+def _tenant(username):
+    user = User.objects.create_user(username=username, password="pass", display_name=username.title())
+    return Tenant.objects.create(user=user, status="active", friends_enabled=True)
+
+
+def _accepted(a, b):
+    return Friendship.objects.create(requester=a, addressee=b, status=Friendship.Status.ACCEPTED)
+
+
+class CircleRolesRaceTest(TransactionTestCase):
+    def setUp(self):
+        self.maple = _tenant("maple")
+        self.cedar = _tenant("cedar")
+        self.birch = _tenant("birch")
+        _accepted(self.maple, self.cedar)
+        _accepted(self.maple, self.birch)
+        self.circle = circles.create_circle(self.maple, self.maple.user, name="Study")
+        for tenant in (self.cedar, self.birch):
+            circles.join_circle(tenant, tenant.user, self.circle.invite_code)
+        for tenant, joined_at in (
+            (self.maple, datetime(2026, 1, 1, 9, 0, tzinfo=UTC)),
+            (self.cedar, datetime(2026, 1, 1, 9, 1, tzinfo=UTC)),
+            (self.birch, datetime(2026, 1, 1, 9, 2, tzinfo=UTC)),
+        ):
+            CircleMembership.objects.filter(circle=self.circle, tenant=tenant).update(joined_at=joined_at)
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.maple).update(status="left")
+
+    def test_leaver_promoted_while_waiting_for_lock_still_hands_on(self):
+        # Real race: a second connection holds the circle lock and promotes cedar while cedar's leave waits on it.
+        locked = threading.Event()
+        go = threading.Event()
+        errors = []
+
+        def holder():  # plays "host A's leave" committing a promotion of cedar
+            try:
+                with transaction.atomic():
+                    Circle.objects.select_for_update().get(id=self.circle.id)
+                    locked.set()
+                    if not go.wait(timeout=10):
+                        errors.append("holder: go never set")
+                        return
+                    CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
+            except Exception as exc:  # noqa: BLE001  (test plumbing only)
+                errors.append(f"holder: {type(exc).__name__}")
+            finally:
+                connection.close()
+
+        def leaver():  # cedar leaves; reads membership (member), then blocks on the circle lock
+            try:
+                if not locked.wait(timeout=10):
+                    errors.append("leaver: lock never taken")
+                    return
+                circles.leave_circle(self.cedar, self.circle.id)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"leaver: {type(exc).__name__}")
+            finally:
+                connection.close()
+
+        holder_thread = threading.Thread(target=holder)
+        leaver_thread = threading.Thread(target=leaver)
+        holder_thread.start()
+        leaver_thread.start()
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                    "AND pid <> pg_backend_pid()"
+                )
+                blocked = cursor.fetchone()[0]
+            if blocked >= 1:
+                break
+            time.sleep(0.05)
+        else:
+            go.set()
+            self.fail("leaver never blocked on the circle lock")
+
+        go.set()
+        holder_thread.join(timeout=15)
+        leaver_thread.join(timeout=15)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            CircleMembership.objects.get(circle=self.circle, tenant=self.birch).role,
+            "admin",
+        )
+        self.assertEqual(
+            CircleMembership.objects.get(circle=self.circle, tenant=self.cedar).status,
+            "left",
+        )
