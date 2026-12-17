@@ -17,7 +17,7 @@ Before/after proof page: https://claude.ai/artifact/4R8aM48Sj289sfKuSQg3oR (shot
   - Suspected root cause (NOT yet reproduced): the test picks "the row just written" with `ProactiveOutbound.objects.filter(tenant=...).latest("created_at")`.
   - `created_at` is `auto_now_add`, so it uses the wall clock. If the clock in the CI Docker VM steps backwards between two posts, `latest()` returns the previous subtest's row, whose panels are `[]`.
   - Fix idea: pick the new row by id (ids before vs after the post), not by clock order. That's a test-only change and needs reviewer sign-off.
-  - A 25-run repeat loop was running locally on `../shots-main` when MJ left.
+  - Local repeat runs on new main (`../shots-main` @ d6fb665a): the test alone failed 0 of 25 times, and the whole `apps.router` suite (2248 tests) passed. So it is NOT reproduced locally; it only showed up in CI's full parallel run.
   - Rule: no fix without repro. Show the mechanism first, e.g. a decreasing `timezone.now` makes it fail.
 - **Waiting on MJ:** either (a) approve the flaky-test fix PR, then merging it deploys, or (b) re-run the failed job once to deploy now and fix the test after. Opus recommends (a). Global rule: a flaky test is fixed at the root, not re-run.
 
