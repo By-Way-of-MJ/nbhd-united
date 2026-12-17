@@ -188,6 +188,10 @@ def delete_project(tenant, mission_id):
     access.mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"]).update(
         status="left", left_at=timezone.now()
     )
+    # The legacy action queryset excludes abandoned projects.
+    access.pending_goal_actions().filter(shared_goal=goal, status="pending").update(
+        status="expired", resolved_at=timezone.now()
+    )
     access.set_mission_status(goal, "abandoned")
     access.retire_step_preps(goal, None)
     access.expire_project_proposals(goal)

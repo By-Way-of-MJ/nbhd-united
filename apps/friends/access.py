@@ -1017,9 +1017,14 @@ def create_mission(creator_tenant, friendship, *, title, description="", pillar=
     )
 
 
+def _available_missions():
+    """Deletion overrides even a stale active membership or invitation."""
+    return SharedGoal.objects.exclude(status=SharedGoal.Status.ABANDONED)
+
+
 def get_mission(mission_id, *, lock=False, memberships=None):
     try:
-        qs = SharedGoal.objects.select_related("friendship")
+        qs = _available_missions().select_related("friendship")
         if memberships is not None:
             qs = qs.filter(Exists(memberships.filter(shared_goal_id=OuterRef("pk"))))
         if lock:
@@ -1043,7 +1048,8 @@ def missions_for(tenant, *, include_invited=False):
             )
         )
     return (
-        SharedGoal.objects.filter(states, memberships__tenant=tenant, memberships__user_id=tenant.user_id)
+        _available_missions()
+        .filter(states, memberships__tenant=tenant, memberships__user_id=tenant.user_id)
         .distinct()
         .order_by("-created_at")
     )
@@ -1271,9 +1277,9 @@ def bond_by_counterpart(viewer_tenant, edges, *, memberships) -> dict:
 
     # 2. Missions both are ACTIVE in (goal still live or touched in the window).
     my_goal_ids = list(
-        memberships.filter(
-            Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since)
-        ).values_list("shared_goal_id", flat=True)
+        memberships.exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
+        .filter(Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since))
+        .values_list("shared_goal_id", flat=True)
     )
     missions: dict = {}
     if my_goal_ids:
@@ -1443,7 +1449,7 @@ def mission_updates_for(viewer):
 def pending_goal_actions():
     from .models import PendingGoalAction
 
-    return PendingGoalAction.objects.all()
+    return PendingGoalAction.objects.filter(shared_goal__in=_available_missions())
 
 
 def assert_project_invitee(tenant, mission, membership=None):
@@ -1935,12 +1941,13 @@ def _task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
             cur.execute("SELECT current_setting('app.tenant_id', true), current_setting('app.service_role', true)")
             previous_tenant, previous_service = cur.fetchone()
         set_rls_context(tenant_id=_tenant_id(tenant), as_tenant=True)
+        memberships = _active_memberships(tenant).exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
         step_goals: dict = {}
         if step_ids:
             step_goals = {
                 row["id"]: row["shared_goal_id"]
                 for row in SharedGoalStep.objects.filter(
-                    id__in=step_ids, shared_goal_id__in=_active_memberships(tenant).values("shared_goal_id")
+                    id__in=step_ids, shared_goal_id__in=memberships.values("shared_goal_id")
                 ).values("id", "shared_goal_id")
             }
         all_goal_ids = goal_ids | set(step_goals.values())
@@ -1948,9 +1955,9 @@ def _task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
         if all_goal_ids:
             titles = {
                 row["shared_goal_id"]: row["shared_goal__title"]
-                for row in _active_memberships(tenant)
-                .filter(shared_goal_id__in=all_goal_ids)
-                .values("shared_goal_id", "shared_goal__title")
+                for row in memberships.filter(shared_goal_id__in=all_goal_ids).values(
+                    "shared_goal_id", "shared_goal__title"
+                )
             }
         # Same restore discipline as backstop_service_context: rollback already
         # undoes SET LOCAL, so never issue restoration SQL on a broken txn.
@@ -2397,6 +2404,7 @@ def assignment_for_task(task):
             membership__status="active",
             status="accepted",
         )
+        .exclude(step__shared_goal__status=SharedGoal.Status.ABANDONED)
         .select_related("step", "membership")
         .first()
     )
@@ -2426,7 +2434,7 @@ def my_project_drafts(tenant):
 def my_project_proposals(tenant):
     from .models import PendingProjectAction
 
-    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant))
+    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=_available_missions())
 
 
 def expire_project_proposals(goal):
@@ -2547,6 +2555,11 @@ def can_view_photo(viewer, profile) -> bool:
 
 # Private StepPrep access: even fellow project members cannot read these rows.
 def my_step_preps(tenant):
+    return _tenant_step_preps(tenant).filter(step__shared_goal__in=_available_missions())
+
+
+def _tenant_step_preps(tenant):
+    """Cleanup must still reach private pages after project deletion."""
     from .models import StepPrep
 
     return StepPrep.objects.filter(
@@ -2677,5 +2690,5 @@ def retire_step_preps(goal, step_ids, *, membership=None):
 @transaction.atomic
 def stop_ineligible_step_preps(tenant):
     """Stop ineligible rows and remove their owner-only pages in bulk."""
-    live = my_step_preps(tenant).exclude(status="stopped")
+    live = _tenant_step_preps(tenant).exclude(status="stopped")
     return _stop_step_preps(live.exclude(_step_prep_eligibility()))

@@ -281,7 +281,6 @@ class Gap:
 # These cells retain the intended assertion. Remove the corresponding entry
 # when its fix lands. No test outcome is inferred from the response.
 KNOWN_GAPS = [
-    Gap("0a", ("join",), (*PREVIEW, "left"), "deleted"),
     Gap("0b", ("actions", "proposals", "filtered", "stop", "choose"), EXITED),
     Gap("0c", ("nbhd_project_context",), ACTIVE, "foreign-task-link"),
     Gap("0d", ("missions", "invitations", "detail"), ACTIVE, "nested-target"),
