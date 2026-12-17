@@ -2,7 +2,7 @@
 
 A pre_save receiver remembers the persisted owner-scoped status. The post_save
 receiver mirrors only an actual transition into done, with exact accepted-owner
-Task linkage for steps. Legacy goal references keep their task_completed update.
+Task linkage for both step and legacy goal references.
 Both receivers are defensive and use savepoints; project mutation runs under
 service RLS context and the same project lock as app writes. Completing through
 the app locks the private Task first to match journal writes' lock ordering.
@@ -27,7 +27,7 @@ def _before_task_saved(sender, instance, **kwargs):
     related = getattr(instance, "related_ref", None)
     if kwargs.get("raw") or instance.status != "done" or not isinstance(related, dict):
         return
-    if related.get("object_type") not in {"SharedGoalStep", "shared_goal"}:
+    if related.get("object_type") not in ("SharedGoalStep", "shared_goal"):
         return
     try:
         from django.db import transaction
@@ -55,59 +55,28 @@ def _on_task_saved(sender, instance, **kwargs) -> None:
         from django.db import transaction
 
         from . import access, project_services, services
+        from .mission_actions import MissionAction
 
         # Savepoint keeps a bookkeeping failure from poisoning Task.save's txn.
         with transaction.atomic(), access.backstop_service_context():
-            assignment = access.assignment_for_task(instance)
-            if assignment:
-                step = assignment.step
-                expected = step.shared_goal_id if legacy else step.id
-                if str(expected) != str(related["object_id"]):
-                    return
-                goal, member = access.lock_project(instance.tenant, step.shared_goal_id)
-                # Re-read after the shared project lock: leave/delete/reassignment
-                # must not grant stale consent to the receiver.
-                assignment = access.assignment_for_task(instance)
-                if assignment is None:
-                    return
-                step = project_services._row(access.project_steps(goal), step.id)
-                project_services._finish(goal, step, instance.tenant, None)
-                if (
-                    not access.mission_updates()
-                    .filter(shared_goal=goal, kind="task_completed", payload__task_id=str(instance.id))
-                    .exists()
-                ):
-                    services._append_update(
-                        goal,
-                        instance.tenant,
-                        None,
-                        "task_completed",
-                        text=step.title,
-                        payload={"task_id": str(instance.id), "title": step.title},
-                    )
-            elif legacy:
-                goal = access.get_mission(related["object_id"])
-                if (
-                    goal is None
-                    or not access.mission_memberships()
-                    .filter(shared_goal=goal, tenant_id=instance.tenant_id, status="active")
-                    .exists()
-                ):
-                    return
-                goal, _ = access.lock_project(instance.tenant, goal.id)
-                if (
-                    not access.mission_updates()
-                    .filter(shared_goal=goal, kind="task_completed", payload__task_id=str(instance.id))
-                    .exists()
-                ):
-                    services._append_update(
-                        goal,
-                        instance.tenant,
-                        None,
-                        "task_completed",
-                        text=(instance.title or "")[:120],
-                        payload={"task_id": str(instance.id), "title": instance.title or ""},
-                    )
+            current = access.authorize_mission(instance.tenant, MissionAction.COMPLETE_TASK, {"linked_task": instance})
+            if current is None:
+                return
+            step, goal = current.step, current.step.shared_goal
+            project_services._finish(goal, step, instance.tenant, None)
+            if (
+                not access.mission_updates_all()
+                .filter(shared_goal=goal, kind="task_completed", payload__task_id=str(instance.id))
+                .exists()
+            ):
+                services._append_update(
+                    goal,
+                    instance.tenant,
+                    None,
+                    "task_completed",
+                    text=step.title,
+                    payload={"task_id": str(instance.id), "title": step.title},
+                )
     except project_services.Conflict:
         # Finished projects keep their shared steps frozen; private work still saves.
         return

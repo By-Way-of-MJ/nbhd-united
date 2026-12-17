@@ -119,7 +119,7 @@ class ProjectionTest(TestCase):
         # b: one day 5 days ago → showed_up 1, streak 0.
         _completed(self.mission, self.b, now - timedelta(days=5))
 
-        status = projection.build_mission_status(self.mission, now=now)
+        status = projection.build_mission_status(self.mission, viewer=self.a, hidden_member_ids=set(), now=now)
         by_handle = {m["handle"]: m for m in status["members"]}
         self.assertEqual(by_handle["aya"]["showed_up"], 3)
         self.assertEqual(by_handle["aya"]["streak"], 3)
@@ -131,7 +131,7 @@ class ProjectionTest(TestCase):
     def test_outside_window_not_counted(self):
         now = timezone.now()
         _completed(self.mission, self.a, now - timedelta(days=20))  # beyond the 7-day daily window
-        status = projection.build_mission_status(self.mission, now=now)
+        status = projection.build_mission_status(self.mission, viewer=self.a, hidden_member_ids=set(), now=now)
         self.assertEqual({m["handle"]: m["showed_up"] for m in status["members"]}["aya"], 0)
 
     def test_next_step_is_open_task_added(self):
@@ -141,7 +141,7 @@ class ProjectionTest(TestCase):
             kind=SharedGoalUpdate.Kind.TASK_ADDED,
             payload={"title": "Buy shoes"},
         )
-        status = projection.build_mission_status(self.mission)
+        status = projection.build_mission_status(self.mission, viewer=self.a, hidden_member_ids=set())
         self.assertEqual({m["handle"]: m["next_step"] for m in status["members"]}["aya"], "Buy shoes")
 
 
@@ -153,18 +153,32 @@ class TaskLinkageTest(TestCase):
         self.mission = services.create_mission(self.a, self.a.user, str(self.edge.id), title="July Steps")
 
     def test_completing_linked_task_appends_update_once(self):
+        from . import project_services
+
+        step, task = project_services.add_owned_step(self.a, self.a.user, self.mission.id, title="Walk 10k")
+        # Backfilled Tasks retain their legacy goal reference and private title.
+        task.related_ref = {"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.mission.id)}
+        task.title = "Private walking route"
+        task.save(update_fields=["related_ref", "title"])
+        updates = SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed")
+        self.assertFalse(updates.exists())
+        task.complete()
+        update = updates.get()
+        self.assertEqual(update.text, step.title)
+        self.assertNotEqual(update.text, task.title)
+        task.save()
+        self.assertEqual(updates.get().pk, update.pk)
+
+    def test_completing_unassigned_legacy_task_appends_nothing(self):
         task = Task.objects.create(
             tenant=self.a,
-            title="Walk 10k",
+            title="Private walking route",
             related_ref={"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.mission.id)},
         )
-        # Not complete yet → no update.
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 0)
+        updates = SharedGoalUpdate.objects.filter(shared_goal=self.mission)
+        before = updates.count()
         task.complete()
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 1)
-        # Re-save the done task → still one (idempotent).
-        task.save()
-        self.assertEqual(SharedGoalUpdate.objects.filter(shared_goal=self.mission, kind="task_completed").count(), 1)
+        self.assertEqual(updates.count(), before)
 
     def test_unlinked_task_no_update(self):
         task = Task.objects.create(tenant=self.a, title="unrelated")
@@ -328,7 +342,9 @@ class DigestTest(TestCase):
         self.assertFalse(any(c.isspace() for c in dedup))
 
     def test_render_is_warm_written_to_the_reader(self):
-        text = digest._render_digest(projection.build_mission_status(self.mission), "dalfa")
+        text = digest._render_digest(
+            projection.build_mission_status(self.mission, viewer=self.a, hidden_member_ids=set()), "dalfa"
+        )
         self.assertIn("July Steps this week", text)  # the person sees the title
         self.assertIn("• You: showed up 0/7 days", text)
         self.assertIn("• @dbravo: showed up 0/7 days", text)

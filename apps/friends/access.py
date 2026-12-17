@@ -24,17 +24,25 @@ a party (IDOR defeated by construction, design §4.5).
 from __future__ import annotations
 
 import contextlib
+import logging
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, Window
+from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
+from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import PermissionDenied as Forbidden
+from rest_framework.exceptions import ValidationError as BadRequest
 
 from apps.tenants.models import Tenant
 
+from .mission_actions import FINISHED_ACTIONS, MIXED_ACTIONS, OWNER_ACTIONS, PROJECT_READS, STEP_ACTIONS, TASK_ACTIONS
+from .mission_actions import MissionAction as A
 from .models import (
     CircleMembership,
     ContentReport,
@@ -47,11 +55,22 @@ from .models import (
     NeighborProfile,
     SharedGoal,
     SharedGoalMembership,
+    SharedGoalUpdate,
     SharedLesson,
     SkyMembership,
     WormholeVisit,
     compute_pair_key,
 )
+from .project_permissions import (
+    can_cancel_invite,
+    can_edit_milestone,
+    can_edit_project,
+    can_edit_step,
+    can_remove_member,
+)
+from .public_contracts import ASSIGNMENT_FIELDS, EDGE_FIELDS, MILESTONE_COLUMNS, STEP_COLUMNS
+
+logger = logging.getLogger(__name__)
 
 
 def _tenant_id(value):
@@ -134,18 +153,17 @@ def assert_neighbors(viewer_tenant, friendship_id) -> Friendship:
     return edge
 
 
-def blocked_counterpart_ids(viewer_tenant) -> set:
+def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QuerySet:
     """Tenant ids the viewer has a ``blocked`` edge with, EITHER direction (they
     blocked the viewer, or the viewer blocked them). Inside a shared Circle these
     counterparts are quietly hidden both ways (PR10) — no ejection, no reveal.
-    Empty set when there are no blocks."""
+    Use the lazy form for SQL exclusions so the block and content are read in
+    the same statement, before aggregation, ranking or pagination."""
     vid = _tenant_id(viewer_tenant)
-    out: set = set()
-    for requester_id, addressee_id in Friendship.objects.filter(
+    ids = Friendship.objects.filter(
         Q(requester_id=vid) | Q(addressee_id=vid), status=Friendship.Status.BLOCKED
-    ).values_list("requester_id", "addressee_id"):
-        out.add(addressee_id if requester_id == vid else requester_id)
-    return out
+    ).values_list(Case(When(requester_id=vid, then="addressee_id"), default="requester_id"), flat=True)
+    return ids if as_subquery else set(ids)
 
 
 def _is_blocked_pair(a_id, b_id) -> bool:
@@ -1003,9 +1021,16 @@ def create_mission(creator_tenant, friendship, *, title, description="", pillar=
     )
 
 
-def get_mission(mission_id, *, lock=False):
+def _available_missions():
+    """Deletion overrides even a stale active membership or invitation."""
+    return SharedGoal.objects.exclude(status=SharedGoal.Status.ABANDONED)
+
+
+def get_mission(mission_id, *, lock=False, memberships=None):
     try:
-        qs = SharedGoal.objects.select_related("friendship")
+        qs = _available_missions().select_related("friendship")
+        if memberships is not None:
+            qs = qs.filter(Exists(memberships.filter(shared_goal_id=OuterRef("pk"))))
         if lock:
             qs = qs.select_for_update(of=("self",))
         return qs.get(id=mission_id)
@@ -1026,7 +1051,12 @@ def missions_for(tenant, *, include_invited=False):
                 & (Q(friendship__status="accepted") | Q(friendship__isnull=True, created_by_id__in=counterparts))
             )
         )
-    return SharedGoal.objects.filter(states, memberships__tenant=tenant).distinct().order_by("-created_at")
+    return (
+        _available_missions()
+        .filter(states, memberships__tenant=tenant, memberships__user_id=tenant.user_id)
+        .distinct()
+        .order_by("-created_at")
+    )
 
 
 def update_mission(mission, *, expected_version, editor_owner, fields):
@@ -1223,7 +1253,7 @@ def bond_bucket(points: float) -> str:
     return BOND_LIGHT
 
 
-def bond_by_counterpart(viewer_tenant, edges) -> dict:
+def bond_by_counterpart(viewer_tenant, edges, *, memberships) -> dict:
     """``{counterpart_tenant_id: "light"|"steady"|"strong"}`` for the viewer's
     ACCEPTED ``edges`` in a fixed number of grouped queries (no per-neighbor N+1).
     Unknown/extra edges are ignored; non-accepted edges never get a bucket."""
@@ -1251,7 +1281,7 @@ def bond_by_counterpart(viewer_tenant, edges) -> dict:
 
     # 2. Missions both are ACTIVE in (goal still live or touched in the window).
     my_goal_ids = list(
-        SharedGoalMembership.objects.filter(tenant_id=viewer_id, status="active")
+        memberships.exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
         .filter(Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since))
         .values_list("shared_goal_id", flat=True)
     )
@@ -1390,20 +1420,51 @@ def reach_by_counterpart(viewer_tenant, edges) -> tuple[dict, str | None]:
 # Projects v2. Callers authenticate membership before loading a plan. Every write
 # takes the goal lock before changing the plan. Existing Task mirrors lock the
 # caller's Task before the goal, matching the journal completion receiver.
-def mission_memberships():
-    return SharedGoalMembership.objects.all()
+def mission_memberships(*, for_delivery=False):
+    rows = SharedGoalMembership.objects.all()
+    if for_delivery:
+        # Background fan-out has one principal per row, including invitations.
+        rows = rows.filter(user_id=F("tenant__user_id"))
+    return rows
 
 
-def mission_updates():
-    from .models import SharedGoalUpdate
+# Internal throttle records use the existing activity clock but are never member activity.
+STEP_PUSH_RECEIPT_KINDS = ("step_changed_push", "step_cancelled_push")
+STEP_CHANGE_PUSH, STEP_CANCEL_PUSH = STEP_PUSH_RECEIPT_KINDS
 
-    return SharedGoalUpdate.objects.all()
+
+def mission_updates_all():
+    """Mission activity across all authors, excluding internal push receipts."""
+    return SharedGoalUpdate.objects.exclude(kind__in=STEP_PUSH_RECEIPT_KINDS)
+
+
+def step_push_receipts():
+    """Only the throttle's step change and cancellation receipts."""
+    return SharedGoalUpdate.objects.filter(kind__in=STEP_PUSH_RECEIPT_KINDS)
+
+
+def mission_updates_for(viewer):
+    """Exclude internal receipts and blocked authors before counting or paging activity."""
+    if viewer is None:
+        raise TypeError("Mission activity requires a viewer.")
+    return mission_updates_all().exclude(tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
 
 
 def pending_goal_actions():
     from .models import PendingGoalAction
 
-    return PendingGoalAction.objects.all()
+    return PendingGoalAction.objects.filter(shared_goal__in=_available_missions())
+
+
+def expire_member_actions(member):
+    """Expire both kinds of pending work under the project lock on leave or removal."""
+    from .models import PendingProjectAction
+
+    now = timezone.now()
+    for actions in (pending_goal_actions(), PendingProjectAction.objects.all()):
+        actions.filter(tenant_id=member.tenant_id, shared_goal_id=member.shared_goal_id, status="pending").update(
+            status="expired", resolved_at=now
+        )
 
 
 def assert_project_invitee(tenant, mission, membership=None):
@@ -1428,16 +1489,448 @@ def assert_project_writable(goal):
         raise Conflict("This project is finished — reopen it to change it.")
 
 
-def lock_project(tenant, mission_id, *, allow_finished=False):
-    from rest_framework.exceptions import NotFound
+@dataclass
+class MissionGrant:
+    """Rows bound to one project and actor. Valid only in the current transaction."""
 
-    goal = SharedGoal.objects.select_for_update().filter(id=mission_id).first()
-    member = mission_memberships().filter(shared_goal=goal, tenant=tenant, status="active").first() if goal else None
+    goal: SharedGoal
+    member: SharedGoalMembership
+    step: object = None
+    assignment: object = None
+    target: object = None
+    blocker: object = None
+    blocked: object = None
+    prep: object = None
+
+
+def _active_memberships(actor):
+    return mission_memberships().filter(tenant_id=actor.id, user_id=actor.user_id, status="active")
+
+
+def _item(rows, pk, *, missing="No such project item."):
+    from .project_services import _uuid
+
+    item = rows.filter(pk=_uuid(pk)).first()
+    if item is None:
+        raise NotFound(missing)
+    return item
+
+
+def _invitation(actor, action, goal, member):
+    """The only transitions available without active membership."""
+    joining = action == A.JOIN
+    if member.status == ("active" if joining else "declined"):
+        return
+    if goal.status not in {"expired", "abandoned"}:
+        if member.status == "invited":
+            assert_project_invitee(actor, goal, member)
+            return
+        if joining and member.status == "left" and goal.status == "active":
+            if goal.friendship_id:
+                assert_neighbors(actor, goal.friendship_id)
+                return
+            if actor.id == goal.created_by_id:
+                return
+    raise NotFound("No such mission.")
+
+
+def _project_grant(actor, action, mission_id, *, lock, missing="No such mission."):
+    members = _active_memberships(actor)
+    if action in {A.JOIN, A.DECLINE, A.DETAIL}:
+        members = mission_memberships().filter(tenant=actor, user_id=actor.user_id)
+    goal = get_mission(mission_id, lock=lock, memberships=members)
+    if goal is None:
+        raise NotFound(missing)
+    # The membership might have changed while waiting on the project lock.
+    members = members.filter(shared_goal=goal)
+    if lock and action in {A.JOIN, A.DECLINE}:
+        members = members.select_for_update()
+    member = members.first()
     if member is None:
-        raise NotFound("No such mission.")
-    if not allow_finished:
+        raise NotFound(missing)
+    if action in {A.JOIN, A.DECLINE}:
+        _invitation(actor, action, goal, member)
+    elif member.status == "invited" and action == A.DETAIL:
+        assert_project_invitee(actor, goal, member)
+    elif member.status != "active":
+        raise NotFound(missing)
+    if action == A.JOIN and goal.status == "achieved":
+        from .project_services import Conflict
+
+        raise Conflict("This project is finished, so it can't be joined.")
+    if action not in FINISHED_ACTIONS:
         assert_project_writable(goal)
-    return goal, member
+    return MissionGrant(goal, member)
+
+
+def _step_editor(grant, step):
+    member = grant.member
+    rows = list(project_assignments(grant.goal).filter(step=step))
+    if not can_edit_step(
+        member.role,
+        member.tenant_id,
+        member.id,
+        step.created_by_id,
+        [{"membership_id": r.membership_id, "status": r.status} for r in rows],
+    ):
+        raise Forbidden("Ask the step's owner to change it.")
+    return next((r for r in rows if r.membership_id == member.id and r.status == "accepted"), None)
+
+
+def _step_grant(grant, action, scope):
+    goal, member = grant.goal, grant.member
+    missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such project item."
+    step = grant.step = _item(project_steps(goal), scope.get("step_id"), missing=missing)
+    step.shared_goal = goal
+    assignments = project_assignments(goal).filter(step=step)
+    mine = assignments.filter(membership=member)
+    if "assignment_id" in scope:
+        assignment = _item(mine, scope["assignment_id"])
+        mine = mine.filter(pk=assignment.pk)
+    if action in {A.EDIT_STEP, A.DELETE_STEP}:
+        grant.assignment = _step_editor(grant, step)
+    elif action == A.ASK:
+        from .project_services import _uuid
+
+        ids = scope.get("membership_ids")
+        if not isinstance(ids, list) or not ids:
+            raise BadRequest("membership_ids must be a nonempty list.")
+        ids = {_uuid(pk) for pk in ids}
+        members = list(mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"], pk__in=ids))
+        if len(members) != len(ids):
+            raise NotFound("No such project item.")
+        for other in members:
+            if other.status == "invited":
+                assert_project_invitee(other.tenant_id, goal, other)
+        grant.target = members
+    elif action in {A.RESPOND, A.SUGGEST}:
+        grant.assignment = mine.filter(status__in=["asked", "countered", "accepted"]).first()
+        if grant.assignment is None:
+            raise Forbidden("Only the asked member can respond.")
+        if action == A.SUGGEST and scope.get("membership_id"):
+            grant.target = _item(
+                mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"]).exclude(pk=member.id),
+                scope["membership_id"],
+            )
+    elif action in {A.COMPLETE, A.REOPEN_STEP, A.KEEP, A.START}:
+        grant.assignment = mine.filter(status="accepted").first()
+        if grant.assignment is None:
+            if action == A.KEEP:
+                raise Forbidden("Only the step's owner can say that.")
+            if action == A.START:
+                raise Forbidden("Only a member holding this step can prepare it.")
+            # Only the owner can unpark an unstaffed review.
+            if not (
+                action == A.REOPEN_STEP
+                and member.role == "owner"
+                and step.status == "in_review"
+                and not assignments.filter(status="accepted", membership__status="active").exists()
+            ):
+                raise Forbidden("Only an accepted owner can complete or reopen this step.")
+        if action == A.START:
+            if step.status not in {"open", "in_progress"}:
+                raise BadRequest("Only an open step can be prepared.")
+            grant.prep = (
+                my_step_preps(member.tenant_id)
+                .select_for_update(of=("self",))
+                .filter(membership=member, step=step)
+                .first()
+            )
+    elif action in {A.STOP, A.CHOOSE}:
+        # Finished projects produce the same 404 as other stale holdings.
+        rows = eligible_step_preps(member.tenant_id).select_related("step__shared_goal").select_for_update(of=("self",))
+        grant.prep = rows.filter(membership=member, step=step).first()
+        if grant.prep is None or str(scope.get("prep_id", grant.prep.pk)) != str(grant.prep.pk):
+            raise NotFound(missing)
+    elif action == A.CONFIRM:
+        if step.status != "in_review":
+            raise BadRequest("This step isn't waiting for a look.")
+        if step.completed_by_id == member.tenant_id or mine.filter(status="accepted").exists():
+            raise Forbidden("Someone who didn't do the step takes the second look.")
+    elif action == A.SECOND_LOOK and scope.get("on") is False and step.needs_review:
+        if step.review_set_by_id != member.tenant_id and (
+            member.role != "owner" or mine.filter(status="accepted").exists()
+        ):
+            raise Forbidden("Whoever asked for the second look, or a project owner, can switch it off.")
+
+
+def _bind_children(actor, action, scope, grant):
+    goal, member = grant.goal, grant.member
+    if action in OWNER_ACTIONS and not can_edit_project(member.role):
+        raise Forbidden(OWNER_ACTIONS[action])
+    if action in {A.CREATE_STEP, A.EDIT_STEP} and scope.get("milestone_id"):
+        _item(project_milestones(goal), scope["milestone_id"])
+    if action in STEP_ACTIONS:
+        _step_grant(grant, action, scope)
+    elif action in {A.EDIT_MILESTONE, A.DELETE_MILESTONE}:
+        grant.target = _item(project_milestones(goal), scope.get("milestone_id"))
+        if not can_edit_milestone(member.role, actor.id, grant.target.created_by_id):
+            raise Forbidden("Ask the milestone's creator or a project owner to change it.")
+    elif action == A.DEPENDENCY:
+        grant.blocker = _item(project_steps(goal), scope.get("blocker_id"))
+        grant.blocked = _item(project_steps(goal), scope.get("blocked_id"))
+    elif action == A.UNLINK:
+        grant.target = _item(project_dependencies(goal).select_related("blocked"), scope.get("dependency_id"))
+        _step_editor(grant, grant.target.blocked)
+    elif action == A.RELEASE:
+        from .project_services import _uuid
+
+        items = scope.get("steps")
+        if scope.get("all") is not True or items:
+            if not isinstance(items, list) or not 1 <= len(items) <= 60 or not all(isinstance(i, dict) for i in items):
+                raise BadRequest("Choose the steps to let go of.")
+            picks = {_uuid(item.get("step_id")): item.get("note") for item in items}
+            # A pick may disappear while the picker is open. Only return local IDs.
+            grant.target = {
+                pk: picks[pk] for pk in project_steps(goal).filter(pk__in=picks).values_list("pk", flat=True)
+            }
+            if not grant.target:
+                raise NotFound("No such project item.")
+    elif action == A.PHOTO:
+        grant.target = _item(project_note_photos(goal, viewer=actor), scope.get("photo_id"))
+    elif action in {A.EDIT_NOTE, A.DELETE_NOTE, A.REPORT}:
+        # Only identity and role are needed to authorize moderation or a repeat
+        # report. The unfiltered content stays confined to the write functions.
+        metadata = _note_write_metadata(actor).filter(shared_goal=goal)
+        note = _item(metadata, scope.get("note_id"))
+        grant.target = note["id"]
+        if action == A.REPORT:
+            if note["author_id"] == member.id:
+                raise Forbidden("You cannot report your own note.")
+        elif note["author_id"] != member.id:
+            assert_project_writable(goal)
+            if action == A.EDIT_NOTE:
+                raise Forbidden("Only the author can edit this note.")
+            if member.role != "owner" or (note["author__role"] == "owner" and note["author__status"] == "active"):
+                raise Forbidden("You cannot delete this person's note.")
+    elif action in {A.REMOVE, A.CANCEL, A.PROMOTE}:
+        targets = mission_memberships().filter(shared_goal=goal)
+        if action == A.PROMOTE:
+            targets = targets.filter(status="active")
+        target = grant.target = _item(targets, scope.get("membership_id"))
+        if action == A.REMOVE and not can_remove_member(member.role, target.role, target.status):
+            raise Forbidden("Only an active member who is not an owner can be removed.")
+        if action == A.CANCEL and not can_cancel_invite(member.role, target.status):
+            raise Forbidden("Only a pending invitation can be cancelled.")
+        if action == A.PROMOTE and scope.get("role") == "member" and target.role != "member" and target.id != member.id:
+            raise Forbidden("You can only step down yourself.")
+    elif action == A.LINK and scope.get("goal_id"):
+        from apps.journal.models import Goal
+
+        grant.target = _item(Goal.objects.filter(tenant=actor), scope["goal_id"])
+    if action == A.INVITE:
+        grant.target = [assert_neighbors(actor, pk) for pk in scope["friendship_ids"]]
+
+
+def bind_project_change(tenant, goal, change, *, steps=None) -> None:
+    """Every id a change names must belong to THIS project (or to me, for goals)."""
+    from .project_services import _uuid
+
+    if steps is None:
+        steps = set(project_steps(goal).values_list("id", flat=True))
+    for field in ("step_id", "blocker_id", "blocked_id"):
+        value = getattr(change, field)
+        if value and _uuid(value) not in steps:
+            raise BadRequest(f"{change.kind}: {field} isn't a step in this project")
+    for step_id in change.waits_on:
+        if _uuid(step_id) not in steps:
+            raise BadRequest(f"{change.kind}: waits_on names a step outside this project")
+    if change.milestone_id and not project_milestones(goal).filter(id=_uuid(change.milestone_id)).exists():
+        raise BadRequest(f"{change.kind}: milestone isn't in this project")
+    if change.dependency_id and not project_dependencies(goal).filter(id=_uuid(change.dependency_id)).exists():
+        raise BadRequest(f"{change.kind}: dependency isn't in this project")
+    if change.member_handle and project_member_by_handle(goal, change.member_handle) is None:
+        raise BadRequest(f"{change.kind}: @{change.member_handle.lstrip('@')} isn't in this project")
+    if change.goal_id:
+        from apps.journal.models import Goal
+
+        if not Goal.objects.filter(id=_uuid(change.goal_id), tenant=tenant).exists():
+            raise BadRequest("link_goal: that isn't one of the user's goals")
+
+
+def project_member_by_handle(goal, handle):
+    handle = (handle or "").lstrip("@").lower()
+    for member in mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"]):
+        profile = NeighborProfile.objects.filter(tenant_id=member.tenant_id).only("handle").first()
+        if profile and (profile.handle or "").lower() == handle:
+            return member
+    return None
+
+
+def _private_action(actor, action, scope, lock):
+    legacy = action in {A.APPROVE_TASK, A.REJECT_TASK}
+    if legacy:
+        rows = pending_goal_actions().filter(tenant=actor, status="pending")
+        pk = scope.get("action_id")
+    else:
+        rows = my_project_proposals(actor)
+        pk = scope.get("proposal_id")
+    # Finish/expiry takes the project first. Follow that same order, then
+    # recheck the private row against both its author and the locked project.
+    rows = rows.filter(pk=pk)
+    if scope.get("mission_id"):
+        rows = rows.filter(shared_goal_id=scope["mission_id"])
+    grant = _project_grant(
+        actor,
+        action,
+        Subquery(rows.values("shared_goal_id")[:1]),
+        lock=lock,
+        missing="No such proposal." if legacy else "No such mission.",
+    )
+    if lock:
+        rows = rows.select_for_update()
+    row = _item(
+        rows.filter(shared_goal=grant.goal), pk, missing="No such proposal." if legacy else "No such project item."
+    )
+    if action == A.APPROVE and (row.status != "pending" or row.expires_at <= timezone.now()):
+        raise BadRequest("This suggestion is no longer waiting.")
+    if action == A.REJECT and row.status != "pending":
+        raise NotFound("No such project item.")
+    grant.target = row
+    return grant
+
+
+def _authorize_task(actor, action, scope, lock):
+    from apps.journal.models import Task
+
+    if "linked_task" in scope:
+        task = scope["linked_task"]
+        if task.tenant_id != actor.id:
+            return None
+        link = assignment_for_task(task)
+        if link is None or not lock:
+            return link
+        goal = get_mission(link.step.shared_goal_id, lock=True)
+        current = assignment_for_task(task)
+        if (
+            not goal
+            or not current
+            or current.id != link.id
+            or current.step_id != link.step_id
+            or current.membership_id != link.membership_id
+        ):
+            return None
+        if action in {A.COMPLETE_TASK, A.NBHD_TASK_COMPLETE}:
+            ref = task.related_ref or {}
+            if not isinstance(ref, dict):
+                return None
+            expected = {("friends", "shared_goal"): goal.id, ("neighborhood", "SharedGoalStep"): current.step_id}
+            target = expected.get((ref.get("pillar"), ref.get("object_type")))
+            if target is None or str(target) != str(ref.get("object_id")):
+                return None
+            assert_project_writable(goal)
+        current.step.shared_goal = goal
+        return current
+    if "step_ids" in scope:
+        return _task_project_refs(actor, scope["step_ids"], scope["goal_ids"])
+    if action in {A.NEW_TASK, A.NBHD_TASK_CREATE}:
+        return actor
+    tasks = Task.objects.filter(tenant=actor)
+    if action in {A.TASKS, A.NBHD_TASK_LIST, A.HORIZONS}:
+        return tasks
+    return tasks.filter(pk=scope.get("task_id"))
+
+
+def _authorize_prep_run(actor, scope):
+    stop_ineligible_step_preps(actor)
+    row = my_step_preps(actor).select_for_update(of=("self",)).filter(pk=scope["prep_id"]).first()
+    if row is None:
+        raise NotFound("No such preparation.")
+    if row.status == "stopped":
+        raise BadRequest("This preparation has stopped.")
+    from django.core import signing
+
+    try:
+        snapshot = signing.loads(scope.get("run_token") or "", salt="step-prep-run", max_age=24 * 60 * 60)
+    except signing.BadSignature as exc:
+        raise BadRequest("Call next again before saving or reporting.") from exc
+    expected = {"tenant": str(actor.id), "id": str(row.id), "version": row.updated_at.isoformat()}
+    if not isinstance(snapshot, dict) or any(snapshot.get(key) != value for key, value in expected.items()):
+        raise BadRequest("The preparation changed. Call next again.")
+    return row, snapshot
+
+
+def authorize_mission(actor: Tenant, action: A, scope: dict):
+    """Resolve a trusted Tenant's authority. Scope contains server-selected IDs and options.
+
+    Lists return scoped querysets, project actions return a MissionGrant,
+    private actions return their own rows. Mixed surfaces receive only their
+    authenticated tenant until each project reference is resolved.
+    Write callers must hold an atomic block and
+    repeat any preflight after external work, in Task -> project lock order.
+    """
+    action = A(action)
+    if not getattr(actor, "user_id", None) or scope.get("user_id", actor.user_id) != actor.user_id:
+        raise NotFound("No such mission.")
+    if action in {A.NBHD_PROJECT_DRAFT, A.NBHD_PROJECT_PROPOSE_CHANGE, A.APPROVE}:
+        from .project_flags import projects_v2_enabled
+
+        if not projects_v2_enabled(actor):
+            raise Forbidden("Shared projects aren't enabled for this account yet.")
+    lock = action not in PROJECT_READS and not scope.get("preflight")
+    if action == A.HOME:
+        return _active_memberships(actor)
+    if action in MIXED_ACTIONS:
+        # No project data is authorized by the surrounding chat or tool call.
+        # Surface $refs resolve through mission_summary inside tenant RLS.
+        return actor
+    if action in TASK_ACTIONS or action == A.HORIZONS:
+        return _authorize_task(actor, action, scope, lock)
+    if action == A.PROFILE_PHOTO:
+        profile = NeighborProfile.objects.filter(pk=scope["profile_id"]).first()
+        if not profile or not can_view_photo(actor, profile):
+            raise NotFound("No photo.")
+        return profile
+    if action in {A.MISSIONS, A.INVITATIONS, A.NBHD_MISSION_CONTEXT}:
+        return missions_for(actor, include_invited=action == A.INVITATIONS)
+    if action in {A.LINKED, A.NBHD_PROJECT_CONTEXT}:
+        return my_active_project_memberships(actor, include_finished=action == A.NBHD_PROJECT_CONTEXT)
+    if action == A.CREATE:
+        return [assert_neighbors(actor, pk) for pk in scope["friendship_ids"]]
+    if action in {A.DRAFTS, A.NBHD_PROJECT_DRAFT}:
+        return my_project_drafts(actor)
+    if action in {A.DRAFT, A.EDIT_DRAFT, A.DELETE_DRAFT, A.PUBLISH}:
+        rows = my_project_drafts(actor)
+        if action != A.DRAFT and lock:
+            rows = rows.select_for_update()
+        return _item(rows, scope.get("draft_id"))
+    if action in {A.ACTIONS, A.PROPOSALS, A.FILTERED}:
+        if action == A.ACTIONS:
+            rows = pending_goal_actions().filter(
+                tenant=actor, shared_goal_id__in=_active_memberships(actor).values("shared_goal_id")
+            )
+        else:
+            rows = my_project_proposals(actor)
+        if action == A.FILTERED:
+            rows = rows.filter(shared_goal_id=scope["mission_id"])
+        return rows.filter(status="pending")
+    if action in {A.APPROVE_TASK, A.REJECT_TASK, A.APPROVE, A.REJECT}:
+        return _private_action(actor, action, scope, lock)
+    if action in {A.PREPS, A.NBHD_STEP_PREP_NEXT, A.NBHD_STEP_PREP_UPDATE_NEXT}:
+        if action == A.NBHD_STEP_PREP_UPDATE_NEXT:
+            return step_preps_with_unseen_notes(actor)
+        return eligible_step_preps(actor)
+    if action in {A.NBHD_STEP_PREP_SAVE, A.NBHD_STEP_PREP_REPORT}:
+        return _authorize_prep_run(actor, scope)
+    mission_id = scope.get("mission_id")
+    if action == A.REPORT and mission_id is None:
+        # The report URL has no project ID. Lock its parent first, then
+        # recheck the live note and author in that project.
+        target = _note_write_metadata(actor).filter(pk=scope["note_id"])
+        mission_id = Subquery(target.values("shared_goal_id")[:1])
+    missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such mission."
+    grant = _project_grant(actor, action, mission_id, lock=lock, missing=missing)
+    if action == A.NBHD_PROJECT_PROPOSE_CHANGE:
+        for change in scope.get("changes", ()):
+            bind_project_change(actor, grant.goal, change)
+    _bind_children(actor, action, scope, grant)
+    return grant
+
+
+def lock_project(tenant, mission_id, *, allow_finished=False):
+    """Compatibility for callers needing just an active membership under lock."""
+    grant = authorize_mission(tenant, A.SETTINGS if allow_finished else A.UPDATE, {"mission_id": mission_id})
+    return grant.goal, grant.member
 
 
 def project_steps(goal):
@@ -1446,7 +1939,11 @@ def project_steps(goal):
     return SharedGoalStep.objects.filter(shared_goal=goal)
 
 
-def task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
+def task_project_refs(tenant, step_ids, goal_ids):
+    return authorize_mission(tenant, A.TASKS, {"step_ids": step_ids, "goal_ids": goal_ids})
+
+
+def _task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
     """Resolve task project pointers on a transaction-pinned tenant backend.
 
     ``SharedGoalStep`` is FORCE RLS for ``app_user`` (friends 0015). Over the
@@ -1472,20 +1969,23 @@ def task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
             cur.execute("SELECT current_setting('app.tenant_id', true), current_setting('app.service_role', true)")
             previous_tenant, previous_service = cur.fetchone()
         set_rls_context(tenant_id=_tenant_id(tenant), as_tenant=True)
+        memberships = _active_memberships(tenant).exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
         step_goals: dict = {}
         if step_ids:
             step_goals = {
                 row["id"]: row["shared_goal_id"]
-                for row in SharedGoalStep.objects.filter(id__in=step_ids).values("id", "shared_goal_id")
+                for row in SharedGoalStep.objects.filter(
+                    id__in=step_ids, shared_goal_id__in=memberships.values("shared_goal_id")
+                ).values("id", "shared_goal_id")
             }
         all_goal_ids = goal_ids | set(step_goals.values())
         titles: dict = {}
         if all_goal_ids:
             titles = {
                 row["shared_goal_id"]: row["shared_goal__title"]
-                for row in mission_memberships()
-                .filter(tenant=tenant, status="active", shared_goal_id__in=all_goal_ids)
-                .values("shared_goal_id", "shared_goal__title")
+                for row in memberships.filter(shared_goal_id__in=all_goal_ids).values(
+                    "shared_goal_id", "shared_goal__title"
+                )
             }
         # Same restore discipline as backstop_service_context: rollback already
         # undoes SET LOCAL, so never issue restoration SQL on a broken txn.
@@ -1523,36 +2023,38 @@ def mission_summary(tenant, mission_id) -> dict | None:
                 previous_tenant, previous_service = cur.fetchone()
             set_rls_context(tenant_id=_tenant_id(tenant), as_tenant=True)
         summary = None
-        goal = get_mission(mission_id)
-        if goal is not None:
-            membership = mission_memberships().filter(shared_goal=goal, tenant=tenant, status="active").first()
-            if membership is not None:
-                steps = list(
-                    SharedGoalStep.objects.filter(shared_goal=goal).values("id", "title", "status", "due_date", "order")
+        try:
+            grant = authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+        except NotFound:
+            pass
+        else:
+            goal = grant.goal
+            steps = list(
+                SharedGoalStep.objects.filter(shared_goal=goal).values("id", "title", "status", "due_date", "order")
+            )
+            open_steps = [step for step in steps if step["status"] in ("open", "in_progress")]
+            open_steps.sort(
+                key=lambda step: (
+                    step["due_date"] is None,
+                    step["due_date"] or date.max,
+                    step["order"],
+                    step["title"],
                 )
-                open_steps = [step for step in steps if step["status"] in ("open", "in_progress")]
-                open_steps.sort(
-                    key=lambda step: (
-                        step["due_date"] is None,
-                        step["due_date"] or date.max,
-                        step["order"],
-                        step["title"],
-                    )
-                )
-                next_step = None
-                if open_steps:
-                    step = open_steps[0]
-                    next_step = {
-                        "id": str(step["id"]),
-                        "title": step["title"],
-                        "due_date": step["due_date"].isoformat() if step["due_date"] else None,
-                    }
-                summary = {
-                    "id": str(goal.id),
-                    "title": goal.title,
-                    "next_step": next_step,
-                    "steps_open": len(open_steps),
+            )
+            next_step = None
+            if open_steps:
+                step = open_steps[0]
+                next_step = {
+                    "id": str(step["id"]),
+                    "title": step["title"],
+                    "due_date": step["due_date"].isoformat() if step["due_date"] else None,
                 }
+            summary = {
+                "id": str(goal.id),
+                "title": goal.title,
+                "next_step": next_step,
+                "steps_open": len(open_steps),
+            }
         # Same restore discipline as backstop_service_context: rollback already
         # undoes SET LOCAL, so never issue restoration SQL on a broken txn.
         if connection.vendor == "postgresql" and not connection.needs_rollback:
@@ -1578,23 +2080,27 @@ def project_notes_all(goal):
 
 
 def project_notes_visible(goal, viewer):
-    """Live notes the viewer may read — notes the viewer reported are excluded."""
-    return project_notes_all(goal).exclude(
-        id__in=ContentReport.objects.filter(
-            reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
-        ).values("project_note_id")
+    """Live notes, excluding reports by this viewer and blocks in either direction."""
+    return (
+        project_notes_all(goal)
+        .exclude(author__tenant_id__in=blocked_counterpart_ids(viewer, as_subquery=True))
+        .exclude(
+            id__in=ContentReport.objects.filter(
+                reporter_tenant_id=_tenant_id(viewer), target_kind="project_note", status="hidden"
+            ).values("project_note_id")
+        )
     )
 
 
-def project_note_report_target(tenant, note_id):
+def _note_write_metadata(actor):
     from .models import SharedGoalStepNote
 
     return SharedGoalStepNote.objects.filter(
-        id=note_id,
         deleted_at__isnull=True,
-        shared_goal__memberships__tenant_id=_tenant_id(tenant),
-        shared_goal__memberships__status="active",
-    ).first()
+        shared_goal_id__in=_active_memberships(actor).values("shared_goal_id"),
+        step__shared_goal_id=F("shared_goal_id"),
+        author__shared_goal_id=F("shared_goal_id"),
+    ).values("id", "shared_goal_id", "author_id", "author__role", "author__status")
 
 
 def project_note_photos_all(goal):
@@ -1678,8 +2184,8 @@ def my_open_project_asks(tenant):
     from .models import SharedGoalStepAssignment
 
     return SharedGoalStepAssignment.objects.filter(
-        membership__tenant_id=_tenant_id(tenant),
-        membership__status="active",
+        membership_id__in=authorize_mission(tenant, A.HOME, {}).values("pk"),
+        membership__shared_goal_id=F("step__shared_goal_id"),
         status="asked",
         step__status__in=["open", "in_progress"],
         step__shared_goal__status="active",
@@ -1696,6 +2202,8 @@ def due_nudge_candidates():
             status="accepted",
             membership__status="active",
             membership__muted=False,
+            membership__user_id=F("membership__tenant__user_id"),
+            membership__shared_goal_id=F("step__shared_goal_id"),
             step__status__in=["open", "in_progress"],
             step__due_date__isnull=False,
             step__shared_goal__status="active",
@@ -1705,12 +2213,15 @@ def due_nudge_candidates():
     )
 
 
-def claim_due_nudge(assignment_id, due) -> bool:
+def claim_due_nudge(tenant, assignment_id, due) -> bool:
     """Compare-and-set: True only for the one run that records this due date."""
-    from .models import SharedGoalStepAssignment
-
     return bool(
-        SharedGoalStepAssignment.objects.filter(id=assignment_id).exclude(due_nudged_for=due).update(due_nudged_for=due)
+        due_nudge_candidates()
+        .filter(
+            id=assignment_id, step__due_date=due, membership_id__in=authorize_mission(tenant, A.LINKED, {}).values("pk")
+        )
+        .exclude(due_nudged_for=due)
+        .update(due_nudged_for=due)
     )
 
 
@@ -1730,22 +2241,39 @@ def still_yours_candidates(now):
     )
 
 
-def claim_still_yours_nudge(assignment_id, due) -> bool:
+def claim_still_yours_nudge(tenant, assignment_id, due) -> bool:
     """Compare-and-set: True only for the one run that records this overdue date."""
-    from .models import SharedGoalStepAssignment
-
     return bool(
-        SharedGoalStepAssignment.objects.filter(id=assignment_id)
+        due_nudge_candidates()
+        .filter(
+            id=assignment_id, step__due_date=due, membership_id__in=authorize_mission(tenant, A.LINKED, {}).values("pk")
+        )
         .exclude(still_yours_nudged_for=due)
         .update(still_yours_nudged_for=due)
     )
+
+
+def _same_tenant_task_links(links):
+    """Check persisted ownership even under service RLS. Never log private fields."""
+    same_tenant = Q(task__tenant_id=F("membership__tenant_id"))
+    if links.exclude(same_tenant).exists():
+        logger.warning("project_task_tenant_mismatch")
+    # The projection itself must enforce this, independently of the diagnostic.
+    return links.filter(same_tenant)
 
 
 def my_linked_step_tasks(membership):
     """This member's own accepted step assignments that carry a private journal Task."""
     from .models import SharedGoalStepAssignment
 
-    return SharedGoalStepAssignment.objects.filter(membership=membership, status="accepted", task__isnull=False)
+    links = SharedGoalStepAssignment.objects.filter(
+        membership=membership,
+        membership__tenant_id=membership.tenant_id,
+        step__shared_goal_id=membership.shared_goal_id,
+        status="accepted",
+        task__isnull=False,
+    )
+    return _same_tenant_task_links(links)
 
 
 def project_dependencies(goal):
@@ -1763,7 +2291,11 @@ def _own_goal_title(viewer, goal_id):
     return Goal.objects.filter(id=goal_id, tenant_id=_tenant_id(viewer)).values_list("title", flat=True).first()
 
 
-_STEP_TENANT_FIELDS = {"completed_by_id", "reviewed_by_id", "review_set_by_id"}
+def _step_snapshot_fields(row):
+    fields = {key: row[key] for key in STEP_COLUMNS}
+    if row["hide_proof"]:
+        fields["done_note"] = fields["done_link"] = ""
+    return fields
 
 
 def project_snapshot(goal, *, viewer):
@@ -1771,10 +2303,6 @@ def project_snapshot(goal, *, viewer):
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
     """
-    from rest_framework.exceptions import NotFound
-
-    from .project_permissions import can_cancel_invite, can_edit_milestone, can_edit_step, can_remove_member
-
     members = list(
         mission_memberships()
         .filter(shared_goal=goal)
@@ -1785,47 +2313,46 @@ def project_snapshot(goal, *, viewer):
     if viewer_member is None:
         raise NotFound("No such mission.")
     viewer_role, viewer_membership_id = viewer_member["role"], viewer_member["id"]
+    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
     assignments = list(
-        project_assignments(goal).values(
-            "id",
-            "step_id",
-            "membership_id",
-            "status",
-            "counter_start",
-            "counter_due",
-            "note",
-            "responded_at",
-            "released_at",
-            "kept_at",
-            "suggested_membership_id",
-        )
+        project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
     )
     assignments_by_step = {}
     for assignment in assignments:
+        if assignment.pop("hide_note"):
+            assignment["note"] = ""
         assignments_by_step.setdefault(assignment["step_id"], []).append(assignment)
-    milestones = list(
-        project_milestones(goal).values("id", "title", "target_date", "order", "reached_at", "created_by_id")
-    )
-    for milestone in milestones:
-        creator_id = milestone.pop("created_by_id")
-        milestone["can_edit"] = goal.status != "achieved" and can_edit_milestone(viewer_role, viewer_id, creator_id)
+    milestones = [
+        {
+            **{key: row[key] for key in MILESTONE_COLUMNS},
+            "can_edit": goal.status != "achieved" and can_edit_milestone(viewer_role, viewer_id, row["created_by_id"]),
+        }
+        for row in project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
+    ]
     profiles = {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in=[m["tenant_id"] for m in members])}
     membership_by_tenant = {m["tenant_id"]: m["id"] for m in members}
+    roster = []
     for member in members:
-        if member["tenant_id"] != _tenant_id(viewer):
-            member.pop("muted")
-            member.pop("linked_goal_id")
-        else:
-            member["linked_goal_title"] = _own_goal_title(viewer, member["linked_goal_id"])
-        profile = profiles.get(member.pop("tenant_id"))
-        member.update(
-            can_remove=goal.status != "achieved" and can_remove_member(viewer_role, member["role"], member["status"]),
-            can_cancel_invite=goal.status != "achieved" and can_cancel_invite(viewer_role, member["status"]),
-            handle=profile.handle if profile else None,
-            display_name=profile.display_name if profile else "Neighbor",
-            hue=profile.avatar_hue if profile else 210,
-            photo_url=photo_url(profile),
-        )
+        profile = profiles.get(member["tenant_id"])
+        person = {
+            "id": member["id"],
+            "role": member["role"],
+            "status": member["status"],
+            "can_remove": goal.status != "achieved"
+            and can_remove_member(viewer_role, member["role"], member["status"]),
+            "can_cancel_invite": goal.status != "achieved" and can_cancel_invite(viewer_role, member["status"]),
+            "handle": profile.handle if profile else None,
+            "display_name": profile.display_name if profile else "Neighbor",
+            "hue": profile.avatar_hue if profile else 210,
+            "photo_url": photo_url(profile),
+        }
+        if member["id"] == viewer_membership_id:
+            person.update(
+                muted=member["muted"],
+                linked_goal_id=member["linked_goal_id"],
+                linked_goal_title=_own_goal_title(viewer, member["linked_goal_id"]),
+            )
+        roster.append(person)
     visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     return {
         "mission_id": goal.id,
@@ -1835,13 +2362,14 @@ def project_snapshot(goal, *, viewer):
         "finished_at": goal.achieved_at,
         "version": goal.version,
         "target_date": goal.target_date,
-        "members": members,
+        "viewer_membership_id": viewer_membership_id,
+        "members": roster,
         "milestones": milestones,
         # Tenant ids never leave the server: who completed a step is reported as their
         # membership id in this project.
         "steps": [
             {
-                **{k: v for k, v in row.items() if k not in _STEP_TENANT_FIELDS | {"created_by_id"}},
+                **_step_snapshot_fields(row),
                 "can_edit": editable,
                 "can_delete": editable,
                 "completed_by_membership_id": membership_by_tenant.get(row["completed_by_id"]),
@@ -1854,26 +2382,12 @@ def project_snapshot(goal, *, viewer):
                 last_note_at=Max("notes__created_at", filter=visible_notes),
             )
             .values(
-                "notes_count",
-                "last_note_at",
-                "id",
+                *STEP_COLUMNS,
                 "created_by_id",
-                "milestone_id",
-                "title",
-                "description",
-                "start_date",
-                "due_date",
-                "status",
-                "completed_at",
                 "completed_by_id",
-                "done_note",
-                "done_link",
-                "needs_review",
                 "review_set_by_id",
-                "reviewed_at",
                 "reviewed_by_id",
-                "order",
-                "version",
+                hide_proof=Q(completed_by_id__in=blocked),
             )
             for editable in [
                 goal.status != "achieved"
@@ -1887,7 +2401,7 @@ def project_snapshot(goal, *, viewer):
             ]
         ],
         "assignments": assignments,
-        "edges": list(project_dependencies(goal).order_by("id").values("id", "blocker_id", "blocked_id")),
+        "edges": list(project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)),
     }
 
 
@@ -1895,16 +2409,15 @@ def assignment_for_task(task):
     """Trusted receiver lookup: exact task link AND accepted active tenant owner."""
     from .models import SharedGoalStepAssignment
 
-    return (
-        SharedGoalStepAssignment.objects.filter(
-            task_id=task.id,
-            membership__tenant_id=task.tenant_id,
-            membership__status="active",
-            status="accepted",
-        )
-        .select_related("step", "membership")
-        .first()
-    )
+    links = SharedGoalStepAssignment.objects.filter(
+        task_id=task.id,
+        membership__user_id=F("membership__tenant__user_id"),
+        task__tenant_id=task.tenant_id,
+        membership__shared_goal_id=F("step__shared_goal_id"),
+        membership__status="active",
+        status="accepted",
+    ).exclude(step__shared_goal__status=SharedGoal.Status.ABANDONED)
+    return _same_tenant_task_links(links).select_related("step", "membership").first()
 
 
 def milestone_completion_rows(goal):
@@ -1931,7 +2444,7 @@ def my_project_drafts(tenant):
 def my_project_proposals(tenant):
     from .models import PendingProjectAction
 
-    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant))
+    return PendingProjectAction.objects.filter(tenant_id=_tenant_id(tenant), shared_goal__in=missions_for(tenant))
 
 
 def expire_project_proposals(goal):
@@ -1961,6 +2474,7 @@ def my_active_project_memberships(tenant, *, include_finished=False):
         mission_memberships()
         .filter(
             tenant_id=_tenant_id(tenant),
+            user_id=F("tenant__user_id"),
             status="active",
             shared_goal__status__in=["active", "achieved"] if include_finished else ["active"],
         )
@@ -2042,7 +2556,7 @@ def can_view_photo(viewer, profile) -> bool:
     if CircleMembership.objects.filter(tenant_id=owner_id, status="active", circle_id__in=my_circles).exists():
         return True
     my_projects = SharedGoalMembership.objects.filter(
-        tenant_id=viewer_id, status="active", shared_goal__status="active"
+        tenant_id=viewer_id, user_id=F("tenant__user_id"), status="active", shared_goal__status="active"
     ).values_list("shared_goal_id", flat=True)
     return SharedGoalMembership.objects.filter(
         tenant_id=owner_id, status__in=["active", "invited"], shared_goal_id__in=my_projects
@@ -2050,14 +2564,29 @@ def can_view_photo(viewer, profile) -> bool:
 
 
 # Private StepPrep access: even fellow project members cannot read these rows.
-def my_step_preps(tenant):
+def _tenant_step_preps(tenant):
+    """Cleanup must still reach former holders' pages and deleted projects."""
     from .models import StepPrep
 
     return StepPrep.objects.filter(
         tenant_id=_tenant_id(tenant),
         membership__tenant_id=_tenant_id(tenant),
+        membership__user_id=F("membership__tenant__user_id"),
         membership__shared_goal_id=F("step__shared_goal_id"),
     )
+
+
+def _active_prep_holder():
+    from .models import SharedGoalStepAssignment
+
+    accepted = SharedGoalStepAssignment.objects.filter(
+        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
+    )
+    return Q(Exists(accepted), membership__status="active")
+
+
+def my_step_preps(tenant):
+    return _tenant_step_preps(tenant).filter(_active_prep_holder(), step__shared_goal__in=_available_missions())
 
 
 def create_step_prep(tenant, membership, step, brief):
@@ -2079,7 +2608,7 @@ def step_preps_with_unseen_notes(tenant):
         .values("created_at")[:1]
     )
     return (
-        my_step_preps(tenant)
+        eligible_step_preps(tenant)
         .alias(_newest_note_at=Subquery(newest))
         .filter(
             Q(last_seen_note_at__isnull=True, _newest_note_at__isnull=False)
@@ -2120,28 +2649,58 @@ def delete_step_prep_pages(tenant, prep_ids):
     ).delete()
 
 
+def _step_prep_eligibility():
+    return _active_prep_holder() & Q(
+        step__status__in=["open", "in_progress"],
+        step__shared_goal__status="active",
+    )
+
+
+def eligible_step_preps(tenant):
+    """Check current holding independently of whether a prep was manually stopped."""
+    return _tenant_step_preps(tenant).filter(_step_prep_eligibility())
+
+
+def _stop_step_preps(rows):
+    """Lock the selected preps and retire only their tenant-scoped pages."""
+    from .models import StepPrep
+
+    rows = rows.order_by("id").select_for_update(of=("self",))
+    pages = defaultdict(list)
+    for prep_id, tenant_id in rows.values_list("id", "tenant_id"):
+        pages[tenant_id].append(prep_id)
+    if not pages:
+        return 0
+    # A previous stop may have cleared doc_slug while RLS hid the page.
+    # The prep ID is the last way to find it before a step deletion cascades.
+    for tenant_id, ids in pages.items():
+        delete_step_prep_pages(tenant_id, ids)
+    locked = StepPrep.objects.filter(pk__in=[pk for ids in pages.values() for pk in ids])
+    return locked.exclude(status="stopped", doc_slug="").update(
+        status="stopped", doc_slug="", updated_at=timezone.now()
+    )
+
+
+@transaction.atomic(savepoint=False)
+def retire_step_preps(goal, step_ids, *, membership=None):
+    """After authorization, retire selected holdings. None selects every step in the project."""
+    from .models import StepPrep
+
+    rows = StepPrep.objects.filter(
+        step__shared_goal=goal, membership__shared_goal=goal, tenant_id=F("membership__tenant_id")
+    )
+    if step_ids is not None:
+        rows = rows.filter(step_id__in=step_ids)
+    if membership is not None:
+        rows = rows.filter(membership=membership)
+    # A project owner can end another tenant's holding. Elevate only this
+    # cleanup, deriving the private page coordinates from the locked rows.
+    with backstop_service_context():
+        return _stop_step_preps(rows)
+
+
 @transaction.atomic
 def stop_ineligible_step_preps(tenant):
     """Stop ineligible rows and remove their owner-only pages in bulk."""
-    from .models import SharedGoalStepAssignment
-
-    accepted = SharedGoalStepAssignment.objects.filter(
-        membership_id=OuterRef("membership_id"), step_id=OuterRef("step_id"), status="accepted"
-    )
-    rows = (
-        my_step_preps(tenant)
-        .exclude(status="stopped")
-        .annotate(_held=Exists(accepted))
-        .exclude(
-            membership__status="active",
-            step__status__in=["open", "in_progress"],
-            step__shared_goal__status="active",
-            _held=True,
-        )
-        .select_for_update(of=("self",))
-    )
-    ids = list(rows.values_list("id", flat=True))
-    if not ids:
-        return 0
-    delete_step_prep_pages(tenant, ids)
-    return my_step_preps(tenant).filter(id__in=ids).update(status="stopped", doc_slug="", updated_at=timezone.now())
+    live = _tenant_step_preps(tenant).exclude(status="stopped")
+    return _stop_step_preps(live.exclude(_step_prep_eligibility()))

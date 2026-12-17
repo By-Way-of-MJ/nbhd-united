@@ -6,18 +6,18 @@ from datetime import timedelta
 from django.db import transaction
 from django.utils import timezone
 from PIL import Image
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import ValidationError
 
 from . import access, photos, services
+from .mission_actions import MissionAction as A
 from .project_hygiene import clean_text
-from .project_services import _row
 
 MAX_PHOTOS = 6
 
 
 def check_step(tenant, mission_id, step_id):
-    goal, member = services._assert_mission_member(tenant, mission_id)
-    return goal, member, _row(access.project_steps(goal), step_id)
+    grant = access.authorize_mission(tenant, A.NOTES, {"mission_id": mission_id, "step_id": step_id})
+    return grant.goal, grant.member, grant.step
 
 
 def prepare(text, uploads):
@@ -75,14 +75,16 @@ def _display_one(goal, member, note):
 
 @transaction.atomic
 def create(tenant, user, mission_id, step_id, text, prepared):
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
+    grant = access.authorize_mission(
+        tenant, A.ADD_NOTE, {"mission_id": mission_id, "step_id": step_id, "user_id": user.id}
+    )
+    goal, member, step = grant.goal, grant.member, grant.step
     text = clean_text(text, limit=2000)
     if len(prepared) > MAX_PHOTOS or (not text and not prepared):
         raise ValidationError("Write a note or add up to 6 photos.")
     # Under the same project lock as insertion: concurrent posts cannot double-push.
     recent = (
-        access.mission_updates()
+        access.mission_updates_all()
         .filter(
             shared_goal=goal,
             tenant=tenant,
@@ -110,11 +112,9 @@ def create(tenant, user, mission_id, step_id, text, prepared):
 
 @transaction.atomic
 def edit(tenant, mission_id, note_id, data):
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    note = _row(access.project_notes_all(goal), note_id)
-    if note.author_id != member.id:
-        access.assert_project_writable(goal)
-        raise PermissionDenied("Only the author can edit this note.")
+    grant = access.authorize_mission(tenant, A.EDIT_NOTE, {"mission_id": mission_id, "note_id": note_id})
+    goal, member = grant.goal, grant.member
+    note = access.project_notes_all(goal).get(pk=grant.target)
     if set(data) != {"text"}:
         raise ValidationError("Only text can be edited.")
     text = clean_text(data["text"], limit=2000)
@@ -123,7 +123,7 @@ def edit(tenant, mission_id, note_id, data):
     note.text = text
     note.edited_at = timezone.now()
     note.save(update_fields=["text", "edited_at"])
-    access.mission_updates().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
+    access.mission_updates_all().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
         text=text[:120]
     )
     return _display_one(goal, member, note)
@@ -131,17 +131,15 @@ def edit(tenant, mission_id, note_id, data):
 
 @transaction.atomic
 def delete(tenant, mission_id, note_id):
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    note = _row(access.project_notes_all(goal), note_id)
-    if note.author_id != member.id:
-        access.assert_project_writable(goal)
-    if note.author_id != member.id and member.role != "owner":
-        raise PermissionDenied("Only the author or a project owner can delete this note.")
+    grant = access.authorize_mission(tenant, A.DELETE_NOTE, {"mission_id": mission_id, "note_id": note_id})
+    goal = grant.goal
+    note = access.project_notes_all(goal).get(pk=grant.target)
     note.deleted_at = timezone.now()
     note.save(update_fields=["deleted_at"])
-    access.mission_updates().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(text="")
+    access.mission_updates_all().filter(shared_goal=goal, kind="step_note", payload__note_id=str(note.id)).update(
+        text=""
+    )
 
 
 def photo(tenant, mission_id, photo_id):
-    goal, _ = services._assert_mission_member(tenant, mission_id)
-    return _row(access.project_note_photos(goal, viewer=tenant), photo_id)
+    return access.authorize_mission(tenant, A.PHOTO, {"mission_id": mission_id, "photo_id": photo_id}).target

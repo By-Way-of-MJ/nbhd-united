@@ -267,7 +267,9 @@ class ApprovalPerformanceTests(TestCase):
                 Task.objects.filter(id__in=[a.task_id for a in assignments if a.task_id]),
                 {"id", "created_at", "updated_at"},
             ),
-            "audit": rows(access.mission_updates().filter(shared_goal=goal), {"id", "created_at"}, chronological=True),
+            "audit": rows(
+                access.mission_updates_all().filter(shared_goal=goal), {"id", "created_at"}, chronological=True
+            ),
             "proposal": (proposal.status, proposal.result, proposal.resolved_at is not None) if proposal else None,
         }
 
@@ -394,7 +396,7 @@ class ApprovalPerformanceTests(TestCase):
             self.measure(partial(apply, self.tenant, self.tenant.user, proposal_id))
             milestone.refresh_from_db()
             self.assertIsNone(milestone.reached_at)
-            self.assertEqual(access.mission_updates().filter(shared_goal=goal, kind="milestone_reached").count(), 1)
+            self.assertEqual(access.mission_updates_all().filter(shared_goal=goal, kind="milestone_reached").count(), 1)
             snapshots.append(self.snapshot(goal, proposal_id))
         self.assertEqual(*snapshots)
 
@@ -529,7 +531,7 @@ class ApprovalPerformanceTests(TestCase):
     def test_bulk_audit_timestamp_ties_keep_approval_order(self):
         proposal_id = self.proposal(self.changes(3))
         timestamp = timezone.now()
-        field = access.mission_updates().model._meta.get_field("created_at")
+        field = access.mission_updates_all().model._meta.get_field("created_at")
 
         def stamp(instance, add):
             instance.created_at = timestamp
@@ -538,7 +540,7 @@ class ApprovalPerformanceTests(TestCase):
         with patch.object(field, "pre_save", side_effect=stamp):
             self.measure(partial(self.approve, proposal_id))
         updates = list(
-            access.mission_updates()
+            access.mission_updates_all()
             .filter(shared_goal=self.goal, kind__startswith="step_")
             .order_by("created_at", "id")
         )
@@ -561,7 +563,7 @@ class ApprovalPerformanceTests(TestCase):
         self.assertEqual(access.project_steps(self.goal).count(), 2)
         self.assertEqual(access.project_assignments(self.goal).filter(status="accepted").count(), 2)
         self.assertEqual(Task.objects.filter(tenant=self.tenant).count(), 2)
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal, kind="step_added").count(), 2)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal, kind="step_added").count(), 2)
 
     def test_whole_batch_rollback_records_honest_partial_result(self):
         proposal_id = self.proposal(self.changes(3))
@@ -569,7 +571,7 @@ class ApprovalPerformanceTests(TestCase):
 
         def fail_audits(qs, *args, **kwargs):
             rows = bulk_create(qs, *args, **kwargs)
-            if qs.model is access.mission_updates().model:
+            if qs.model is access.mission_updates_all().model:
                 raise RuntimeError("synthetic batch persistence failure")
             return rows
 
@@ -581,7 +583,7 @@ class ApprovalPerformanceTests(TestCase):
         self.assertEqual(access.project_steps(self.goal).count(), 0)
         self.assertEqual(access.project_assignments(self.goal).count(), 0)
         self.assertEqual(Task.objects.filter(tenant=self.tenant).count(), 0)
-        self.assertFalse(access.mission_updates().filter(shared_goal=self.goal, kind="step_added").exists())
+        self.assertFalse(access.mission_updates_all().filter(shared_goal=self.goal, kind="step_added").exists())
         row = PendingProjectAction.objects.get(id=proposal_id)
         self.assertEqual(row.status, "partial")
         self.assertEqual(row.result, {"changes": result["changes"]})

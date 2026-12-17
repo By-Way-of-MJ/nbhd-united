@@ -15,6 +15,8 @@ from rest_framework.views import APIView
 from apps.billing.models import UsageRecord
 from apps.common.cache import tenant_cache
 from apps.common.llm_contracts import today_in_tenant_tz
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 from apps.insights.models import AssistantInsight
 from apps.integrations.models import Integration
 from apps.journal.document_views import owner_written_days
@@ -233,13 +235,17 @@ class HorizonsView(APIView):
 
     permission_classes = [IsAuthenticated]
 
-    @tenant_cache(ttl=60, tag="dashboard")
     def get(self, request):
         try:
             tenant = request.user.tenant
         except Tenant.DoesNotExist:
             return Response({"detail": "No tenant found."}, status=status.HTTP_404_NOT_FOUND)
 
+        tasks = mission_access.authorize_mission(tenant, MissionAction.HORIZONS, {"user_id": request.user.id})
+        return self._horizons(request, tenant, tasks)
+
+    @tenant_cache(ttl=60, tag="dashboard")
+    def _horizons(self, request, tenant, tasks):
         today = timezone.now().date()
         thirty_days_ago = today - timedelta(days=29)
 
@@ -250,7 +256,7 @@ class HorizonsView(APIView):
         # the same dict shape the frontend expects (description → markdown,
         # synthesized slug from id since typed Goals don't have a slug column).
         # Local import — see feedback_local_reimport_pattern memory.
-        from apps.journal.models import Goal, Task
+        from apps.journal.models import Goal
 
         typed_goals_qs = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).order_by("-updated_at")
         # Completed migrated goals must not reappear as their legacy documents.
@@ -306,7 +312,7 @@ class HorizonsView(APIView):
         # One tenant-scoped query for the whole checklist, preserving step order.
         tasks_by_goal: dict = {}
         typed_ids = [goal["id"] for goal in typed_goals]
-        for task in Task.objects.filter(tenant=tenant, parent_goal_id__in=typed_ids).order_by("created_at"):
+        for task in tasks.filter(parent_goal_id__in=typed_ids).order_by("created_at"):
             tasks_by_goal.setdefault(task.parent_goal_id, []).append(
                 {
                     "id": str(task.id),

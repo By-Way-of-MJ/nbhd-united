@@ -13,9 +13,14 @@ from __future__ import annotations
 
 import logging
 
+from django.db import transaction
 from django.utils import timezone
 
+from apps.router.chat_gates import _tenant_allowed
+
 from . import access
+from .mission_actions import MissionAction as A
+from .project_flags import projects_v2_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +40,6 @@ def run_weekly_mission_digest(now=None) -> dict:
     """One message per person per week covering all their (legacy) missions,
     written to them ("You: …"). People on Projects v2 get none: their projects
     have their own pushes, and "showed up N days" means nothing for a project."""
-    from .project_flags import projects_v2_enabled
-
     now = now or timezone.now()
     window = iso_week(now)
     sent = skipped = 0
@@ -56,7 +59,7 @@ def run_weekly_mission_digest(now=None) -> dict:
         missions = [
             m.shared_goal
             for m in rows
-            if access.mission_memberships()
+            if access.authorize_mission(tenant, A.LINKED, {})
             .filter(id=m.id)
             .exclude(last_digest_window=window)
             .update(last_digest_window=window)
@@ -67,20 +70,46 @@ def run_weekly_mission_digest(now=None) -> dict:
             skipped += 1
             continue
         try:
-            _deliver_digest(tenant, missions)
+            _deliver_digest(tenant, missions, now=now)
             sent += 1
         except Exception:  # noqa: BLE001 — one member's failure must not stop the fan-out
             logger.warning("mission digest delivery failed for member %s", str(tenant.id)[:8], exc_info=True)
     return {"window": window, "sent": sent, "skipped_projects_v2": skipped}
 
 
-def _deliver_digest(tenant, missions) -> None:
+@transaction.atomic
+def _digest_section(tenant, mission, now) -> str:
+    """Hide other protected members before their identities become optional handles."""
     from . import projection
     from .services import _handle_for
 
-    me = _handle_for(tenant.id)
-    text = "\n\n".join(_render_digest(projection.build_mission_status(m), me) for m in missions)
-    _deliver_text(tenant, text)
+    # Join and leave take the same lock. A new protected member must not
+    # appear between computing the exclusions and reading the projection.
+    mission = access.get_mission(mission.pk, lock=True, memberships=access.authorize_mission(tenant, A.LINKED, {}))
+    if mission is None:
+        return ""
+    roster = (
+        access.mission_memberships()
+        .filter(shared_goal=mission, status="active")
+        .exclude(tenant_id=tenant.id)
+        .select_related("tenant")
+        .only("tenant__id")
+    )
+    hidden_member_ids = {
+        row.pk
+        for row in roster
+        if projects_v2_enabled(row.tenant) or _tenant_allowed(row.tenant, "PROJECT_QUIET_PUSH_TENANT_IDS")
+    }
+    status = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=hidden_member_ids, now=now)
+    return _render_digest(status, _handle_for(tenant.id))
+
+
+def _deliver_digest(tenant, missions, *, now=None) -> None:
+    now = now or timezone.now()
+    sections = (_digest_section(tenant, mission, now) for mission in missions)
+    text = "\n\n".join(section for section in sections if section)
+    if text:
+        _deliver_text(tenant, text)
 
 
 def _render_digest(status: dict, me: str | None = None) -> str:

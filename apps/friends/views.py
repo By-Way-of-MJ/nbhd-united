@@ -19,6 +19,7 @@ from rest_framework.views import APIView
 from apps.tenants.rls import RLSRequestTransactionMixin
 
 from . import access, circles, services
+from .mission_actions import MissionAction as A
 from .serializers import InviteCreateSerializer, NeighborProfileSerializer, WaveCreateSerializer
 from .throttling import AdoptDayThrottle, MessageSendHourThrottle, WaveSendDayThrottle
 
@@ -145,12 +146,9 @@ class PhotoView(FriendsView):
     def get(self, request, profile_id):
         from django.http import HttpResponse
 
-        from . import access
-        from .models import NeighborProfile
-
         tenant = self.get_tenant(request)
-        profile = NeighborProfile.objects.filter(id=profile_id).first()
-        row = access.photo_bytes(profile_id) if profile and access.can_view_photo(tenant, profile) else None
+        profile = access.authorize_mission(tenant, A.PROFILE_PHOTO, {"profile_id": profile_id})
+        row = access.photo_bytes(profile.id)
         if not row:
             raise NotFound("No photo.")
         image, content_type = row

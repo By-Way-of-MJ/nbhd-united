@@ -19,6 +19,7 @@ from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from . import access
+from .mission_actions import MissionAction as A
 from .models import (
     AbsorbedItem,
     Circle,
@@ -301,15 +302,8 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
     if target_kind == "project_note":
         from .project_services import _uuid
 
-        note = access.project_note_report_target(tenant, _uuid(target_id))
-        if note is None:
-            raise NotFound("No such project note.")
-        goal, member = access.lock_project(tenant, note.shared_goal_id, allow_finished=True)
-        note = access.project_notes_all(goal).filter(id=note.id).first()
-        if note is None:
-            raise NotFound("No such project note.")
-        if note.author_id == member.id:
-            raise PermissionDenied("You cannot report your own note.")
+        grant = access.authorize_mission(tenant, A.REPORT, {"note_id": _uuid(target_id), "user_id": user.id})
+        note = access.project_notes_all(grant.goal).only("id").get(pk=grant.target)
         report, _created = ContentReport.objects.get_or_create(
             reporter_tenant=tenant,
             project_note=note,
@@ -329,8 +323,8 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
     elif target_kind == "profile_photo":
         # target_id = the person's profile id (from their photo URL). Only a photo
         # the reporter can actually see can be reported; the report hides it at once.
-        profile = NeighborProfile.objects.filter(id=_uuid_or_none(target_id)).first()
-        if profile is None or profile.tenant_id == tenant.id or not access.can_view_photo(tenant, profile):
+        profile = access.authorize_mission(tenant, A.PROFILE_PHOTO, {"profile_id": _uuid_or_none(target_id)})
+        if profile.tenant_id == tenant.id:
             raise NotFound("No such photo.")
         report.photo_profile = profile
     report.save()

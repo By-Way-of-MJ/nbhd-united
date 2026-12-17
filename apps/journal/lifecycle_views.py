@@ -18,10 +18,14 @@ from __future__ import annotations
 
 import logging
 
+from django.db import transaction
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 
 from .document_views import _get_tenant
 
@@ -192,21 +196,23 @@ class TaskDetailView(APIView):
 
     def get(self, request, task_id):
         from .lifecycle_serializers import TaskSerializer
-        from .models import Task
 
         tenant = _get_tenant(request.user)
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
+        task = mission_access.authorize_mission(
+            tenant, MissionAction.TASK, {"task_id": task_id, "user_id": request.user.id}
+        ).first()
         if task is None:
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
         return Response(TaskSerializer(task, context=_owner_ctx(tenant, [task])).data)
 
     def patch(self, request, task_id):
         from .lifecycle_serializers import TaskSerializer
-        from .models import Task
 
         tenant = _get_tenant(request.user)
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
-        if task is None:
+        tasks = mission_access.authorize_mission(
+            tenant, MissionAction.EDIT_TASK, {"task_id": task_id, "user_id": request.user.id}
+        )
+        if not tasks.exists():
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
 
         authored_data, receipts = _author_owner_input(
@@ -214,22 +220,19 @@ class TaskDetailView(APIView):
             request.data,
             seam="journal.owner.task.patch",
             model_label="journal.Task",
-            receipts=task.pii_receipts,
         )
-        serializer = TaskSerializer(
-            task,
-            data=authored_data,
-            partial=True,
-            context={"tenant": tenant},
-        )
-        serializer.is_valid(raise_exception=True)
-        serializer.save(pii_receipts=receipts)
+        # Like runtime PATCH, author outside the lock, then validate and save
+        # the current row. A concurrent project adoption may have linked it.
+        with transaction.atomic():
+            task = tasks.select_for_update().first()
+            if task is None:
+                return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
+            serializer = TaskSerializer(task, data=authored_data, partial=True, context={"tenant": tenant})
+            serializer.is_valid(raise_exception=True)
+            serializer.save(pii_receipts={**(task.pii_receipts or {}), **receipts})
         return Response(TaskSerializer(task, context=_owner_ctx(tenant, [task])).data)
 
     def delete(self, request, task_id):
-        from django.db import transaction
-
-        from apps.friends import access
         from apps.friends import services as friends_services
         from apps.friends.access import backstop_service_context
         from apps.integrations.runtime_views import _task_descendant_ids, _task_pending_action_count
@@ -238,7 +241,13 @@ class TaskDetailView(APIView):
 
         tenant = _get_tenant(request.user)
         with transaction.atomic():
-            task = Task.objects.select_for_update().filter(tenant=tenant, id=task_id).first()
+            task = (
+                mission_access.authorize_mission(
+                    tenant, MissionAction.DELETE_TASK, {"task_id": task_id, "user_id": request.user.id}
+                )
+                .select_for_update()
+                .first()
+            )
             if task is None:
                 return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -258,7 +267,7 @@ class TaskDetailView(APIView):
             # promoted to top level by the UPDATE below must never become the
             # twin that inherits the step.
             with backstop_service_context():
-                assignment = access.assignment_for_task(task)
+                assignment = mission_access.authorize_mission(tenant, MissionAction.DELETE_TASK, {"linked_task": task})
                 # Only hand the step to a private twin when the step is YOURS and
                 # both sides are still live. A friend's step (a separate copy was
                 # minted for it) and a done/skipped/in-review step or to-do must
@@ -272,7 +281,6 @@ class TaskDetailView(APIView):
                     # Every other assignment writer takes the project lock first.
                     # The Task row lock above already precedes it, matching the
                     # documented Task → project order.
-                    access.lock_project(tenant, assignment.step.shared_goal_id, allow_finished=True)
                     twin = friends_services._adopt_open_todo(
                         tenant,
                         task.title,
@@ -311,12 +319,18 @@ class TaskCompleteView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, task_id):
         from .lifecycle_serializers import TaskSerializer
-        from .models import Task
 
         tenant = _get_tenant(request.user)
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
+        task = (
+            mission_access.authorize_mission(
+                tenant, MissionAction.COMPLETE_TASK, {"task_id": task_id, "user_id": request.user.id}
+            )
+            .select_for_update()
+            .first()
+        )
         if task is None:
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -329,12 +343,19 @@ class TaskReopenView(APIView):
 
     permission_classes = [IsAuthenticated]
 
+    @transaction.atomic
     def post(self, request, task_id):
         from .lifecycle_serializers import TaskSerializer
         from .models import Task
 
         tenant = _get_tenant(request.user)
-        task = Task.objects.filter(tenant=tenant, id=task_id).first()
+        task = (
+            mission_access.authorize_mission(
+                tenant, MissionAction.REOPEN_TASK, {"task_id": task_id, "user_id": request.user.id}
+            )
+            .select_for_update()
+            .first()
+        )
         if task is None:
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -439,10 +460,9 @@ class TaskListCreateView(APIView):
 
     def get(self, request):
         from .lifecycle_serializers import TaskSerializer
-        from .models import Task
 
         tenant = _get_tenant(request.user)
-        qs = Task.objects.filter(tenant=tenant)
+        qs = mission_access.authorize_mission(tenant, MissionAction.TASKS, {"user_id": request.user.id})
         params = request.query_params
         for field in ("status", "pillar"):
             value = params.get(field)
@@ -473,6 +493,7 @@ class TaskListCreateView(APIView):
         from .lifecycle_serializers import TaskSerializer
 
         tenant = _get_tenant(request.user)
+        tenant = mission_access.authorize_mission(tenant, MissionAction.NEW_TASK, {"user_id": request.user.id})
         authored_data, receipts = _author_owner_input(
             tenant,
             request.data,

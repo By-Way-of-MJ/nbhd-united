@@ -28,6 +28,7 @@ from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.models import Tenant
 
 from . import access, services
+from .mission_actions import MissionAction as A
 from .models import (
     AbsorbedItem,
     CircleMembership,
@@ -138,17 +139,13 @@ def render_missions(tenant: Tenant) -> str:
 
         if _projects_enabled(tenant):
             return ""  # the Projects v2 section replaces this one
-        memberships = list(
-            access.mission_memberships()
-            .filter(tenant=tenant, status="active", shared_goal__status="active")
-            .select_related("shared_goal")[:3]
-        )
+        memberships = list(access.authorize_mission(tenant, A.LINKED, {})[:3])
         if not memberships:
             return ""
         lines: list[str] = []
         for membership in memberships:
             goal = membership.shared_goal
-            pct = projection.build_mission_status(goal)["overall_pct"]
+            pct = projection.build_mission_status(goal, viewer=tenant, hidden_member_ids=set())["overall_pct"]
             commit = f"you: {membership.commitment}" if membership.commitment else "you: showing up"
             # Never the title: any member can rename a mission, and USER.md is trusted.
             if str(goal.created_by_id) == str(tenant.id):
@@ -185,7 +182,7 @@ def render_projects(tenant: Tenant) -> str:
         from . import project_services
 
         with access.backstop_service_context():
-            memberships = list(access.my_active_project_memberships(tenant)[:3])
+            memberships = list(access.authorize_mission(tenant, A.LINKED, {})[:3])
             if not memberships:
                 return ""
             # Only name the tool when this tenant's image actually ships it.
