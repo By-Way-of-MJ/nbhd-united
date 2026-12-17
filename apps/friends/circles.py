@@ -238,6 +238,7 @@ def _depart(circle, tenant, membership, *, purge, new_status):
 def leave_circle(tenant, circle_id, *, purge=True) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
     Circle.objects.select_for_update().get(id=circle.id)
+    membership = CircleMembership.objects.get(id=membership.id)  # re-read under the lock
     # The last host leaving hands the circle to whoever joined first (same rule as missions).
     if membership.role == "admin" and not (
         CircleMembership.objects.filter(circle=circle, status="active", role="admin").exclude(tenant=tenant).exists()
