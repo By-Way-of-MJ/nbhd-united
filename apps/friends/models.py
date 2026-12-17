@@ -437,7 +437,9 @@ class FriendThread(models.Model):
     friendship = models.ForeignKey(Friendship, on_delete=models.CASCADE, null=True, blank=True, related_name="thread")
     circle = models.ForeignKey("Circle", on_delete=models.CASCADE, null=True, blank=True, related_name="threads")
     title = models.CharField(max_length=160, blank=True)
-    created_by = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="threads_started")
+    created_by = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="threads_started"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     last_message_at = models.DateTimeField(null=True, blank=True, db_index=True)
 

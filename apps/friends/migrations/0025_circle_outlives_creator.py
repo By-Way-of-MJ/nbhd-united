@@ -17,11 +17,17 @@ def heal_hostless_circles(apps, schema_editor) -> int:
         .values_list("circle_id", flat=True)
         .distinct()
     )
+    Circle = apps.get_model("friends", "Circle")
     promoted = 0
     for circle_id in list(hostless_ids):
-        heir = CircleMembership.objects.filter(circle_id=circle_id, status="active").order_by("joined_at", "id").first()
+        # Decide under the circle lock: old code may still be serving during the rollout.
+        Circle.objects.select_for_update().filter(id=circle_id).first()
+        active = CircleMembership.objects.filter(circle_id=circle_id, status="active")
+        if active.filter(role="admin").exists():
+            continue
+        heir = active.order_by("joined_at", "id").first()
         if heir is not None:
-            promoted += CircleMembership.objects.filter(id=heir.id).update(role="admin")
+            promoted += CircleMembership.objects.filter(id=heir.id, status="active").update(role="admin")
     return promoted
 
 
@@ -40,6 +46,17 @@ class Migration(migrations.Migration):
                 null=True,
                 on_delete=django.db.models.deletion.SET_NULL,
                 related_name="circles_created",
+                to="tenants.tenant",
+            ),
+        ),
+        migrations.AlterField(
+            model_name="friendthread",
+            name="created_by",
+            field=models.ForeignKey(
+                blank=True,
+                null=True,
+                on_delete=django.db.models.deletion.SET_NULL,
+                related_name="threads_started",
                 to="tenants.tenant",
             ),
         ),
