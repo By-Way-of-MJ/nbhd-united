@@ -98,9 +98,23 @@ def _add_active_member(circle, tenant, user, role="member"):
     if not created and membership.status != "active":
         membership.status = "active"
         membership.left_at = None
-        membership.save(update_fields=["status", "left_at"])
+        membership.role = role
+        membership.save(update_fields=["status", "left_at", "role"])
     _sync_circle_thread_membership(circle, tenant, user, active=True)
     return membership
+
+
+def _ensure_circle_host(circle) -> None:
+    """A circle with active members always has a host: if none is active, the
+    earliest-joined active member becomes host (same rule as missions).
+    Caller must hold the circle row lock."""
+    active = CircleMembership.objects.filter(circle=circle, status="active")
+    if active.filter(role="admin").exists():
+        return
+    heir = active.order_by("joined_at", "id").first()
+    if heir is not None:
+        heir.role = "admin"
+        heir.save(update_fields=["role"])
 
 
 @transaction.atomic
@@ -188,8 +202,10 @@ def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict
     # creator (the inviter) — you can't reach into a circle of strangers.
     if not access.are_neighbors(tenant, circle.created_by_id):
         raise PermissionDenied("You can only join a circle through a neighbor you're connected with.")
+    circle = Circle.objects.select_for_update().get(id=circle.id)
     _assert_circle_has_room(circle, tenant)
     _add_active_member(circle, tenant, user, role="member")
+    _ensure_circle_host(circle)
     if agent_absorb_enabled is not None:
         FriendThreadMembership.objects.filter(thread=_circle_thread(circle), tenant=tenant).update(
             agent_absorb_enabled=agent_absorb_enabled
@@ -197,6 +213,7 @@ def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict
     return {"circle_id": str(circle.id), "status": "active"}
 
 
+@transaction.atomic
 def add_circle_member(tenant, user, circle_id, handle) -> dict:
     """A member waves a neighbor into the circle — the target must be an accepted
     neighbor of the adder (built on edges)."""
@@ -211,8 +228,10 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
         raise NotFound("No neighbor with that handle.")
     if not access.are_neighbors(tenant, profile.tenant_id):
         raise PermissionDenied("You can only add a neighbor you're connected with.")
+    circle = Circle.objects.select_for_update().get(id=circle.id)
     _assert_circle_has_room(circle, profile.tenant)
     _add_active_member(circle, profile.tenant, profile.tenant.user, role="member")
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "added": profile.handle}
 
 
@@ -234,16 +253,26 @@ def _depart(circle, tenant, membership, *, purge, new_status):
         )
 
 
+@transaction.atomic
 def leave_circle(tenant, circle_id, *, purge=True) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
+    Circle.objects.select_for_update().get(id=circle.id)
+    membership = CircleMembership.objects.get(id=membership.id)  # re-read under the lock
+    if membership.status != "active":
+        raise NotFound("No such circle.")
     _depart(circle, tenant, membership, purge=purge, new_status="left")
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "status": "left", "purged": bool(purge)}
 
 
+@transaction.atomic
 def remove_circle_member(tenant, circle_id, handle) -> dict:
     """Admin removes a member by @handle. Same as leave with a default purge of
     the removed member's circle-scoped absorbed items."""
     circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle = Circle.objects.select_for_update().get(id=circle.id)
+    if not CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active", role="admin").exists():
+        raise PermissionDenied("Only a circle admin can do that.")
     profile = NeighborProfile.objects.filter(handle=(handle or "").strip().lower()).first()
     if profile is None:
         raise NotFound("No such member.")
@@ -258,6 +287,7 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
     if target is None:
         raise NotFound("No such member.")
     _depart(circle, target.tenant, target, purge=True, new_status="removed")  # removal defaults to purge
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "removed": profile.handle}
 
 
