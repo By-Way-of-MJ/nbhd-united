@@ -851,6 +851,25 @@ def _do_hard_delete(user) -> None:
                 "Could not preserve Apple revocation grant during deletion — continuing",
                 exc_info=True,
             )
+        tenant_row = getattr(locked_user, "tenant", None)
+        if tenant_row is not None:
+            circle_count = None
+            try:
+                # Hand circle hosting on before the cascade removes this person's rows.
+                with transaction.atomic():
+                    from apps.friends.circles import release_tenant_from_circles
+                    from apps.friends.models import CircleMembership
+
+                    circle_count = CircleMembership.objects.filter(tenant=tenant_row, status="active").count()
+                    release_tenant_from_circles(tenant_row)
+            except Exception as exc:
+                # A circle hand-off must never block the user's account deletion.
+                # Log the error class and a count only: never the exception message or a traceback.
+                _log.warning(
+                    "Could not release circles during deletion — continuing (error=%s circles=%s)",
+                    type(exc).__name__,
+                    circle_count,
+                )
         locked_user.delete()
     # This log is intentionally after the atomic block: it records committed
     # account deletion, never an operation that could still roll back.

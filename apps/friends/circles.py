@@ -312,6 +312,24 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
     return {"circle_id": str(circle.id), "removed": profile.handle}
 
 
+def release_tenant_from_circles(tenant) -> None:
+    """Account deletion: leave every circle the normal way (under each circle's
+    lock) so hosting passes on before the membership rows are deleted.
+    Must run inside the caller's transaction."""
+    circle_ids = list(
+        CircleMembership.objects.filter(tenant=tenant, status="active")
+        .order_by("circle_id")
+        .values_list("circle_id", flat=True)
+    )
+    for circle_id in circle_ids:
+        circle = Circle.objects.select_for_update().get(id=circle_id)
+        membership = CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").first()
+        if membership is None:
+            continue
+        _depart(circle, tenant, membership, purge=True, new_status="left")
+        _ensure_circle_host(circle)
+
+
 @transaction.atomic
 def regenerate_invite_code(tenant, circle_id) -> dict:
     circle, _membership = _assert_circle_admin(tenant, circle_id)
