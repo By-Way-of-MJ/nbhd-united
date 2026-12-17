@@ -4,22 +4,19 @@ Design docs: `docs/missions/` (00 directive, 01 discovery, 01b decisions, 02 pro
 PM doc: https://claude.ai/artifact/QcL3SAeA56pFyrKkBEWFNc · mockup v2.4: https://claude.ai/artifact/YTHzwpCgMZZDyk1eTVxukg
 Before/after proof page: https://claude.ai/artifact/4R8aM48Sj289sfKuSQg3oR (shots in `~/Projects/Marketing/proof/2026-12-17/nbhd-united-1898-*`)
 
-## State, 2026-12-17 ~17:40 JST (handoff, MJ away)
+## State, 2026-12-17 evening: LIVE
 
-- **MERGED:** PR #1898 = 0a + 0b + 0c + 0d + 1a + 1b combined. MJ typed "merge" and said yes to migration 0024. Merge commit `d6fb665a` is on main.
-  - #1887–#1891 show as merged (their commits are in main). #1892 was closed with a note.
-- **NOT DEPLOYED.** The push-to-main CI run 50001777413 failed `backend-test` on one test, so deploy-backend was skipped.
-  - Prod is still on `66e1cdc6` (revision nbhd-django-westus2--0001603).
-  - Migration 0024 has NOT run in prod.
-- **The failing test:** `apps/router/test_panels.py::PanelPersistenceTests::test_cron_fences_strip_before_markers_and_transport_on_every_channel`, on the telegram, enabled=True, block() subtest. It got `[]` panels but expected PANELS.
-  - It's unrelated to Missions. It passed on the PR run of the same tree, and it passes alone locally (3/3).
-  - It has never failed before in recent CI history.
-  - Suspected root cause (NOT yet reproduced): the test picks "the row just written" with `ProactiveOutbound.objects.filter(tenant=...).latest("created_at")`.
-  - `created_at` is `auto_now_add`, so it uses the wall clock. If the clock in the CI Docker VM steps backwards between two posts, `latest()` returns the previous subtest's row, whose panels are `[]`.
-  - Fix idea: pick the new row by id (ids before vs after the post), not by clock order. That's a test-only change and needs reviewer sign-off.
-  - Local repeat runs on new main (`../shots-main` @ d6fb665a): the test alone failed 0 of 25 times, and the whole `apps.router` suite (2248 tests) passed. So it is NOT reproduced locally; it only showed up in CI's full parallel run.
-  - Rule: no fix without repro. Show the mechanism first, e.g. a decreasing `timezone.now` makes it fail.
-- **Waiting on MJ:** either (a) approve the flaky-test fix PR, then merging it deploys, or (b) re-run the failed job once to deploy now and fix the test after. Opus recommends (a). Global rule: a flaky test is fixed at the root, not re-run.
+- #1898 (0a–0d + 1a + 1b) is LIVE. Deployed with the merge of #1901 (commit 11443705), on MJ's "1. merge".
+  - Azure revision: nbhd-django-westus2--0001604. Healthy, 100% traffic. projects-5b verified it.
+- Migration friends.0024 applied. The log line reads "Applying friends.0024_retire_closed_step_preps... OK". No data was read.
+- #1901 fixed the flaky test at its root. `test_panels` used to pick "the row just written" by `latest("created_at")`. When the clock steps backwards in the CI VM, that picks an older row.
+  - It now picks the row by id, and `.get()` asserts exactly one row was written.
+  - Proof: under a backwards clock, 10 failures before the fix and 0 after.
+- Proof shots are in `Marketing/proof/2026-12-17/`:
+  - `nbhd-united-1898-*-ios-*`: local before/after on fake accounts;
+  - `nbhd-united-1898-after-web-1/2`: prod public pages.
+- Ticket #1902 (low): prod serves DRF's browsable HTML API. Fix: JSON renderer only in prod.
+- Laptop cleanup is done: worktrees 0a–0d, 1a, 1b, flaky-panels and shots-main; the nbhd_shots DB; the integ clone.
 
 ## After deploy (needs MJ's OK for any prod check)
 
