@@ -256,3 +256,49 @@ class CircleRolesRaceTest(TransactionTestCase):
         oak_membership = CircleMembership.objects.get(circle=self.circle, tenant=oak)
         self.assertEqual(oak_membership.status, "active")
         self.assertEqual(oak_membership.role, "member")
+
+    def test_old_invite_code_is_refused_when_the_code_is_regenerated_during_the_wait(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
+        oak = _tenant("oak")
+        _accepted(self.cedar, oak)
+        old = self.circle.invite_code
+        errors = self._run_while_locked(
+            lambda: Circle.objects.filter(id=self.circle.id).update(invite_code="regenerated-during-wait"),
+            lambda: circles.join_circle(oak, oak.user, old),
+        )
+        self.assertEqual(errors, ["NotFound"])
+        self.assertFalse(
+            CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists(),
+        )
+
+    def test_add_is_refused_when_the_friendship_ends_during_the_wait(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
+        oak = _tenant("oak")
+        NeighborProfile.objects.create(tenant=oak, handle="oak", display_name="Oak")
+        _accepted(self.birch, oak)
+        errors = self._run_while_locked(
+            lambda: Friendship.objects.filter(requester=self.birch, addressee=oak).delete(),
+            lambda: circles.add_circle_member(self.birch, self.birch.user, self.circle.id, "oak"),
+        )
+        self.assertEqual(errors, ["PermissionDenied"])
+        self.assertFalse(
+            CircleMembership.objects.filter(circle=self.circle, tenant=oak, status="active").exists(),
+        )
+
+    def test_join_is_refused_when_the_host_is_demoted_during_the_wait(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
+        oak = _tenant("oak")
+        _accepted(self.cedar, oak)
+
+        def holder_write():
+            CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="member")
+            CircleMembership.objects.filter(circle=self.circle, tenant=self.birch).update(role="admin")
+
+        errors = self._run_while_locked(
+            holder_write,
+            lambda: circles.join_circle(oak, oak.user, self.circle.invite_code),
+        )
+        self.assertEqual(errors, ["PermissionDenied"])
+        self.assertFalse(
+            CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists(),
+        )
