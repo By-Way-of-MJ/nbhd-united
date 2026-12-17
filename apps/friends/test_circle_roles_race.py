@@ -8,11 +8,12 @@ from datetime import UTC, datetime
 
 from django.db import connection, transaction
 from django.test import TransactionTestCase
+from rest_framework.exceptions import NotFound
 
 from apps.tenants.models import Tenant, User
 
 from . import circles
-from .models import Circle, CircleMembership, Friendship
+from .models import Circle, CircleMembership, Friendship, NeighborProfile
 
 
 def _tenant(username):
@@ -105,4 +106,90 @@ class CircleRolesRaceTest(TransactionTestCase):
         self.assertEqual(
             CircleMembership.objects.get(circle=self.circle, tenant=self.cedar).status,
             "left",
+        )
+
+    def _run_while_locked(self, holder_write, action):
+        locked = threading.Event()
+        go = threading.Event()
+        errors = []
+
+        def holder():
+            try:
+                with transaction.atomic():
+                    Circle.objects.select_for_update().get(id=self.circle.id)
+                    locked.set()
+                    if not go.wait(timeout=10):
+                        errors.append("holder: go never set")
+                        return
+                    holder_write()
+            except Exception as exc:  # noqa: BLE001  (test plumbing only)
+                errors.append(type(exc).__name__)
+            finally:
+                connection.close()
+
+        def actor():
+            try:
+                if not locked.wait(timeout=10):
+                    errors.append("actor: lock never taken")
+                    return
+                action()
+            except NotFound:
+                errors.append("NotFound")
+            except Exception as exc:  # noqa: BLE001  (test plumbing only)
+                errors.append(type(exc).__name__)
+            finally:
+                connection.close()
+
+        holder_thread = threading.Thread(target=holder)
+        actor_thread = threading.Thread(target=actor)
+        holder_thread.start()
+        actor_thread.start()
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock' "
+                    "AND pid <> pg_backend_pid()"
+                )
+                blocked = cursor.fetchone()[0]
+            if blocked >= 1:
+                break
+            time.sleep(0.05)
+        else:
+            go.set()
+            holder_thread.join(timeout=15)
+            actor_thread.join(timeout=15)
+            self.fail("action never blocked on the circle lock")
+
+        go.set()
+        holder_thread.join(timeout=15)
+        actor_thread.join(timeout=15)
+        self.assertFalse(holder_thread.is_alive())
+        self.assertFalse(actor_thread.is_alive())
+        return errors
+
+    def test_removal_waits_for_the_circle_lock(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
+        NeighborProfile.objects.create(tenant=self.birch, handle="birch", display_name="Birch")
+        errors = self._run_while_locked(
+            lambda: None,
+            lambda: circles.remove_circle_member(self.cedar, self.circle.id, "birch"),
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            CircleMembership.objects.get(circle=self.circle, tenant=self.birch).status,
+            "removed",
+        )
+
+    def test_leave_does_not_overwrite_a_removal_that_landed_first(self):
+        errors = self._run_while_locked(
+            lambda: CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(status="removed"),
+            lambda: circles.leave_circle(self.cedar, self.circle.id),
+        )
+        self.assertEqual(errors, ["NotFound"])
+        self.assertEqual(
+            CircleMembership.objects.get(circle=self.circle, tenant=self.cedar).status,
+            "removed",
         )

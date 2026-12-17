@@ -98,3 +98,12 @@ class CircleRolesTest(TestCase):
         maple = self._membership(self.maple, solo)
         self.assertEqual(maple.status, "left")
         self.assertEqual(CircleMembership.objects.filter(circle=solo, status="active").count(), 0)
+
+    def test_join_heals_a_circle_with_no_host(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.maple).update(status="left", role="admin")
+        oak = _tenant("oak")
+        _accepted(self.maple, oak)
+        circles.join_circle(oak, oak.user, self.circle.invite_code)
+        self.assertEqual(self._membership(self.cedar).role, "admin")
+        self.assertEqual(self._membership(self.birch).role, "member")
+        self.assertEqual(self._membership(oak).role, "member")
