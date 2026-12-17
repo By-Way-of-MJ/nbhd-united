@@ -582,6 +582,7 @@ def snapshot(models):
     CHAT_SURFACES_TENANT_IDS="*",
     CHAT_SHAPE_TENANT_IDS="*",
     CHAT_SHAPE_PANELS="project",
+    OPENROUTER_API_KEY="test-only",
     CHAT_PANELS_TOOL_TENANT_IDS="*",
     CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "mission-matrix"}},
 )
