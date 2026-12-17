@@ -103,7 +103,7 @@ class CircleRolesTest(TestCase):
     def test_join_heals_a_circle_with_no_host(self):
         CircleMembership.objects.filter(circle=self.circle, tenant=self.maple).update(status="left", role="admin")
         oak = _tenant("oak")
-        _accepted(self.maple, oak)
+        _accepted(self.cedar, oak)
         circles.join_circle(oak, oak.user, self.circle.invite_code)
         self.assertEqual(self._membership(self.cedar).role, "admin")
         self.assertEqual(self._membership(self.birch).role, "member")
@@ -134,6 +134,26 @@ class CircleRolesTest(TestCase):
         circles.leave_circle(self.maple, self.circle.id)
         oak = _tenant("oak")
         _accepted(self.maple, oak)
+        with self.assertRaises(PermissionDenied):
+            circles.join_circle(oak, oak.user, self.circle.invite_code)
+        self.assertFalse(CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists())
+
+    def test_friend_of_a_member_can_join_a_circle_with_no_host(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.maple).update(status="left")
+        oak = _tenant("oak")
+        _accepted(self.birch, oak)
+        try:
+            circles.join_circle(oak, oak.user, self.circle.invite_code)
+        except PermissionDenied:
+            self.fail("a friend of a member could not join a circle with no host")
+        oak_membership = self._membership(oak)
+        self.assertEqual(oak_membership.role, "member")
+        self.assertEqual(oak_membership.status, "active")
+        self.assertEqual(self._membership(self.cedar).role, "admin")
+
+    def test_stranger_cannot_join_a_circle_with_no_host(self):
+        CircleMembership.objects.filter(circle=self.circle, tenant=self.maple).update(status="left")
+        oak = _tenant("oak")
         with self.assertRaises(PermissionDenied):
             circles.join_circle(oak, oak.user, self.circle.invite_code)
         self.assertFalse(CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists())
