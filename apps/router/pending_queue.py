@@ -61,6 +61,7 @@ from apps.billing.services import (
 from apps.common.eval_sink import blocks_real_transport_for_identifier, suppresses_real_transport
 from apps.orchestrator.gateway_url import gateway_base_url
 from apps.pii.authoring import placeholder_redactions
+from apps.router.chat_safety import Verdict
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage, RuntimeWriteActivity
 from apps.router.reply_text import clamp_reply_text
 from apps.router.side_lane import LeaseLost, save_owned_row
@@ -298,6 +299,11 @@ def _prepare_pending_transcript(
     include_assistant: bool,
 ) -> _PreparedPendingTranscript | None:
     """Confirm and encrypt a queue turn before its durable write transaction."""
+    # A blocked inbound turn was refused before the model, so its text must
+    # never enter the recall ledger, regardless of which terminal branch the
+    # caller takes.
+    if outcome.reason == "moderation_blocked":
+        return None
     if not getattr(tenant, "recall_capture_enabled", False) or not batch or batch[0].payload.get("side_handoff"):
         return None
 
@@ -1362,7 +1368,9 @@ def _terminalize_failed_queue_rows(
         from apps.router.side_lane import store_handoff_reply
 
         for row in terminalized_rows:
-            if row.payload.get("side_handoff"):
+            # A moderation-blocked side handoff already got its refusal from
+            # _drain_ios_batch; the retry notice would be a second, wrong one.
+            if row.payload.get("side_handoff") and error != "moderation_blocked":
                 store_handoff_reply(
                     locked_tenant,
                     [row],
@@ -1930,11 +1938,18 @@ def drain_pending_messages_for_tenant_task(
                 )
             failed = batch_size
         else:
-            transcript_capture = _prepare_pending_transcript(
-                tenant,
-                batch,
-                outcome,
-                include_assistant=False,
+            # A moderation-blocked turn was refused before the model, so its
+            # text must never enter the recall ledger. Other terminal failures
+            # still capture the user turn.
+            transcript_capture = (
+                None
+                if outcome.reason == "moderation_blocked"
+                else _prepare_pending_transcript(
+                    tenant,
+                    batch,
+                    outcome,
+                    include_assistant=False,
+                )
             )
             _, terminalized_rows, _ = _terminalize_failed_queue_rows(
                 tenant=tenant,
@@ -2959,6 +2974,73 @@ def _drain_ios_batch(
         _clear_ios_waking("ios", batch)
 
     thread_id = batch[0].channel_user_id
+
+    # Inbound moderation runs at the last control-plane seam before the batch
+    # becomes container-bound, outside any transaction: a moderation call must
+    # never hold a row lock. Crisis is recorded on the offending row's payload
+    # and the turn still delivers (this run only records it). An enforced block
+    # terminates the whole batch without a container POST: every row flips to
+    # READY, the representative (last) row carries the localized refusal, and
+    # the blocked rows are marked so recaps/digests never replay their text.
+    from apps.router.chat_safety import inbound_batch_verdicts, safety_text
+    from apps.router.crisis_resources import post_crisis_help
+    from apps.router.push_views import notify_app_reply_ready
+
+    verdicts = inbound_batch_verdicts(batch, channel="ios")
+    for row, verdict in zip(batch, verdicts):
+        payload = {**(row.payload or {})}
+        changed = False
+        if verdict.crisis() and not payload.get("safety_crisis"):
+            payload["safety_crisis"] = True
+            changed = True
+        # Store the verdict once so a RETRY reuses it instead of re-running the
+        # network guard (and double-counting its shadow telemetry).
+        if verdict.ran and "safety_verdict" not in payload:
+            payload["safety_verdict"] = {
+                "flagged": sorted(verdict.flagged),
+                "crisis": verdict.crisis(),
+            }
+            changed = True
+        if changed:
+            row.payload = payload
+            save_owned_row(row, update_fields=["payload"])
+
+    try:
+        post_crisis_help(tenant, batch)
+    except Exception as exc:  # help must never break the turn
+        logger.error("chat_safety_crisis_help_failed error=%s", type(exc).__name__)
+
+    blocked_flags = [verdict.blocks_inbound() for verdict in verdicts]
+    if any(blocked_flags):
+        client_ids = _ios_client_msg_ids(batch)
+        rep_id = client_ids[-1] if client_ids else None
+        refusal = safety_text("message_blocked", getattr(getattr(tenant, "user", None), "language", None))
+        blocked_ids = {
+            (row.payload or {}).get("client_msg_id") for row, is_blocked in zip(batch, blocked_flags) if is_blocked
+        }
+        now = timezone.now()
+        with transaction.atomic():
+            if getattr(batch[0], "lease_token", None):
+                from apps.router.side_lane import lock_owned_batch
+
+                lock_owned_batch(tenant, batch)
+            for client_id in client_ids:
+                AppChatMessage.objects.filter(tenant=tenant, client_msg_id=client_id).update(
+                    status=AppChatMessage.Status.READY,
+                    replied_at=now,
+                    partial_text="",
+                    moderation_blocked=client_id in blocked_ids,
+                    reply_text=refusal if client_id == rep_id else "",
+                )
+        if rep_id:
+            _dispatch_push(notify_app_reply_ready, tenant, [rep_id], refusal)
+        return DrainOutcome(
+            Disposition.TERMINAL,
+            DeliveryState.FAILED,
+            gateway_responded=False,
+            reason="moderation_blocked",
+        )
+
     content, user_param, user_tz = _build_batch_chat_content(batch, thread_id, channel="ios", tenant=tenant)
 
     # Bridge proactive-message continuity into the iOS turn. Unlike the
@@ -3110,10 +3192,11 @@ def _drain_ios_batch(
     ai_text = _extract_ai_response(result)
     from apps.router.side_lane import store_handoff_reply
 
+    reply_verdicts: list = []
     if (batch[0].payload or {}).get("side_handoff"):
         reply_write_ms = store_handoff_reply(tenant, batch, ai_text)
     else:
-        reply_write_ms = _store_ios_turn_reply(tenant, batch, ai_text)
+        reply_write_ms = _store_ios_turn_reply(tenant, batch, ai_text, verdict_out=reply_verdicts)
     # Latency attribution for the app chat path: everything the control plane
     # spends around the model turn. pre_post_ms = drain-task entry → gateway
     # POST (tenant load, claim, proactive/recap reads); post_ms = the model turn;
@@ -3143,13 +3226,22 @@ def _drain_ios_batch(
     # that raised (container down) — a stale digest must never be pushed off a
     # turn that didn't actually happen. Fail-open, off the delivery path.
     _schedule_ios_digest_refresh(tenant)
+    # The recall ledger must hold the text the user actually saw. An enforced
+    # reply block replaced the model output before storage, so mirror that
+    # replacement here instead of encrypting the raw flagged reply.
+    assistant_text = ai_text or ""
+    if reply_verdicts and reply_verdicts[0].blocks_outbound():
+        assistant_text = safety_text(
+            "reply_blocked",
+            getattr(getattr(tenant, "user", None), "language", None),
+        )
     return DrainOutcome(
         Disposition.DELIVER,
         DeliveryState.SENT,
         gateway_responded=True,
         delivered_chunks=1,
         total_chunks=1,
-        assistant_text=ai_text or "",
+        assistant_text=assistant_text,
         model_response_ref=_model_response_ref(result),
     )
 
@@ -3201,14 +3293,22 @@ def _dispatch_push(target, *args) -> None:
         logger.warning("ios: push dispatch failed (non-fatal)", exc_info=True)
 
 
-def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: str | None) -> float | None:
+def _store_ios_turn_reply(
+    tenant: Tenant,
+    batch: list[PendingMessage],
+    ai_text: str | None,
+    *,
+    verdict_out: list | None = None,
+) -> float | None:
     """Persist the assistant reply onto the AppChatMessage rows for this
     batch so the polling client can read it. Empty / gateway-error replies
     flip the turn to ``error`` so the client doesn't poll forever.
 
     Returns the milliseconds spent getting a non-empty reply committed (the
     span a polling client waits on), for the drain timing log; ``None`` when no
-    reply row was written."""
+    reply row was written. ``verdict_out``, when given, receives the reply
+    verdict so the drain can record the text the user actually saw without
+    running the guard twice."""
     from apps.router.models import AppChatMessage
     from apps.router.push_views import notify_app_reply_error, notify_app_reply_ready
 
@@ -3236,6 +3336,14 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
         # Measure-only: AGENTS.md bans character drawings; count how often it slips.
         logger.info("chat_reply_character_drawing tenant=%s chars=%d", tenant.id, len(ai_text))
     if ai_text or panels or a2ui:
+        from apps.router.chat_safety import reply_verdict
+
+        safety = reply_verdict(tenant, ai_text, channel="ios")
+        if verdict_out is not None:
+            verdict_out.append(safety)
+        if safety.blocks_outbound():
+            panels = []
+            a2ui = []
         # A coalesced batch (N>1) yields ONE combined reply. Attach it to a single
         # representative row (the last message in the batch) so the since-feed,
         # thread history, and the USER.md digest each emit exactly one assistant
@@ -3263,6 +3371,7 @@ def _store_ios_turn_reply(tenant: Tenant, batch: list[PendingMessage], ai_text: 
                 tenant,
                 ai_text,
                 artifact_dedup_key=rep_id,
+                safety=safety,
             )
             # Clear partial_text: the final reply supersedes any pseudo-streamed
             # text-so-far, and the row is leaving 'pending' where the partial is
@@ -3403,6 +3512,7 @@ def _clean_assistant_text_for_app(
     ai_text: str,
     *,
     artifact_dedup_key: str,
+    safety: Verdict | None = None,
 ) -> tuple[str, str, list[dict], list[str] | None, dict | None]:
     """Split one agent reply into its at-rest form, its lock-screen form, its
     PII-transparency metadata, any quick-reply button labels, and any journal
@@ -3433,8 +3543,18 @@ def _clean_assistant_text_for_app(
     parts of ``relay_ai_response_to_telegram``."""
     from apps.insights.markers import INSIGHT_MARKER_RE
     from apps.pii.egress import redact_known_values
+    from apps.router.chat_safety import safety_text
     from apps.router.journal_link import extract_journal_link
     from apps.router.quick_replies import extract_quick_replies
+
+    # An enforced block replaces the reply before any marker extraction, insight
+    # recording, externalization, or storage, so the flagged copy cannot leak into
+    # an artifact, a button, a journal link, or an insight row.
+    if safety is not None and safety.blocks_outbound():
+        ai_text = safety_text(
+            "reply_blocked",
+            getattr(getattr(tenant, "user", None), "language", None),
+        )
 
     # Re-establish placeholder-space before any persistence-derived metadata or
     # marker extraction. This catches a model echo of a value it learned from a

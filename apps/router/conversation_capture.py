@@ -309,7 +309,7 @@ def _collect_turns(tenant, *, since):
     # field would trigger a per-row reload. build_since_page needs no such change
     # (it deliberately avoids .only()).
     attribution_enabled = digest_thread_attribution_enabled(tenant)
-    app_msgs_qs = AppChatMessage.objects.filter(tenant=tenant, created_at__gte=since)
+    app_msgs_qs = AppChatMessage.objects.filter(tenant=tenant, created_at__gte=since).exclude(moderation_blocked=True)
     if attribution_enabled:
         app_msgs_qs = app_msgs_qs.select_related("thread").only(
             "created_at",
