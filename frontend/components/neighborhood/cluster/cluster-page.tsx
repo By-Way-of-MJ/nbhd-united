@@ -410,7 +410,7 @@ function PersonPanel({ circle, person, neighbors, onClose, onOpenThread }: { cir
           title={
             <>
               {name}
-              {relation === "blocked" ? <span className="ml-2 align-middle rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
+              {relation === "blocked" ? <span className="ml-2 align-middle rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted font-sans">{BLOCKED_TAG}</span> : null}
             </>
           }
         />
