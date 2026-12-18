@@ -16,7 +16,7 @@ LOCAL_TEST_CHAT_TIMEOUT = 840
 # Django-side LLM features (e.g. Core meditation compose) use basecamp's loopback Ollama here instead
 # of OpenRouter (no cloud keys exist in this stack). Only this settings module defines these.
 LOCAL_TEST_LLM_URL = "http://127.0.0.1:11434/v1"
-LOCAL_TEST_LLM_MODEL = "qwen3.8:27b-obliterated-q8"
+LOCAL_TEST_LLM_MODEL = "qwen4:35b-a3b"
 LOCAL_TEST_LLM_TIMEOUT = 600
 # Core narration: no Gemini key here, so meditations render with the existing mock voice.
 LOCAL_TEST_CORE_MOCK_TTS = True
