@@ -63,6 +63,32 @@ from .services import (
     rest_dates_for_window,
 )
 
+
+class _InvalidDateRange(ValueError):
+    pass
+
+
+def _parse_iso_date(raw):
+    try:
+        parsed = date_cls.fromisoformat(raw)
+    except (ValueError, TypeError):
+        raise _InvalidDateRange from None
+    if parsed.isoformat() != raw:
+        raise _InvalidDateRange
+    return parsed
+
+
+def _date_range(request):
+    raw_from = request.query_params.get("date_from")
+    raw_to = request.query_params.get("date_to")
+    date_from = _parse_iso_date(raw_from) if raw_from is not None else None
+    date_to = _parse_iso_date(raw_to) if raw_to is not None else None
+    if date_from is not None and date_to is not None:
+        if date_from > date_to or (date_to - date_from).days + 1 > 400:
+            raise _InvalidDateRange
+    return date_from, date_to
+
+
 _FUEL_WELCOME_PROMPT_TEMPLATE = (
     "Fuel was just enabled for this user. Send them a brief, warm welcome "
     "via `nbhd_send_to_user` letting them know their fitness assistant is "
@@ -831,8 +857,20 @@ class BodyWeightListView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
-        limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
-        entries = BodyWeightLog.objects.filter(tenant=tenant)[:limit]
+        try:
+            date_from, date_to = _date_range(request)
+        except _InvalidDateRange:
+            return Response({"error": "invalid_date_range"}, status=status.HTTP_400_BAD_REQUEST)
+        qs = BodyWeightLog.objects.filter(tenant=tenant)
+        if date_from is not None:
+            qs = qs.filter(date__gte=date_from)
+        if date_to is not None:
+            qs = qs.filter(date__lte=date_to)
+        if date_from is not None:
+            limit = min(_safe_int(request.query_params.get("limit"), 400), 400)
+        else:
+            limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
+        entries = qs[:limit]
         return Response(BodyWeightLogSerializer(entries, many=True).data)
 
     def post(self, request):
@@ -1376,8 +1414,20 @@ class SleepListView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
-        limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
-        entries = SleepLog.objects.filter(tenant=tenant)[:limit]
+        try:
+            date_from, date_to = _date_range(request)
+        except _InvalidDateRange:
+            return Response({"error": "invalid_date_range"}, status=status.HTTP_400_BAD_REQUEST)
+        qs = SleepLog.objects.filter(tenant=tenant)
+        if date_from is not None:
+            qs = qs.filter(date__gte=date_from)
+        if date_to is not None:
+            qs = qs.filter(date__lte=date_to)
+        if date_from is not None:
+            limit = min(_safe_int(request.query_params.get("limit"), 400), 400)
+        else:
+            limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
+        entries = qs[:limit]
         return Response(SleepLogSerializer(entries, many=True, context={"tenant": tenant, "rehydrate": True}).data)
 
     def post(self, request):
