@@ -28,6 +28,25 @@ def _safe_int(value, default):
         return default
 
 
+def _apply_date_range(request, queryset):
+    """Apply optional inclusive YYYY-MM-DD ``date_from`` / ``date_to`` filters."""
+    for param_name, lookup in (("date_from", "date__gte"), ("date_to", "date__lte")):
+        raw = request.query_params.get(param_name)
+        if raw is None:
+            continue
+        try:
+            parsed = date_cls.fromisoformat(raw)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is None or parsed.isoformat() != raw:
+            return None, Response(
+                {"error": f"{param_name} must be YYYY-MM-DD"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        queryset = queryset.filter(**{lookup: parsed})
+    return queryset, None
+
+
 from .models import (
     BodyWeightLog,
     FuelGoal,
@@ -831,8 +850,12 @@ class BodyWeightListView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        qs = BodyWeightLog.objects.filter(tenant=tenant)
+        qs, error = _apply_date_range(request, qs)
+        if error:
+            return error
         limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
-        entries = BodyWeightLog.objects.filter(tenant=tenant)[:limit]
+        entries = qs[:limit]
         return Response(BodyWeightLogSerializer(entries, many=True).data)
 
     def post(self, request):
@@ -1376,8 +1399,12 @@ class SleepListView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        qs = SleepLog.objects.filter(tenant=tenant)
+        qs, error = _apply_date_range(request, qs)
+        if error:
+            return error
         limit = min(_safe_int(request.query_params.get("limit"), 90), 365)
-        entries = SleepLog.objects.filter(tenant=tenant)[:limit]
+        entries = qs[:limit]
         return Response(SleepLogSerializer(entries, many=True, context={"tenant": tenant, "rehydrate": True}).data)
 
     def post(self, request):
