@@ -64,7 +64,7 @@ class ContentReportOutlivesReporterTest(TransactionTestCase):
         self.assertTrue(ContentReport.objects.filter(id=report.id).exists(), "the report was deleted with its reporter")
         kept = ContentReport.objects.get(id=report.id)
         self.assertIsNone(kept.reporter_tenant_id)
-        self.assertEqual(kept.friend_message_id, self.message.id)
+        self.assertEqual(kept.friend_message_id, self.message.pk)
         self.assertEqual(kept.status, "hidden")
 
     def test_reports_by_other_people_are_untouched(self):
