@@ -60,6 +60,18 @@ def _fits(data: dict) -> bool:
     return len(_render_block(data)) <= MAX_ABOUT_BLOCK_CHARS
 
 
+def _tail_notes(notes: str) -> str:
+    tail = notes[-MY_NOTES_TAIL_CHARS:]
+    newline = tail.find("\n")
+    if newline != -1:
+        tail = tail[newline + 1 :]
+    else:
+        space = tail.find(" ")
+        if space != -1:
+            tail = tail[space + 1 :]
+    return "(earlier notes not shown)\n" + tail
+
+
 def _shrink_block(data: dict) -> dict:
     """Drop optional detail in order until the block fits, never losing it all."""
     if _fits(data):
@@ -80,16 +92,20 @@ def _shrink_block(data: dict) -> dict:
         opened.pop("shared_notes", None)
         if _fits(work):
             return work
-        if isinstance(opened.get("my_notes"), str):
-            opened["my_notes"] = opened["my_notes"][-MY_NOTES_TAIL_CHARS:]
+        if isinstance(opened.get("my_notes"), str) and len(opened["my_notes"]) > MY_NOTES_TAIL_CHARS:
+            opened["my_notes"] = _tail_notes(opened["my_notes"])
         if _fits(work):
             return work
+    work.pop("goal", None)
+    if _fits(work):
+        return work
     minimal = {key: work[key] for key in ("mission_id", "status", "title", "progress") if key in work}
     original_opened = data.get("opened_step")
     if isinstance(original_opened, dict):
-        minimal["opened_step"] = {
-            key: original_opened[key] for key in _OPENED_LAST_RESORT_KEYS if key in original_opened
-        }
+        fallback = {key: original_opened[key] for key in _OPENED_LAST_RESORT_KEYS if key in original_opened}
+        if "id" not in fallback and "step_id" in original_opened:
+            fallback["step_id"] = original_opened["step_id"]
+        minimal["opened_step"] = fallback
     return minimal
 
 
@@ -100,6 +116,7 @@ def build_about_block(tenant, about: ChatAbout | None) -> str:
     try:
         data = project_assistant.project_about(tenant, about.project_id, about.step_id)
         if not isinstance(data, dict) or not data:
+            logger.info("chat_about_no_block")
             return ""
         redacted = redact_known_value_fields(
             tenant,

@@ -196,14 +196,25 @@ def project_about(tenant, project_id, step_id=None) -> dict | None:
                     (step for step in context["asks_for_me"] if str(step.get("step_id")) == wanted),
                     None,
                 )
-            if opened is None and ask is None:
+            if ask is not None:
+                other = next(
+                    (step for step in context["other_steps"] if str(step.get("id")) == wanted),
+                    None,
+                )
+                if other is not None:
+                    ask_opened = {key: other[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in other}
+                else:
+                    ask_opened = ask_keys(ask)
+                ask_opened["asked_of_me"] = True
+                data["opened_step"] = ask_opened
+            elif opened is None:
                 opened = next(
                     (step for step in context["other_steps"] if str(step.get("id")) == wanted),
                     None,
                 )
-            if ask is not None:
-                data["opened_step"] = ask_keys(ask)
-            elif opened is not None:
+                if opened is not None:
+                    data["opened_step"] = {key: opened[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in opened}
+            else:
                 data["opened_step"] = {key: opened[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in opened}
 
         cache.set(_taint_key(tenant), timezone.now().isoformat(), TAINT_WINDOW_SECONDS)

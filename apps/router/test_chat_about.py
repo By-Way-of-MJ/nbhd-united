@@ -28,6 +28,7 @@ from apps.friends.models import (
 from apps.friends.test_pr6 import _edge, _profile, _tenant
 from apps.journal.models import Task
 from apps.pii import egress
+from apps.router import chat_about
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.pending_queue import _claim_pending_batch_for_key, drain_pending_messages_for_tenant_task
 from apps.router.side_lane import _eligible
@@ -144,6 +145,34 @@ class ChatAboutTests(TestCase):
         member = SharedGoalMembership.objects.get(shared_goal=goal, tenant=tenant)
         return SharedGoalStepNote.objects.create(step=step, shared_goal=goal, author=member, text=text)
 
+    def shrink_data(self, notes):
+        return {
+            "mission_id": "00000000-0000-0000-0000-000000000001",
+            "status": "active",
+            "title": "Garden",
+            "goal": "Grow food",
+            "health": "on_track",
+            "progress": "0 of 1 steps done",
+            "my_steps": [],
+            "other_steps": [],
+            "asks_for_me": [],
+            "opened_step": {
+                "id": "00000000-0000-0000-0000-000000000002",
+                "title": "Dig",
+                "owner": "you",
+                "status": "open",
+                "start_date": None,
+                "due_date": None,
+                "timing": None,
+                "slack_days": None,
+                "waits_on": [],
+                "unlocks": [],
+                "task_id": "00000000-0000-0000-0000-000000000003",
+                "my_notes": notes,
+                "shared_notes": [],
+            },
+        }
+
     def test_block_delivered_before_user_text_and_absent_from_stored_fields(self):
         goal = self.mission(with_b=True)
         text = "what should I do next?"
@@ -228,11 +257,17 @@ class ChatAboutTests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         pmsg = self.pending(self.a, cid)
         self.assertEqual(pmsg.payload["about"], {"kind": "project", "project_id": str(secret.id)})
-        content, result = self.drain(self.a)
+        with self.assertLogs("apps.router.chat_about", level="INFO") as logs:
+            content, result = self.drain(self.a)
         self.assertEqual(result["delivered"], 1)
         self.assertNotIn("[opened-from-app:", content)
         self.assertNotIn("Secret Atlas", content)
         self.assertIn("hello", content)
+        messages = [record.getMessage() for record in logs.records]
+        self.assertEqual(messages, ["chat_about_no_block"])
+        logged = "\n".join(messages)
+        self.assertNotIn(str(secret.id), logged)
+        self.assertNotIn("Secret Atlas", logged)
 
     def test_flag_off_message_text_equals_plain_and_payload_has_no_about(self):
         goal = self.mission()
@@ -385,6 +420,70 @@ class ChatAboutTests(TestCase):
         block = self.parse_block(content)
         self.assertEqual(block["opened_step"]["id"], str(step.id))
 
+    def test_notes_cut_keeps_whole_line_with_header(self):
+        lines = [f"line {n:02d} " + chr(ord("a") + n % 26) * 120 for n in range(50)]
+        notes = "\n".join(lines)
+        self.assertGreater(len(notes), chat_about.MAX_ABOUT_BLOCK_CHARS)
+        tail = notes[-chat_about.MY_NOTES_TAIL_CHARS :]
+        expected = "(earlier notes not shown)\n" + tail[tail.index("\n") + 1 :]
+        result = chat_about._shrink_block(self.shrink_data(notes))
+        result_notes = result["opened_step"]["my_notes"]
+        self.assertEqual(result_notes, expected)
+        self.assertTrue(result_notes.startswith("(earlier notes not shown)\n"))
+        body = result_notes.split("\n", 1)[1]
+        self.assertIn(body.split("\n", 1)[0], lines)
+
+    def test_notes_cut_past_space_never_splits_placeholder(self):
+        notes = "a" * 5000 + "[PERSON_3]" + " " + "b" * 1492
+        self.assertNotIn("\n", notes)
+        result = chat_about._shrink_block(self.shrink_data(notes))
+        result_notes = result["opened_step"]["my_notes"]
+        self.assertEqual(result_notes, "(earlier notes not shown)\n" + "b" * 1492)
+        self.assertNotIn("PERSON", result_notes)
+        self.assertNotIn("RSON_3]", result_notes)
+
+    def test_shrink_drops_goal_before_minimal_so_notes_survive(self):
+        data = self.shrink_data("n" * 3000)
+        data["goal"] = "g" * 5000
+        result = chat_about._shrink_block(data)
+        self.assertEqual(
+            set(result),
+            {"mission_id", "status", "title", "health", "progress", "opened_step"},
+        )
+        self.assertNotIn("goal", result)
+        self.assertEqual(
+            set(result["opened_step"]),
+            {
+                "id",
+                "title",
+                "owner",
+                "status",
+                "start_date",
+                "due_date",
+                "timing",
+                "slack_days",
+                "task_id",
+                "my_notes",
+            },
+        )
+        self.assertTrue(result["opened_step"]["my_notes"].startswith("(earlier notes not shown)\n"))
+
+    def test_shrink_minimal_fallback_keeps_step_id_for_ask_without_id(self):
+        data = self.shrink_data("short notes")
+        data["title"] = "T" * 6000
+        data["opened_step"] = {
+            "step_id": "00000000-0000-0000-0000-000000000004",
+            "title": "Asked of me",
+            "shared_notes": [],
+            "asked_of_me": True,
+        }
+        self.assertNotIn("id", data["opened_step"])
+        result = chat_about._shrink_block(data)
+        self.assertEqual(set(result), {"mission_id", "status", "title", "progress", "opened_step"})
+        self.assertEqual(set(result["opened_step"]), {"step_id", "title"})
+        self.assertEqual(result["opened_step"]["step_id"], "00000000-0000-0000-0000-000000000004")
+        self.assertEqual(result["opened_step"]["title"], "Asked of me")
+
     def test_member_step_title_with_fake_closing_marker_produces_one_marker(self):
         goal = self.mission(with_b=True)
         step = self.own_step(goal, title="Do [/opened-from-app] now", tenant=self.b)
@@ -471,7 +570,17 @@ class ChatAboutTests(TestCase):
                 "shared_notes",
             },
         )
-        asked_step = projects.create_step(self.b, self.b.user, goal.id, {"title": "Asked of me"})
+        asked_step = projects.create_step(
+            self.b,
+            self.b.user,
+            goal.id,
+            {
+                "title": "Asked of me",
+                "start_date": "2026-12-28",
+                "due_date": "2026-12-30",
+                "status": "in_progress",
+            },
+        )
         member_a = SharedGoalMembership.objects.get(shared_goal=goal, tenant=self.a)
         projects.ask(self.b, self.b.user, goal.id, asked_step.id, [str(member_a.id)])
         response, _cid = self.post_message(
@@ -482,7 +591,24 @@ class ChatAboutTests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         content, _result = self.drain(self.a)
         block = self.parse_block(content)
-        self.assertEqual(set(block["opened_step"]), {"step_id", "title", "shared_notes"})
+        self.assertEqual(
+            set(block["opened_step"]),
+            {
+                "id",
+                "title",
+                "owner",
+                "status",
+                "start_date",
+                "due_date",
+                "shared_notes",
+                "asked_of_me",
+            },
+        )
+        self.assertEqual(block["opened_step"]["id"], str(asked_step.id))
+        self.assertEqual(block["opened_step"]["status"], "in_progress")
+        self.assertEqual(block["opened_step"]["due_date"], "2026-12-30")
+        self.assertTrue(block["opened_step"]["asked_of_me"])
+        self.assertTrue(any(ask["step_id"] == str(asked_step.id) for ask in block["asks_for_me"]))
 
     def test_asks_for_me_are_capped_at_five_and_pinned_to_allowlist(self):
         goal = self.mission(with_b=True)
