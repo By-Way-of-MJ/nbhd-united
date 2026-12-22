@@ -40,6 +40,8 @@ from rest_framework.views import APIView
 from apps.billing.entitlement import ai_paused
 from apps.billing.services import check_budget
 from apps.crypto.nolog import RedactedStr
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
 from apps.router.chat_gates import ios_paywall_refuses
@@ -997,6 +999,7 @@ class ChatThreadMessagesView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        tenant = mission_access.authorize_mission(tenant, MissionAction.THREAD, {"user_id": request.user.id})
         try:
             thread = ChatThread.objects.filter(tenant=tenant, id=thread_id).first()
         except (ValueError, ValidationError):
@@ -1064,6 +1067,7 @@ class ChatMessageView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        tenant = mission_access.authorize_mission(tenant, MissionAction.FEED, {"user_id": request.user.id})
 
         try:
             limit = int(request.query_params.get("limit", DEFAULT_PAGE_SIZE))
@@ -1086,6 +1090,7 @@ class ChatMessageView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        tenant = mission_access.authorize_mission(tenant, MissionAction.SEND, {"user_id": request.user.id})
 
         # Bound the raw body BEFORE DRF materializes it (the request.data access
         # below). This gives a typed response before Django's larger global
@@ -1117,7 +1122,9 @@ class ChatMessageView(APIView):
         if existing:
             # Filtering by tenant= does not fill the FK cache; without this the
             # serializer's msg.tenant access refetches the whole Tenant row.
-            existing.tenant = tenant
+            existing.tenant = mission_access.authorize_mission(
+                tenant, MissionAction.REPLAY, {"user_id": request.user.id}
+            )
             return Response(_serialize_message(existing), status=status.HTTP_200_OK)
 
         # iOS paywall (only for tenants IOS_PAYWALL_ENFORCE_TENANT_IDS opens): a
@@ -1401,6 +1408,7 @@ class ChatMessageDetailView(APIView):
         tenant = getattr(request.user, "tenant", None)
         if not tenant:
             return Response({"error": "no_tenant"}, status=status.HTTP_404_NOT_FOUND)
+        tenant = mission_access.authorize_mission(tenant, MissionAction.POLL, {"user_id": request.user.id})
         turn = AppChatMessage.objects.filter(tenant=tenant, client_msg_id=client_msg_id).first()
         if not turn:
             return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)

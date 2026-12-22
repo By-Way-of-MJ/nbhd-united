@@ -14,11 +14,17 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import timedelta
 
 from django.conf import settings
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
 
 from apps.router.chat_gates import _tenant_allowed
+
+from .mission_actions import MissionAction as A
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,8 @@ _ATTENTION_PUSH_TYPES = {
     "prep_result",
     "project_invite",
     "step_ask",
+    "step_changed",
+    "step_cancelled",
     "step_unblocked",
     "step_needs_look",
     "step_question",
@@ -126,7 +134,7 @@ def _members(goal, *, ids=None, statuses=("active",)):
     from . import access
 
     qs = (
-        access.mission_memberships()
+        access.mission_memberships(for_delivery=True)
         .filter(shared_goal=goal, status__in=list(statuses))
         .select_related("user", "tenant")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -151,8 +159,26 @@ def notify_prep_result(prep) -> None:
     }[prep.status].format(step=_short(step.title))
 
     def fn():
+        from . import access
+
+        # The holder can leave, release or stop after the report commits.
+        with access.backstop_service_context():
+            holders = _members(goal, ids=[membership_id])
+            if (
+                not holders
+                or not access.authorize_mission(holders[0].tenant, A.PREPS, {})
+                .filter(
+                    pk=prep.pk,
+                    membership_id=membership_id,
+                    step_id=step.id,
+                    status=prep.status,
+                    updated_at=prep.updated_at,
+                )
+                .exists()
+            ):
+                return
         _deliver(
-            _members(goal, ids=[membership_id]),
+            holders,
             ptype="prep_result",
             body=body,
             mission_id=goal.id,
@@ -199,6 +225,89 @@ def notify_step_ask(goal, step, membership_ids, actor_tenant) -> None:
     _dispatch(fn)
 
 
+def _change_members(goal, ids, actor_id):
+    """Only eligible targets should consume a ten-minute window."""
+    from . import access
+
+    excluded = access.blocked_counterpart_ids(actor_id) | {actor_id}
+    for member in _members(goal, ids=ids, statuses=("active", "invited")):
+        if member.muted or member.tenant_id in excluded:
+            continue
+        if member.status == "invited":
+            try:
+                access.assert_project_invitee(member.tenant, goal, member)
+            except PermissionDenied:
+                continue
+        yield member
+
+
+def _claim_step_changes(goal, members, *, kind):
+    """Like step_note, serialize recent-activity checks and inserts under the project lock."""
+    from . import access
+
+    receipts = access.step_push_receipts()
+    recent = set(
+        receipts.filter(
+            shared_goal=goal,
+            kind=kind,
+            created_at__gte=timezone.now() - timedelta(minutes=10),
+        ).values_list("tenant_id", flat=True)
+    )
+    fresh = [m for m in members if m.tenant_id not in recent]
+    # Internal receipts must neither trigger crew refreshes nor count as activity.
+    receipts.bulk_create([receipts.model(shared_goal=goal, tenant_id=m.tenant_id, kind=kind) for m in fresh])
+    return fresh
+
+
+def notify_step_change(goal, step_id, actor_tenant, *, cancelled=False) -> None:
+    """Snapshot direct targets under the project lock, before a possible cascade."""
+    from apps.common.apns import apns_configured
+
+    from . import access
+
+    def targets():
+        rows = (
+            access.project_assignments(goal)
+            .filter(step_id=step_id, status__in=("accepted", "asked"))
+            .exclude(step__status__in=("done", "skipped"))
+            .filter(Q(membership__status="active") | Q(membership__status="invited", status="asked"))
+            .exclude(membership__tenant_id=actor_tenant.id)
+        )
+        # A re-ask can reuse an assignment row. Don't send an older edit to it.
+        return {member: (pk, asked) for member, pk, asked in rows.values_list("membership_id", "id", "asked_at")}
+
+    affected = targets()
+    if not affected:
+        return
+    ptype = "step_cancelled" if cancelled else "step_changed"
+    receipt = access.STEP_CANCEL_PUSH if cancelled else access.STEP_CHANGE_PUSH
+
+    def fn():
+        if not apns_configured():
+            return
+        with transaction.atomic(), access.backstop_service_context():
+            if not access.get_mission(goal.pk, lock=True):
+                return
+            # Deletion cascades through the assignments. Only edits have
+            # current assignments to match against the pre-commit snapshot.
+            ids = list(affected)
+            if not cancelled:
+                current = targets()
+                ids = [pk for pk, assignment in affected.items() if current.get(pk) == assignment]
+            members = _claim_step_changes(goal, _change_members(goal, ids, actor_tenant.id), kind=receipt)
+        if members:
+            _deliver(
+                members,
+                ptype=ptype,
+                body="A project step was cancelled." if cancelled else "A project step changed.",
+                mission_id=goal.id,
+                step_id=None if cancelled else step_id,
+                collapse_id=f"{ptype}-{goal.id}",
+            )
+
+    _dispatch(fn)
+
+
 def notify_step_note(goal, step, actor_tenant) -> None:
     def fn():
         from . import access
@@ -240,7 +349,7 @@ def notify_step_answer(goal, step, answer: str, responder_tenant, asker_tenant_i
         from . import access
 
         asker = (
-            access.mission_memberships()
+            access.mission_memberships(for_delivery=True)
             .filter(shared_goal=goal, tenant_id=asker_tenant_id, status="active")
             .select_related("user", "tenant")
             .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -448,10 +557,6 @@ def run_due_nudges(now=None) -> dict:
     """One gentle reminder per (owner, step, due date), at 09:00 in the owner's own
     time zone the day before a step is due. Claimed with a compare-and-set on
     ``due_nudged_for`` so overlapping runs never double-send. Never nags twice."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
     from apps.common.tenant_tz import tenant_tz
 
     from . import access
@@ -470,7 +575,7 @@ def run_due_nudges(now=None) -> dict:
         if local.hour != NUDGE_LOCAL_HOUR or due != local.date() + timedelta(days=1):
             continue
         with access.backstop_service_context():
-            if row.due_nudged_for == due or not access.claim_due_nudge(row.id, due):
+            if row.due_nudged_for == due or not access.claim_due_nudge(tenant, row.id, due):
                 continue
         claimed += 1
         body = f"“{_short(row.step.title)}” is due tomorrow"
@@ -494,10 +599,6 @@ def run_still_yours_nudges(now=None) -> dict:
     keep it, move the date, or let it go. Never sent again for the same due date,
     and never to anyone but the owner. At most one per person per morning, only for
     steps 3–14 days late, and not within three days of them taking the step."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
     from apps.common.tenant_tz import tenant_tz
 
     from . import access
@@ -522,7 +623,7 @@ def run_still_yours_nudges(now=None) -> dict:
         if row.responded_at and row.responded_at > now - timedelta(days=QUIET_AFTER_DAYS):
             continue
         with access.backstop_service_context():
-            if row.still_yours_nudged_for == due or not access.claim_still_yours_nudge(row.id, due):
+            if row.still_yours_nudged_for == due or not access.claim_still_yours_nudge(tenant, row.id, due):
                 continue
         claimed += 1
         asked_today.add(tenant.id)

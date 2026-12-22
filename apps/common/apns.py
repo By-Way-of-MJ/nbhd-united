@@ -23,6 +23,7 @@ it fail-open besides.
 from __future__ import annotations
 
 import logging
+import re
 import time
 
 from django.conf import settings
@@ -36,8 +37,47 @@ _APNS_CONNECT_TIMEOUT_SECONDS = 2.0
 _APNS_REQUEST_TIMEOUT_SECONDS = 3.0
 _APNS_POOL_TIMEOUT_SECONDS = 1.0
 
+_UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
 # Module-level cache of the signed provider JWT. {"token": str, "iat": int}.
 _jwt_cache: dict = {"token": None, "iat": 0}
+
+# The documented Apple APNs rejection reasons. Logs carry a known reason code
+# verbatim and collapse everything else to ``other`` — never raw Apple text.
+APNS_REASONS = frozenset(
+    {
+        "BadCollapseId",
+        "BadDeviceToken",
+        "BadExpirationDate",
+        "BadMessageId",
+        "BadPriority",
+        "BadTopic",
+        "DeviceTokenNotForTopic",
+        "DuplicateHeaders",
+        "IdleTimeout",
+        "InvalidPushType",
+        "MissingDeviceToken",
+        "MissingTopic",
+        "PayloadEmpty",
+        "TopicDisallowed",
+        "BadCertificate",
+        "BadCertificateEnvironment",
+        "ExpiredProviderToken",
+        "Forbidden",
+        "InvalidProviderToken",
+        "MissingProviderToken",
+        "BadPath",
+        "MethodNotAllowed",
+        "ExpiredToken",
+        "Unregistered",
+        "PayloadTooLarge",
+        "TooManyProviderTokenUpdates",
+        "TooManyRequests",
+        "InternalServerError",
+        "ServiceUnavailable",
+        "Shutdown",
+    }
+)
 
 
 def apns_configured() -> bool:
@@ -91,6 +131,47 @@ def _http2_client(sandbox: bool):
         return None
 
 
+def _reason(resp) -> str:
+    """A documented APNs reason code, or ``"other"`` — never raw response text."""
+    try:
+        reason = resp.json().get("reason")
+        return reason if reason in APNS_REASONS else "other"
+    except Exception:
+        return "other"
+
+
+def _uuid_header(resp, name: str) -> str:
+    """The named response header if it is a UUID, else ``"-"``."""
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return "-"
+    try:
+        value = headers.get(name)
+    except Exception:
+        return "-"
+    if isinstance(value, str) and _UUID_RE.fullmatch(value):
+        return value
+    return "-"
+
+
+def _gone_ts_age(resp) -> int:
+    """Seconds since Apple's 410 timestamp (ms epoch), or -1 if unavailable."""
+    try:
+        body = resp.json()
+        timestamp = body["timestamp"]
+        if isinstance(timestamp, bool):
+            return -1
+        if isinstance(timestamp, int):
+            ts_ms = timestamp
+        elif isinstance(timestamp, str):
+            ts_ms = int(timestamp)
+        else:
+            return -1
+        return int(time.time()) - ts_ms // 1000
+    except Exception:
+        return -1
+
+
 def send_push(
     tokens,
     *,
@@ -126,11 +207,13 @@ def send_push(
     won't fire them on force-quit / with Background App Refresh off — that's
     expected; the visible alert and the tap path remain the dependable ones.
 
-    Returns ``{"sent", "failed", "unregistered": [tokens], "skipped": reason|None}``.
-    ``unregistered`` carries tokens APNs rejected as stale (410 / BadDeviceToken)
-    so the caller can prune them.
+    Returns ``{"sent", "failed", "unregistered": [tokens], "wrong_env": [tokens],
+    "skipped": reason|None}``. ``unregistered`` carries tokens APNs rejected as
+    stale (410). ``wrong_env`` carries tokens rejected with ``BadDeviceToken`` —
+    usually a wrong stored environment, so the caller should retry each once on
+    the other host and relabel the device instead of pruning it.
     """
-    result: dict = {"sent": 0, "failed": 0, "unregistered": [], "skipped": None}
+    result: dict = {"sent": 0, "failed": 0, "unregistered": [], "wrong_env": [], "skipped": None}
     tokens = [t for t in (tokens or []) if t]
     if not tokens:
         result["skipped"] = "no_tokens"
@@ -156,8 +239,8 @@ def send_push(
     now = int(time.time())
     try:
         jwt_token = _provider_jwt(now)
-    except Exception:
-        logger.exception("apns: failed to sign provider JWT")
+    except Exception as exc:
+        logger.warning("apns: jwt_error type=%s", type(exc).__name__)
         result["skipped"] = "jwt_error"
         client.close()
         return result
@@ -194,18 +277,38 @@ def send_push(
             for tok in tokens:
                 try:
                     resp = client.post(f"/3/device/{tok}", json=aps, headers=headers)
-                except Exception:
-                    logger.warning("apns: transport error sending to a device", exc_info=True)
+                except Exception as exc:
+                    logger.warning("apns: transport_error type=%s", type(exc).__name__)
                     result["failed"] += 1
                     continue
+                apns_id = _uuid_header(resp, "apns-id")
+                unique_id = _uuid_header(resp, "apns-unique-id")
+                logger.info(
+                    "apns: send status=%d host=%s apns_id=%s unique_id=%s",
+                    resp.status_code,
+                    "sandbox" if sandbox else "production",
+                    apns_id,
+                    unique_id,
+                )
                 if resp.status_code == 200:
                     result["sent"] += 1
-                elif resp.status_code == 410 or (resp.status_code == 400 and "BadDeviceToken" in resp.text):
+                elif resp.status_code == 410:
                     result["unregistered"].append(tok)
                     result["failed"] += 1
-                else:
-                    logger.warning("apns: push rejected (%s): %s", resp.status_code, resp.text[:200])
+                    logger.info(
+                        "apns: gone reason=%s ts_age_s=%d apns_id=%s",
+                        _reason(resp),
+                        _gone_ts_age(resp),
+                        apns_id,
+                    )
+                elif resp.status_code == 400 and _reason(resp) == "BadDeviceToken":
+                    # Usually a wrong stored environment, not a dead token — the
+                    # caller retries once on the other host before pruning.
+                    result["wrong_env"].append(tok)
                     result["failed"] += 1
-    except Exception:
-        logger.exception("apns: unexpected send failure")
+                else:
+                    logger.warning("apns: push rejected status=%s reason=%s", resp.status_code, _reason(resp))
+                    result["failed"] += 1
+    except Exception as exc:
+        logger.error("apns: unexpected_failure type=%s", type(exc).__name__)
     return result

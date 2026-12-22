@@ -5,7 +5,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { OpenSkyConstellation } from "@/components/open-sky/night-sky";
 import { useConstellationQuery, useDeleteLessonMutation, usePendingLessonsQuery, useTenantQuery } from "@/lib/queries";
-import { isPlayEnabled } from "@/lib/constellation-game/flag";
 import { withTagClusters } from "@/lib/constellation-data";
 import {
   ConstellationData,
@@ -366,10 +365,6 @@ function ConstellationGraph() {
   const error = queryError instanceof Error ? queryError.message : queryError ? "Failed to load constellation." : "";
   const pendingCount = pendingLessons.length;
 
-  // Gated "exploration mode" (Phase-1 beta — hidden unless opted in). See lib/constellation-game/flag.
-  const [playEnabled, setPlayEnabled] = useState(false);
-  useEffect(() => setPlayEnabled(isPlayEnabled()), []);
-
   const effectiveData = useMemo(() => withTagClusters(rawData), [rawData]);
 
   const graphData = useMemo(() => buildGraphData(effectiveData), [effectiveData]);
@@ -618,17 +613,6 @@ function ConstellationGraph() {
               </button>); })}
             </div>)}
           </div>
-          {/* Mobile Play entry — the toolbar below (with the desktop Play link) is
-              hidden on phones, so surface a tappable Play CTA here on small screens. */}
-          {playEnabled && (
-            <Link
-              href="/constellation/play"
-              title="Fly your galaxy (beta)"
-              className="sm:hidden order-last ml-auto flex items-center gap-1.5 min-h-[44px] px-4 rounded-full border border-accent/40 bg-accent/15 text-accent text-[11px] uppercase tracking-wider font-headline"
-            >
-              <svg width="11" height="11" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 1.4l6.2 3.6L2 8.6z" fill="currentColor" /></svg>Play
-            </Link>
-          )}
           <div className="hidden sm:flex items-center gap-1 rounded-full border border-white/10 bg-black/50 backdrop-blur-xl p-1">
             <button type="button" onClick={() => setZoom((z) => Math.max(0.3, z * 0.8))} className="h-7 w-7 rounded-full hover:bg-white/10 text-[#94A3B8] hover:text-white flex items-center justify-center" aria-label="Zoom out">&minus;</button>
             <span className="text-[10px] text-[#64748B] w-10 text-center tabular-nums" style={{ fontFamily: "var(--font-mono, monospace)" }}>{(zoom * 100).toFixed(0)}%</span>
@@ -636,11 +620,6 @@ function ConstellationGraph() {
             <span className="h-4 w-px bg-white/10 mx-0.5" />
             <button type="button" onClick={() => setPositions(baseLayout)} title="Relayout" className="px-2.5 h-7 rounded-full hover:bg-white/10 text-[#94A3B8] hover:text-white text-[10px] uppercase tracking-wider flex items-center gap-1.5 font-headline">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M21 12a9 9 0 0 1-9 9 9 9 0 0 1-6.36-2.64L3 16" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /><path d="M3 21v-5h5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /><path d="M3 12a9 9 0 0 1 9-9 9 9 0 0 1 6.36 2.64L21 8" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /><path d="M21 3v5h-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>Relayout</button>
-            {playEnabled && (
-              <Link href="/constellation/play" title="Fly your galaxy (beta)" className="px-2.5 h-7 rounded-full text-accent hover:text-accent-hover hover:bg-accent/15 text-[10px] uppercase tracking-wider flex items-center gap-1.5 font-headline">
-                <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M2 1.4l6.2 3.6L2 8.6z" fill="currentColor" /></svg>Play
-              </Link>
-            )}
             <button type="button" onClick={() => { setPan({ x: 0, y: 0 }); setZoom(0.85); setSelectedId(null); setIsolated(null); }} className="px-2.5 h-7 rounded-full hover:bg-white/10 text-[#94A3B8] hover:text-white text-[10px] uppercase tracking-wider font-headline">Reset view</button>
           </div>
         </div>

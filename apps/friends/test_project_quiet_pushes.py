@@ -13,6 +13,8 @@ from . import project_notifications as pushes
 ATTENTION_KINDS = (
     "project_invite",
     "step_ask",
+    "step_changed",
+    "step_cancelled",
     "step_unblocked",
     "step_needs_look",
     "step_question",
@@ -96,7 +98,7 @@ class ProjectQuietPushTests(SimpleTestCase):
                 self.assertEqual(self.deliver(ptype="step_answer", answer=answer), 1)
                 self.push.assert_called_once()
 
-    def test_flagged_recipient_gets_all_six_attention_kinds(self):
+    def test_flagged_recipient_gets_all_eight_attention_kinds(self):
         with override_settings(PROJECT_QUIET_PUSH_TENANT_IDS=str(self.flagged.tenant_id)):
             for ptype in (*ATTENTION_KINDS, "step_answer"):
                 with self.subTest(ptype=ptype):

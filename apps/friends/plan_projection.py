@@ -21,6 +21,8 @@ from copy import deepcopy
 from datetime import date, datetime, timedelta
 from uuid import UUID
 
+from .public_contracts import public_plan
+
 CLOSED = {"done", "skipped"}
 # "Needs someone": how long an owned step may sit past its date, how long an
 # owner's "still mine" quiets that, and how soon an ownerless step counts as due.
@@ -202,5 +204,4 @@ def build_plan(goal, *, today):
         done_count=sum(s["status"] == "done" for s in steps.values()),
         total=len(steps),
     )
-    data.pop("assignments", None)
-    return _json(data)
+    return _json(public_plan(data))

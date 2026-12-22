@@ -437,7 +437,9 @@ class FriendThread(models.Model):
     friendship = models.ForeignKey(Friendship, on_delete=models.CASCADE, null=True, blank=True, related_name="thread")
     circle = models.ForeignKey("Circle", on_delete=models.CASCADE, null=True, blank=True, related_name="threads")
     title = models.CharField(max_length=160, blank=True)
-    created_by = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="threads_started")
+    created_by = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="threads_started"
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     last_message_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
@@ -657,7 +659,9 @@ class Circle(models.Model):
     name = models.CharField(max_length=120)
     description = models.TextField(blank=True)
     hue = models.PositiveSmallIntegerField(default=210)  # galaxy tint
-    created_by = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="circles_created")
+    created_by = models.ForeignKey(
+        Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="circles_created"
+    )
     invite_code = models.CharField(max_length=64, unique=True)  # link/QR (reuse linking pattern)
     created_at = models.DateTimeField(auto_now_add=True)
 

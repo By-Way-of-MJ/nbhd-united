@@ -396,6 +396,8 @@ class PanelPersistenceTests(TestCase):
             ):
                 self.user.line_user_id = "U-panels"
                 self.user.save(update_fields=["line_user_id"])
+                outbounds = ProactiveOutbound.objects.filter(tenant=self.tenant, channel=channel)
+                before = set(outbounds.values_list("id", flat=True))
                 response = self.client.post(
                     f"/api/v1/integrations/runtime/{self.tenant.id}/send-to-user/",
                     {"message": "Good morning", "panels": PANELS},
@@ -404,7 +406,7 @@ class PanelPersistenceTests(TestCase):
                     HTTP_X_NBHD_TENANT_ID=str(self.tenant.id),
                 )
                 self.assertEqual(response.status_code, 200, response.data)
-                row = ProactiveOutbound.objects.filter(tenant=self.tenant, channel=channel).latest("created_at")
+                row = outbounds.exclude(id__in=before).get()
                 self.assertEqual(row.panels, PANELS)
                 self.assertEqual(row.message_text, "Good morning")
                 transport = telegram if channel == "telegram" else line
@@ -427,9 +429,11 @@ class PanelPersistenceTests(TestCase):
                 body = {"message": "Good morning\n\n" + MORNING_MARKERS + "\n"}
                 if explicit is not None:
                     body["panels"] = explicit
+                outbounds = ProactiveOutbound.objects.filter(tenant=self.tenant)
+                before = set(outbounds.values_list("id", flat=True))
                 response = self._post_proactive(body)
                 self.assertEqual(response.status_code, 200, response.data)
-            row = ProactiveOutbound.objects.filter(tenant=self.tenant).latest("created_at")
+            row = outbounds.exclude(id__in=before).get()
             self.assertEqual(row.message_text, "Good morning")
             expected = (MORNING_PANELS if explicit is None else explicit) if enabled else []
             self.assertEqual(row.panels or [], expected)
@@ -842,11 +846,13 @@ class PanelPersistenceTests(TestCase):
                         _rate_counts.clear()
                         self.user.line_user_id = "U-panels"
                         self.user.save(update_fields=["line_user_id"])
+                        outbounds = ProactiveOutbound.objects.filter(tenant=self.tenant)
+                        before = set(outbounds.values_list("id", flat=True))
                         response = self._post_proactive(
                             {"message": "Before\n" + fence + "\nAfter\n[[quick-replies: Thanks]]"}
                         )
                         self.assertEqual(response.status_code, 200, response.data)
-                        stored = ProactiveOutbound.objects.filter(tenant=self.tenant).latest("created_at")
+                        stored = outbounds.exclude(id__in=before).get()
                         self.assertEqual(stored.message_text, "Before\nAfter")
                         self.assertEqual(stored.quick_replies, ["Thanks"])
                         self.assertEqual(stored.panels or [], expected_panels if enabled else [])
@@ -875,12 +881,14 @@ class PanelPersistenceTests(TestCase):
                     patch("apps.router.proactive_context._dispatch_ios_push"),
                 ):
                     _rate_counts.clear()
+                    outbounds = ProactiveOutbound.objects.filter(tenant=self.tenant)
+                    before = set(outbounds.values_list("id", flat=True))
                     response = self._post_proactive(body)
                     self.assertEqual(response.status_code, 200, response.data)
                     self.assertEqual(response.data["channel"], "app")
                     telegram.assert_not_called()
                     line.assert_not_called()
-                    stored = ProactiveOutbound.objects.filter(tenant=self.tenant).latest("created_at")
+                    stored = outbounds.exclude(id__in=before).get()
                     self.assertEqual(stored.channel, "app")
                     self.assertEqual(stored.message_text, "")
                     self.assertEqual(_proactive_rows(stored, self.thread.id)[0]["msg"]["panels"], PANELS)

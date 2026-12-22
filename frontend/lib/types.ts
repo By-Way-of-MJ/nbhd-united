@@ -1394,6 +1394,7 @@ export interface CircleMember {
   avatar_hue: number;
   role: CircleRole;
   is_me: boolean;
+  blocked_by_me?: boolean;
 }
 
 export interface CircleDetail {

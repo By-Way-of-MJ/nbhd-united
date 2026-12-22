@@ -16,6 +16,7 @@ from django.utils import timezone
 from . import access
 from .models import NeighborProfile, SharedGoalUpdate
 from .project_hygiene import FINISHED_PROJECT_RULE
+from .public_contracts import mission_target
 
 
 def _handle_for(tenant_id) -> str | None:
@@ -49,25 +50,31 @@ def _next_step(updates: list, tenant_id) -> str | None:
     return None
 
 
-def build_mission_status(mission, *, now=None) -> dict:
+def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -> dict:
     """Fold the mission's update stream into a crew snapshot. ``mission`` is a
     ``SharedGoal`` instance (its ``.objects`` access already went through the
-    accessor)."""
+    accessor). Exclude the specified membership primary keys before computing
+    counts, streaks or the overall denominator. Callers must choose explicitly."""
     now = now or timezone.now()
     # ``target`` is member-editable JSON of any shape: never trust its type, and
     # never echo its free text as a top-level field.
-    target = mission.target if isinstance(mission.target, dict) else {}
+    target = mission_target(mission.target)
     cadence = "weekly" if str(target.get("cadence", "daily")).lower() == "weekly" else "daily"
     window_days = 28 if cadence == "weekly" else 7
     window_start = now - timedelta(days=window_days)
 
-    updates = list(access.mission_updates().filter(shared_goal=mission).order_by("created_at"))
+    visible_updates = access.mission_updates_for(viewer=viewer).filter(shared_goal=mission)
     memberships = list(
         access.mission_memberships()
         .filter(shared_goal=mission, status="active")
+        .exclude(pk__in=hidden_member_ids)
+        .exclude(tenant_id__in=access.blocked_counterpart_ids(viewer, as_subquery=True))
         .select_related("tenant")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
+        .order_by("joined_at", "pk")
     )
+
+    updates = list(visible_updates.filter(tenant_id__in=[m.tenant_id for m in memberships]).order_by("created_at"))
 
     members: list[dict] = []
     total_showed = 0

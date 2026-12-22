@@ -23,6 +23,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.eval_sink import suppresses_real_transport
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 from apps.integrations.internal_auth import InternalAuthError, validate_internal_runtime_request
 from apps.router.document_write_guard import record_runtime_write_activity
 from apps.router.telegram_availability import telegram_inbound_enabled
@@ -514,6 +516,7 @@ class CronDeliveryView(APIView):
         if tenant is None:
             return Response({"error": "tenant_not_found"}, status=http_status.HTTP_404_NOT_FOUND)
 
+        tenant = mission_access.authorize_mission(tenant, MissionAction.NBHD_SEND_TO_USER, {})
         # A feed exists without a linked transport, but requires an entitled user.
         if tenant.status != Tenant.Status.ACTIVE or not tenant.user.is_active:
             # Return 200 to prevent QStash/cron retries: expected non-delivery.

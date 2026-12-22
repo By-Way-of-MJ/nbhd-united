@@ -34,6 +34,7 @@ from apps.lessons.pillars import infer_pillar_from_tags
 from apps.tenants.models import Tenant
 
 from . import access
+from .mission_actions import MissionAction as A
 from .models import (
     AbsorbedItem,
     FriendInvite,
@@ -41,13 +42,13 @@ from .models import (
     FriendThread,
     FriendThreadMembership,
     NeighborProfile,
-    PendingGoalAction,
     PendingShare,
     SharedGoalUpdate,
     SharedLesson,
     compute_pair_key,
 )
 from .project_hygiene import UNTRUSTED_RULE, clean_payload, clean_text, fence
+from .public_contracts import mission_target
 from .scrub import _content_hash
 
 if TYPE_CHECKING:
@@ -166,6 +167,7 @@ def _profile_entry(tenant, profiles_by_id: dict) -> dict:
 def list_neighborhood(tenant) -> dict:
     """Accepted neighbors + pending waves in/out, plus the caller's own profile.
     Addresses only by ``friendship_id`` — never leaks a neighbor's tenant_id."""
+    tenant = access.authorize_mission(tenant, A.ROOT, {})
     me = ensure_neighbor_profile(tenant, tenant.user)
     edges = list(
         Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant)).select_related(
@@ -541,6 +543,7 @@ def neighborhood_home(tenant, since=None) -> dict:
     call for the iOS home + moments dock. Bounded queries (no per-neighbor N+1):
     neighbor profiles, spark counts, and 1:1 thread state each load in bulk.
     All cross-tenant reads route through :mod:`apps.friends.access`."""
+    memberships = access.authorize_mission(tenant, A.HOME, {})
     me = ensure_neighbor_profile(tenant, tenant.user)
 
     edges = list(
@@ -553,7 +556,7 @@ def neighborhood_home(tenant, since=None) -> dict:
         tenant
     )  # additive in_my_sky flag (Bounded Neighborhood; THE iOS flight contract)
     # Web Neighborhood line thickness: a qualitative bucket, never a count.
-    bonds = access.bond_by_counterpart(tenant, edges)
+    bonds = access.bond_by_counterpart(tenant, edges, memberships=memberships)
     # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
     reach, reach_total = access.reach_by_counterpart(tenant, edges)
 
@@ -1333,6 +1336,7 @@ def neighborhood_context(tenant, since=None) -> dict:
     stale batch. Sparks are read in the final phase so grants/purges changed
     during inference are respected too.
     """
+    tenant = access.authorize_mission(tenant, A.NBHD_NEIGHBORHOOD_CONTEXT, {})
     from apps.tenants.middleware import set_rls_context
 
     with access.backstop_service_context():
@@ -1479,9 +1483,33 @@ def _absorbed_group_key(tenant_id, source_kind, from_tenant_id, circle_id) -> st
     return f"{source_kind}-{hashlib.sha256(raw.encode()).hexdigest()[:16]}"
 
 
+def visible_absorbed_items(tenant):
+    """Un-purged ``AbsorbedItem`` rows for ``tenant``, minus reported sources.
+
+    A report now tombstones the matching rows, but reports made before that
+    change have no tombstone. Every reader shares this read-time filter so the
+    ledger, the envelope count, and any future reader agree.
+    """
+    return (
+        AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True)
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
+            source_id__in=access._reported_shared_lesson_ids(tenant.id),
+        )
+        .exclude(
+            source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
+            source_id__in=access._reported_message_public_ids(tenant.id),
+        )
+    )
+
+
 def list_absorbed(tenant) -> list[dict]:
-    """The transparency ledger — what the assistant absorbed (un-purged)."""
-    items = list(AbsorbedItem.objects.filter(tenant=tenant, purged_at__isnull=True).order_by("-absorbed_at"))
+    """The transparency ledger — what the assistant absorbed (un-purged).
+
+    Sources the viewer reported are hidden: a reported spark or chat message must
+    not keep showing its label in the reporter's ledger.
+    """
+    items = list(visible_absorbed_items(tenant).order_by("-absorbed_at"))
     handles = dict(
         NeighborProfile.objects.filter(tenant_id__in={i.from_tenant_id for i in items}).values_list(
             "tenant_id", "handle"
@@ -1574,7 +1602,7 @@ def list_threads(tenant) -> list[dict]:
         thread = membership.thread
         other_id = access._thread_other_party_id(thread, tenant.id)
         profile = NeighborProfile.objects.filter(tenant_id=other_id).first() if other_id else None
-        last = access.latest_message(thread)
+        last = access.latest_visible_message(thread, tenant.id)
         out.append(
             {
                 "thread_id": str(thread.id),
@@ -1585,7 +1613,7 @@ def list_threads(tenant) -> list[dict]:
                 "photo_url": access.photo_url(profile),
                 "unread": access.unread_count(thread, membership.last_read_seq, tenant.id),
                 "last_message": (last.text[:80] if last else ""),
-                "last_message_at": thread.last_message_at,
+                "last_message_at": last.created_at if last else None,
                 "muted": membership.muted,
                 "agent_absorb_enabled": membership.agent_absorb_enabled,
             }
@@ -1633,8 +1661,7 @@ def get_thread_messages(tenant, thread_id, cursor, limit) -> dict:
 
 def mark_thread_read(tenant, thread_id) -> dict:
     thread = access.assert_participant(tenant, thread_id)
-    last = access.latest_message(thread)
-    last_seq = last.seq if last else 0
+    last_seq = access.latest_seq(thread)
     if last_seq:
         FriendThreadMembership.objects.filter(thread=thread, tenant=tenant).update(last_read_seq=last_seq)
     return {"thread_id": str(thread.id), "last_read_seq": last_seq}
@@ -1670,7 +1697,7 @@ _HUMAN_UPDATE_KINDS = frozenset({"note", "progress", "milestone"})
 
 
 def _append_update(mission, tenant, user, kind, *, text="", payload=None):
-    return access.mission_updates().create(
+    return access.mission_updates_all().create(
         shared_goal=mission,
         tenant=tenant,
         user=user,
@@ -1678,19 +1705,6 @@ def _append_update(mission, tenant, user, kind, *, text="", payload=None):
         text=clean_text(text),
         payload=clean_payload(payload or {}),
     )
-
-
-def _assert_mission_member(tenant, mission_id, *, for_write=False):
-    """Return (mission, active membership) or raise NotFound (no-reveal IDOR)."""
-    mission = access.get_mission(mission_id)
-    if mission is None:
-        raise NotFound("No such mission.")
-    membership = access.mission_memberships().filter(shared_goal=mission, tenant=tenant, status="active").first()
-    if membership is None:
-        raise NotFound("No such mission.")
-    if for_write:
-        access.assert_project_writable(mission)
-    return mission, membership
 
 
 def _prepare_member_task(tenant, title, description):
@@ -1847,7 +1861,7 @@ def create_mission(
     ids = member_friendship_ids if member_friendship_ids is not None else [friendship_id]
     if not isinstance(ids, list) or (friendship_id and member_friendship_ids is not None):
         raise ValidationError("Supply member_friendship_ids or friendship_id.")
-    edges = [access.assert_neighbors(tenant, value) for value in ids]
+    edges = access.authorize_mission(tenant, A.CREATE, {"friendship_ids": ids, "user_id": user.id})
     title = clean_text(title, limit=120, required=True)
     mission = access.create_mission(
         tenant,
@@ -1876,7 +1890,7 @@ def create_mission(
 
 
 def list_missions(tenant, *, include_invited=False) -> list[dict]:
-    missions = list(access.missions_for(tenant, include_invited=include_invited))
+    missions = list(access.authorize_mission(tenant, A.INVITATIONS if include_invited else A.MISSIONS, {}))
     memberships = {
         m.shared_goal_id: m for m in access.mission_memberships().filter(shared_goal__in=missions, tenant=tenant)
     }
@@ -1886,7 +1900,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
             "title": mission.title,
             "status": "finished" if mission.status == "achieved" else mission.status,
             "finished_at": mission.achieved_at,
-            "target": mission.target,
+            "target": mission_target(mission.target),
             "target_date": mission.target_date,
             "version": mission.version,
             "my_commitment": memberships[mission.id].commitment,
@@ -1899,7 +1913,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
     ]
 
 
-def _mission_learning_updates(mission, *, viewer=None):
+def _mission_learning_updates(mission, *, viewer):
     """Newest 50 written updates, resolving live note metadata in bounded batches."""
 
     def payload_id(update, key):
@@ -1909,7 +1923,7 @@ def _mission_learning_updates(mission, *, viewer=None):
             return None
 
     candidates = (
-        access.mission_updates()
+        access.mission_updates_for(viewer=viewer)
         .filter(shared_goal=mission, kind__in=_HUMAN_UPDATE_KINDS | {"step_note"})
         .exclude(kind__in=_HUMAN_UPDATE_KINDS, text="")
         .order_by("-created_at", "-id")
@@ -1923,7 +1937,7 @@ def _mission_learning_updates(mission, *, viewer=None):
         references = {u.id: (payload_id(u, "note_id"), payload_id(u, "step_id")) for u in page if u.kind == "step_note"}
         notes = {
             n["id"]: n
-            for n in access.project_notes(mission, viewer=viewer)
+            for n in access.project_notes_visible(mission, viewer)
             .filter(id__in={note_id for note_id, _ in references.values() if note_id})
             .annotate(photo_count=Count("photos"))
             .values("id", "text", "photo_count")
@@ -1966,30 +1980,21 @@ def _mission_learning_updates(mission, *, viewer=None):
 def get_mission_detail(tenant, mission_id) -> dict:
     from . import projection
 
-    mission = access.get_mission(mission_id)
-    membership = (
-        access.mission_memberships()
-        .filter(shared_goal=mission, tenant=tenant, status__in=["active", "invited"])
-        .first()
-        if mission
-        else None
-    )
-    if membership is None:
-        raise NotFound("No such mission.")
+    grant = access.authorize_mission(tenant, A.DETAIL, {"mission_id": mission_id})
+    mission, membership = grant.goal, grant.member
     if membership.status == "invited":
-        access.assert_project_invitee(tenant, mission, membership)
         # Consent preview only: shared activity stays behind active membership.
         data = {
             "mission_id": str(mission.id),
             "title": mission.title,
             "status": "finished" if mission.status == "achieved" else mission.status,
             "finished_at": mission.achieved_at,
-            "target": mission.target,
+            "target": mission_target(mission.target),
             "members": [],
             "updates": [],
         }
     else:
-        data = projection.build_mission_status(mission)
+        data = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=set())
         updates = _mission_learning_updates(mission, viewer=tenant)
         profiles = {
             p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in={u.tenant_id for u, _ in updates})
@@ -2018,33 +2023,19 @@ def get_mission_detail(tenant, mission_id) -> dict:
 
 @transaction.atomic
 def decline_mission(tenant, mission_id) -> dict:
-    mission = access.get_mission(mission_id, lock=True)
-    membership = (
-        access.mission_memberships().select_for_update().filter(shared_goal=mission, tenant=tenant).first()
-        if mission
-        else None
-    )
-    if membership is None or membership.status not in {"invited", "declined"}:
-        raise NotFound("No such invitation.")
-    membership.status = "declined"
-    membership.save(update_fields=["status"])
+    grant = access.authorize_mission(tenant, A.DECLINE, {"mission_id": mission_id})
+    mission, membership = grant.goal, grant.member
+    if membership.status != "declined":
+        membership.status = "declined"
+        membership.save(update_fields=["status"])
     return {"mission_id": str(mission.id), "status": "declined"}
 
 
 @transaction.atomic
 def join_mission(tenant, user, mission_id, commitment="") -> dict:
-    mission = access.get_mission(mission_id, lock=True)
-    if mission is None:
-        raise NotFound("No such mission.")
-    membership = access.mission_memberships().select_for_update().filter(shared_goal=mission, tenant=tenant).first()
-    if membership is None or membership.status in {"declined", "removed"}:
-        raise NotFound("No such mission.")  # only invited members (friendship party) can join
-    if mission.status == "achieved":
-        from .project_services import Conflict
-
-        raise Conflict("This project is finished, so it can't be joined.")
+    grant = access.authorize_mission(tenant, A.JOIN, {"mission_id": mission_id, "user_id": user.id})
+    mission, membership = grant.goal, grant.member
     if membership.status != "active":
-        access.assert_project_invitee(tenant, mission, membership)
         membership.status = "active"
         membership.left_at = None
         if commitment:
@@ -2058,7 +2049,8 @@ def join_mission(tenant, user, mission_id, commitment="") -> dict:
 def leave_mission(tenant, mission_id) -> dict:
     from . import project_notifications, project_services
 
-    mission, membership = access.lock_project(tenant, mission_id, allow_finished=True)
+    grant = access.authorize_mission(tenant, A.LEAVE, {"mission_id": mission_id})
+    mission, membership = grant.goal, grant.member
     others = access.mission_memberships().filter(shared_goal=mission, status="active").exclude(id=membership.id)
     heir = None
     if membership.role == "owner" and not others.filter(role="owner").exists():
@@ -2077,6 +2069,7 @@ def leave_mission(tenant, mission_id) -> dict:
             "step_released",
             payload={"step_id": str(step.id), "membership_id": str(membership.id)},
         )
+    access.expire_member_actions(membership)
     membership.status = "left"
     membership.left_at = timezone.now()
     membership.save(update_fields=["status", "left_at"])
@@ -2089,7 +2082,7 @@ def leave_mission(tenant, mission_id) -> dict:
 
 @transaction.atomic
 def add_mission_update(tenant, user, mission_id, kind, text) -> dict:
-    mission, _membership = access.lock_project(tenant, mission_id)
+    mission = access.authorize_mission(tenant, A.UPDATE, {"mission_id": mission_id, "user_id": user.id}).goal
     if kind not in _HUMAN_UPDATE_KINDS:
         raise ValidationError("kind must be note, progress, or milestone.")
     update = _append_update(mission, tenant, user, kind, text=clean_text(text))
@@ -2108,14 +2101,11 @@ def add_mission_task(tenant, user, mission_id, *, title, description="", due_dat
 @transaction.atomic
 def update_mission(tenant, mission_id, *, expected_version, fields) -> tuple[dict, int]:
     """Owner-only optimistic edit, including legacy rename callers."""
-    from .project_permissions import can_edit_project
     from .project_services import _date
 
     if not isinstance(fields, dict) or set(fields) - {"title", "description", "target_date"} or not fields:
         raise ValidationError("Only title, description and target_date can be changed.")
-    mission, membership = access.lock_project(tenant, mission_id)
-    if not can_edit_project(membership.role):
-        raise PermissionDenied("Only a project owner can edit it.")
+    mission = access.authorize_mission(tenant, A.RENAME, {"mission_id": mission_id}).goal
     if expected_version is not None and type(expected_version) is not int:
         raise ValidationError("version must be an integer.")
     fields = dict(fields)
@@ -2149,7 +2139,7 @@ def propose_mission_task(tenant, mission_id, *, title, description="", due_date=
     """Agent proposes a Mission task for ITS OWN human (the proposing tenant must
     be an active member; the task is for THAT member only). Never writes another
     human's task. Idempotent per (member, mission, title)."""
-    mission, _membership = access.lock_project(tenant, mission_id)
+    mission = access.authorize_mission(tenant, A.NBHD_PROPOSE_MISSION_TASK, {"mission_id": mission_id}).goal
     title = clean_text(title, limit=120, required=True)
     description = clean_text(description)
     if not title:
@@ -2177,12 +2167,7 @@ def propose_mission_task(tenant, mission_id, *, title, description="", due_date=
 
 
 def list_pending_goal_actions(tenant) -> list[dict]:
-    actions = (
-        access.pending_goal_actions()
-        .filter(tenant=tenant, status="pending")
-        .select_related("shared_goal")
-        .order_by("-created_at")
-    )
+    actions = access.authorize_mission(tenant, A.ACTIONS, {}).select_related("shared_goal").order_by("-created_at")
     return [
         {
             "id": str(action.id),
@@ -2199,15 +2184,8 @@ def approve_goal_action(tenant, action_id) -> dict:
     """Human approve → mint the member's OWN local Task + append task_added."""
     from datetime import date
 
-    try:
-        action = (
-            access.pending_goal_actions()
-            .select_related("shared_goal")
-            .get(id=action_id, tenant=tenant, status="pending")
-        )
-    except (PendingGoalAction.DoesNotExist, ValueError, DjangoValidationError) as exc:
-        raise NotFound("No such proposal.") from exc
-    mission = action.shared_goal
+    grant = access.authorize_mission(tenant, A.APPROVE_TASK, {"action_id": action_id, "preflight": True})
+    mission, action = grant.goal, grant.target
     suggested = action.suggested or {}
     due_raw = suggested.get("due_date")
     try:
@@ -2216,20 +2194,13 @@ def approve_goal_action(tenant, action_id) -> dict:
         due_date = None
     title = clean_text(suggested.get("title") or "Mission task", limit=120, required=True)
     description = clean_text(suggested.get("description"))
-    _assert_mission_member(tenant, mission.id, for_write=True)
     prepared = _prepare_member_task(tenant, title, description)
     from . import project_services
 
     with transaction.atomic():
-        access.lock_project(tenant, mission.id)
-        action = (
-            access.pending_goal_actions()
-            .select_for_update()
-            .filter(id=action.id, tenant=tenant, status="pending")
-            .first()
-        )
-        if action is None:
-            raise NotFound("No such proposal.")
+        action = access.authorize_mission(
+            tenant, A.APPROVE_TASK, {"action_id": action_id, "mission_id": mission.id}
+        ).target
         _step, task = project_services.add_owned_step(
             tenant, tenant.user, mission.id, title=title, description=description, due_date=due_date, prepared=prepared
         )
@@ -2242,10 +2213,7 @@ def approve_goal_action(tenant, action_id) -> dict:
 
 @transaction.atomic
 def reject_goal_action(tenant, action_id) -> dict:
-    action = access.pending_goal_actions().filter(id=action_id, tenant=tenant, status="pending").first()
-    if action is None:
-        raise NotFound("No such proposal.")
-    access.lock_project(tenant, action.shared_goal_id, allow_finished=True)
+    action = access.authorize_mission(tenant, A.REJECT_TASK, {"action_id": action_id}).target
     action.status = "rejected"
     action.resolved_at = timezone.now()
     action.save(update_fields=["status", "resolved_at"])
@@ -2257,15 +2225,12 @@ def runtime_missions(tenant) -> list[dict]:
     from . import projection
 
     out: list[dict] = []
-    for mission in access.missions_for(tenant):
+    for mission in access.authorize_mission(tenant, A.NBHD_MISSION_CONTEXT, {}):
         membership = access.mission_memberships().filter(shared_goal=mission, tenant=tenant, status="active").first()
-        status = projection.build_mission_status(mission)
+        status = projection.build_mission_status(mission, viewer=tenant, hidden_member_ids=set())
         status["my_commitment"] = membership.commitment if membership else ""
         out.append(_fence_mission_status(status, _handle_for(tenant.id), _handle_for(mission.created_by_id)))
     return out
-
-
-_MISSION_TARGET_KEYS = frozenset({"metric", "unit", "cadence", "value", "aid_kind"})
 
 
 def _fence_mission_status(status: dict, my_handle, creator_handle) -> dict:
@@ -2275,18 +2240,10 @@ def _fence_mission_status(status: dict, my_handle, creator_handle) -> dict:
     # Any member may have written these; name no author unless it is someone else's.
     author = None if creator_handle == my_handle else creator_handle
     status["title"] = fence(status.get("title", ""), None)
-    target = status.get("target")
-    # Only the keys the product defines, numbers kept, every string fenced; anything
-    # else (extra keys, nested objects, lists) is dropped — the key itself is free text.
-    status["target"] = (
-        {
-            key: fence(value, author) if isinstance(value, str) else value
-            for key, value in target.items()
-            if key in _MISSION_TARGET_KEYS and isinstance(value, (str, int, float, bool))
-        }
-        if isinstance(target, dict)
-        else {}
-    )
+    status["target"] = {
+        key: fence(value, author) if isinstance(value, str) else value
+        for key, value in mission_target(status.get("target")).items()
+    }
     for member in status.get("members", []):
         if my_handle and member.get("handle") == my_handle:
             continue

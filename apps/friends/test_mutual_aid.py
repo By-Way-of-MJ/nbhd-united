@@ -158,7 +158,7 @@ class MissionLearningUpdatesTests(TestCase):
         for kind in ["note", "progress", "milestone"]:
             services.add_mission_update(self.a, self.a.user, self.mission.id, kind, f"Written {kind}")
             for blank in ["", " \t\n\u2003"]:
-                access.mission_updates().create(shared_goal=self.mission, tenant=self.a, kind=kind, text=blank)
+                access.mission_updates_all().create(shared_goal=self.mission, tenant=self.a, kind=kind, text=blank)
         rows = self.history()
         self.assertEqual([r["text"] for r in rows], ["Written milestone", "Written progress", "Written note"])
         self.assertEqual(rows[-1]["author_name"], "Aya")
@@ -194,7 +194,7 @@ class MissionLearningUpdatesTests(TestCase):
         update.text = "Stale text"
         update.save(update_fields=["text"])
         missing, _ = self.step_note("Gone")
-        access.project_notes(self.mission).filter(id=missing.id).delete()
+        access.project_notes_all(self.mission).filter(id=missing.id).delete()
         self.step_note(" \t\n")
         self.assertEqual(self.history(), [])
 
@@ -210,7 +210,7 @@ class MissionLearningUpdatesTests(TestCase):
         for index in range(55):
             services.add_mission_update(self.a, self.a.user, self.mission.id, "note", str(index))
         for _ in range(55):
-            access.mission_updates().create(shared_goal=self.mission, tenant=self.a, kind="note", text=" \t\n")
+            access.mission_updates_all().create(shared_goal=self.mission, tenant=self.a, kind="note", text=" \t\n")
             services._append_update(
                 self.mission, self.a, self.a.user, "step_note", text="Missing", payload={"note_id": str(uuid.uuid4())}
             )
@@ -246,7 +246,7 @@ class MissionLearningUpdatesTests(TestCase):
 
     def test_malformed_note_references_are_skipped(self):
         for payload in [{}, {"note_id": "bad"}, {"note_id": ["bad"]}, ["bad"], None]:
-            access.mission_updates().create(
+            access.mission_updates_all().create(
                 shared_goal=self.mission, tenant=self.a, kind="step_note", text="Bad reference", payload=payload or {}
             )
         self.assertEqual(self.history(), [])

@@ -157,7 +157,7 @@ class MissionLifecycleTests(TestCase):
             members, list(access.mission_memberships().filter(shared_goal=self.goal).values("id", "role", "status"))
         )
         for kind, actor in [("project_finished", self.owner), ("project_reopened", self.coowner)]:
-            update = access.mission_updates().get(shared_goal=self.goal, kind=kind)
+            update = access.mission_updates_all().get(shared_goal=self.goal, kind=kind)
             self.assertEqual((update.tenant_id, update.user_id), (actor.id, actor.user.id))
         self.assertFalse(
             {"project_finished", "project_reopened"}
@@ -201,7 +201,7 @@ class MissionLifecycleTests(TestCase):
 
     def test_finished_invitee_can_decline_but_join_has_invitee_copy(self):
         self.finish()
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         invitee = self.jwt(self.invitee)
         response = invitee.post(self.base + "join/", {}, format="json")
         self.assertEqual((response.status_code, response.json()), (409, FINISHED_JOIN))
@@ -217,7 +217,7 @@ class MissionLifecycleTests(TestCase):
         for actor in [self.owner, self.member, self.removed, self.stranger]:
             self.assertEqual(self.jwt(actor).post(self.base + "decline/", {}, format="json").status_code, 404)
         self.assertEqual(self.version(), 1)
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
 
     def test_finished_legacy_proposal_can_be_rejected_but_not_approved_or_created(self):
         self.finish()
@@ -292,12 +292,16 @@ class MissionLifecycleTests(TestCase):
     def test_finished_owner_can_delete_and_plan_flag_requires_active_owner_at_any_status(self):
         _step, task = projects.add_owned_step(self.member, self.member.user, self.goal.id, title="Keep private work")
         self.finish()
-        for status in ["active", "achieved", "abandoned", "expired"]:
+        for status in ["active", "achieved", "expired"]:
             SharedGoal.objects.filter(id=self.goal.id).update(status=status)
             for actor in [self.owner, self.coowner, self.member]:
                 response = self.jwt(actor).get(self.base + "plan/")
                 self.assertEqual(response.status_code, 200, response.data)
                 self.assertEqual(response.data["can_delete_project"], actor != self.member)
+        SharedGoal.objects.filter(id=self.goal.id).update(status="abandoned")
+        for actor in [self.owner, self.coowner, self.member]:
+            response = self.jwt(actor).get(self.base + "plan/")
+            self.assertEqual((response.status_code, response.json()), (404, {"detail": "No such mission."}))
         SharedGoal.objects.filter(id=self.goal.id).update(status="achieved")
         for actor in [self.member, self.invitee, self.removed, self.stranger]:
             response = self.jwt(actor).post(self.base + "delete/", {}, format="json")
@@ -408,13 +412,13 @@ class MissionLifecycleTests(TestCase):
             self.finish()
             return result
 
-        before = access.project_notes(self.goal).count()
+        before = access.project_notes_all(self.goal).count()
         with patch.object(project_notes, "prepare", side_effect=finish_while_preparing):
             response = self.jwt(self.owner).post(
                 self.base + f"steps/{self.step.id}/notes/", {"text": "Too late"}, format="json"
             )
         self.assertEqual((response.status_code, response.json()), (409, FINISHED))
-        self.assertEqual(access.project_notes(self.goal).count(), before)
+        self.assertEqual(access.project_notes_all(self.goal).count(), before)
 
     def test_finish_between_step_acceptance_preparation_and_commit_refuses_private_task(self):
         projects.ask(self.owner, self.owner.user, self.goal.id, self.step.id, [str(self.members[self.member.id].id)])
@@ -535,7 +539,7 @@ class MissionLifecycleTests(TestCase):
             self.coowner, self.coowner.user, self.goal.id, self.members[self.member.id].id, {"version": 0}
         )
         for kind in ["step_released", "member_left"]:
-            row = access.mission_updates().get(shared_goal=self.goal, kind=kind)
+            row = access.mission_updates_all().get(shared_goal=self.goal, kind=kind)
             self.assertEqual((row.tenant_id, row.user_id), (self.member.id, self.member.user.id))
             self.assertEqual(row.payload["membership_id"], str(self.members[self.member.id].id))
             self.assertEqual(row.payload["removed_by_membership_id"], str(self.members[self.coowner.id].id))
@@ -548,7 +552,7 @@ class MissionLifecycleTests(TestCase):
             related_ref={"pillar": "friends", "object_type": "shared_goal", "object_id": str(self.goal.id)},
         )
         self.finish()
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         for private_task in [task, legacy]:
             with self.subTest(object_type=private_task.related_ref["object_type"]):
                 with self.assertNoLogs("apps.friends.task_links", level="WARNING"):
@@ -556,7 +560,7 @@ class MissionLifecycleTests(TestCase):
                 self.assertEqual(Task.objects.get(id=private_task.id).status, "done")
         step.refresh_from_db()
         self.assertEqual(step.status, "open")
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
 
 
 # One independently named regression for each public write entry point. Valid
@@ -632,14 +636,14 @@ def _write_case(method, url, data):
             PendingProjectAction.objects.filter(id=self.proposal["proposal_id"]).update(
                 status="pending", resolved_at=None
             )
-        before = access.mission_updates().filter(shared_goal=self.goal).count()
+        before = access.mission_updates_all().filter(shared_goal=self.goal).count()
         with patch("apps.friends.project_notes.prepare") as prepare:
             response = getattr(self.jwt(self.owner), method)(url(self), data(self), format="json")
         self.assertEqual(response.status_code, 409, response.data)
         self.assertEqual(response.json(), FINISHED_JOIN if url(self).endswith("/join/") else FINISHED)
         prepare.assert_not_called()
         self.assertEqual(self.version(), 1)
-        self.assertEqual(access.mission_updates().filter(shared_goal=self.goal).count(), before)
+        self.assertEqual(access.mission_updates_all().filter(shared_goal=self.goal).count(), before)
         self.assertEqual(
             PendingProjectAction.objects.get(id=self.proposal["proposal_id"]).status,
             "pending" if waiting else "expired",
@@ -651,3 +655,125 @@ def _write_case(method, url, data):
 
 for name, case in WRITE_CASES.items():
     setattr(MissionLifecycleTests, "test_finished_blocks_" + name, _write_case(*case))
+
+
+@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+class DeletedMissionTests(TestCase):
+    setUp = MissionLifecycleTests.setUp
+    jwt = MissionLifecycleTests.jwt
+
+    def assert_join_denied(self, actor):
+        from rest_framework.exceptions import NotFound
+
+        projects.delete_project(self.owner, self.goal.id)
+        member = self.members[actor.id]
+        member.refresh_from_db()
+        self.assertEqual(member.status, "left")
+        joined = access.mission_updates_all().filter(shared_goal=self.goal, kind="joined")
+        before = joined.count()
+
+        with self.assertRaises(NotFound) as missing:
+            services.join_mission(actor, actor.user, uuid4())
+        with self.assertRaises(NotFound) as deleted:
+            services.join_mission(actor, actor.user, self.goal.id)
+        self.assertEqual(deleted.exception.detail, missing.exception.detail)
+        self.assertEqual(str(deleted.exception.detail), "No such mission.")
+        member.refresh_from_db()
+        self.assertEqual(member.status, "left")
+        self.assertEqual(joined.count(), before)
+
+        client = self.jwt(actor)
+        for url in [self.base + "plan/", self.base]:
+            response = client.get(url)
+            self.assertEqual((response.status_code, response.json()), (404, {"detail": "No such mission."}))
+
+    def test_deleted_project_denies_former_member_join(self):
+        self.assert_join_denied(self.member)
+
+    def test_deleted_project_denies_creator_join(self):
+        self.assert_join_denied(self.owner)
+
+    def test_deleted_project_denies_stale_owner_invites(self):
+        from rest_framework.exceptions import NotFound
+
+        projects.delete_project(self.owner, self.goal.id)
+        # A creator who already rejoined through the old bug must not be able to reinvite anyone.
+        SharedGoalMembership.objects.filter(pk=self.members[self.owner.id].pk).update(status="active", left_at=None)
+        with self.assertRaisesMessage(NotFound, "No such mission."):
+            projects.add_members(self.owner, self.goal.id, [str(self.edges[1].id)])
+        self.members[self.member.id].refresh_from_db()
+        self.assertEqual(self.members[self.member.id].status, "left")
+        self.assertEqual(services.runtime_missions(self.owner), [])
+        self.assertEqual(services.list_missions(self.owner), [])
+
+    def test_deleted_project_hides_pending_task_and_prep(self):
+        from rest_framework.exceptions import NotFound
+
+        from . import project_prep
+
+        step, _ = projects.add_owned_step(self.owner, self.owner.user, self.goal.id, title="Water")
+        with patch.object(project_prep, "run_soon"):
+            prep = project_prep.start(self.owner, self.owner.user, self.goal.id, step.id)
+        projects.delete_project(self.owner, self.goal.id)
+        self.assertEqual(services.list_pending_goal_actions(self.owner), [])
+        prep.refresh_from_db()
+        self.assertEqual((prep.status, prep.doc_slug), ("stopped", ""))
+        stopped_at = prep.updated_at
+        with self.assertRaises(NotFound):
+            project_prep.stop(self.owner, self.goal.id, step.id)
+        prep.refresh_from_db()
+        self.assertEqual((prep.status, prep.doc_slug, prep.updated_at), ("stopped", "", stopped_at))
+
+    def test_deleted_project_refuses_queued_nudge_claims(self):
+        due = timezone.now().date()
+        step, _ = projects.add_owned_step(self.owner, self.owner.user, self.goal.id, title="Water", due_date=due)
+        assignment = access.project_assignments(self.goal).get(step=step)
+        projects.delete_project(self.owner, self.goal.id)
+        self.assertFalse(access.claim_due_nudge(self.owner, assignment.id, due))
+        self.assertFalse(access.claim_still_yours_nudge(self.owner, assignment.id, due))
+        assignment.refresh_from_db()
+        self.assertIsNone(assignment.due_nudged_for)
+        self.assertIsNone(assignment.still_yours_nudged_for)
+
+    @override_settings(PROJECTS_V2_TENANT_IDS="")
+    def test_deletion_during_digest_stops_remaining_claims(self):
+        from . import digest
+
+        def delete_after_first_delivery(tenant, missions, *, now=None):
+            if deliver.call_count == 1:
+                projects.delete_project(self.owner, self.goal.id)
+
+        with patch.object(digest, "_deliver_digest", side_effect=delete_after_first_delivery) as deliver:
+            digest.run_weekly_mission_digest()
+        self.assertEqual(deliver.call_count, 1)
+        claimed = SharedGoalMembership.objects.filter(shared_goal=self.goal).exclude(last_digest_window="")
+        self.assertEqual(claimed.count(), 1)
+
+    def test_deleted_project_expires_pending_legacy_actions(self):
+        self.assertEqual(self.legacy_proposal.status, "pending")
+        projects.delete_project(self.owner, self.goal.id)
+        self.legacy_proposal.refresh_from_db()
+        self.assertEqual(self.legacy_proposal.status, "expired")
+        self.assertIsNotNone(self.legacy_proposal.resolved_at)
+
+    def test_deleted_project_denies_claims_and_reads_with_stale_active_membership(self):
+        from . import project_prep
+        from .models import PendingGoalAction
+
+        due = timezone.now().date()
+        step, _ = projects.add_owned_step(self.owner, self.owner.user, self.goal.id, title="Water", due_date=due)
+        assignment = access.project_assignments(self.goal).get(step=step)
+        with patch.object(project_prep, "run_soon"):
+            project_prep.start(self.owner, self.owner.user, self.goal.id, step.id)
+
+        projects.delete_project(self.owner, self.goal.id)
+        # Simulate an old rejoin and pending rows that escaped delete-time expiry.
+        SharedGoalMembership.objects.filter(pk=assignment.membership_id).update(status="active", left_at=None)
+        PendingGoalAction.objects.filter(pk=self.legacy_proposal.pk).update(status="pending", resolved_at=None)
+        PendingProjectAction.objects.filter(pk=self.proposal["proposal_id"]).update(status="pending", resolved_at=None)
+
+        self.assertFalse(access.claim_due_nudge(self.owner, assignment.id, due))
+        self.assertFalse(access.claim_still_yours_nudge(self.owner, assignment.id, due))
+        self.assertFalse(access.my_step_preps(self.owner).exists())
+        self.assertEqual(services.list_pending_goal_actions(self.owner), [])
+        self.assertFalse(access.my_project_proposals(self.owner).exists())

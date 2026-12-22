@@ -261,13 +261,16 @@ export function DraftReviewPanel({ draftId, onClose, onStarted }: { draftId: str
     setError("");
     try {
       await discardProjectDraft(draftId);
-      void qc.invalidateQueries({ queryKey: ["project-drafts"] });
-      emitToast("Draft discarded.", "success");
-      onClose();
     } catch (err) {
-      setError(projectError(err));
-      setWorking(false);
+      if ((err as { status?: number } | null)?.status !== 404) {
+        setError(projectError(err));
+        setWorking(false);
+        return;
+      }
     }
+    void qc.invalidateQueries({ queryKey: ["project-drafts"] });
+    emitToast("Draft discarded.", "success");
+    onClose();
   };
 
   return (

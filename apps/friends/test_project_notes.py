@@ -287,7 +287,7 @@ class StepNotesTests(_NotesFixture, TestCase):
         deleted = self.post(self.b, "Deleted excluded").json()
         self.client_for(self.a).delete(self.note_url(deleted))
         with self.assertNumQueries(1):
-            rows = list(access.newest_shared_notes(self.goal))
+            rows = list(access.newest_shared_notes(self.goal, viewer=self.a))
         self.assertEqual(len(rows), 3)
         context = project_assistant.runtime_context(self.a)
         notes = context["projects"][0]["other_steps"][0]["shared_notes"]

@@ -10,6 +10,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.friends import access as mission_access
+from apps.friends.mission_actions import MissionAction
 from apps.router.chat_gates import chat_shape_enabled, ios_paywall_refuses
 from apps.router.chat_shape import SHAPE_BUDGET_SECONDS, ChatShapeRequest, ChatShapeResponse, shape_chat
 from apps.tenants.throttling import _UserScopedThrottle
@@ -38,6 +40,8 @@ class ChatShapeView(APIView):
         tenant = None
         try:
             tenant = getattr(request.user, "tenant", None)
+            if tenant:
+                tenant = mission_access.authorize_mission(tenant, MissionAction.SHAPE, {"user_id": request.user.id})
             # iOS paywall (dark by default): a paused tenant on a paywall>=2 build gets
             # the existing "unavailable" answer (no panel) and no model call. Only
             # where shape is enabled: a tenant outside CHAT_SHAPE_TENANT_IDS keeps

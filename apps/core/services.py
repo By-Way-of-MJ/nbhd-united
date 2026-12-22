@@ -14,7 +14,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 from django.conf import settings
 from django.db import transaction
@@ -77,7 +77,7 @@ def _advance_onboarding_on_ready(tenant: Tenant) -> None:
         logger.debug("core onboarding advance-on-ready failed", exc_info=True)
 
 
-def gather_meditation_signals(tenant: Tenant) -> dict:
+def gather_meditation_signals(tenant: Tenant, *, force_trends: bool = False) -> dict:
     """Raw, consented signals the LLM draws on to compose today's meditation.
 
     Returns RAW evidence; the LLM (``apps.core.compose``), not a backend formula,
@@ -93,9 +93,14 @@ def gather_meditation_signals(tenant: Tenant) -> dict:
       ``apps.lessons.agent_context.build_star_context``; one optional star, with
       a cooldown covering the last three playable sits.
     * recent consented user chat and explicitly owner-authored quick logs.
+    * behind ``MEDITATION_TRENDS_TENANT_IDS`` (or ``force_trends``), only
+      counted labels from saved daily digests — never raw words, stars or goals.
 
     """
     signals: dict = {"tenant_id": str(tenant.id)}
+    from apps.router.chat_gates import _tenant_allowed
+
+    trends_mode = force_trends or _tenant_allowed(tenant, "MEDITATION_TRENDS_TENANT_IDS")
     try:
         profile = CoreProfile.objects.filter(tenant=tenant).first()
         if profile:
@@ -109,27 +114,50 @@ def gather_meditation_signals(tenant: Tenant) -> dict:
     try:
         recent = _recent_meditation_entries(tenant)
         if recent:
+            if trends_mode:
+                recent = _trends_recent_meditations(recent)
             signals["recent_meditations"] = recent
     except Exception:
         logger.debug("gather_meditation_signals: recent-meditations read failed", exc_info=True)
-    try:
-        stars = _meditation_stars(tenant)
-        if stars:
-            signals["constellation_stars"] = stars
-    except Exception:
-        logger.debug("gather_meditation_signals: constellation read failed", exc_info=True)
-    try:
-        words = _recent_user_words(tenant)
-        if words:
-            signals["recent_user_words"] = words
-    except Exception:
-        logger.debug("gather_meditation_signals: user-words read failed", exc_info=True)
-    try:
-        goals = _active_goal_titles(tenant)
-        if goals:
-            signals["active_goals"] = goals
-    except Exception:
-        logger.debug("gather_meditation_signals: goals read failed", exc_info=True)
+    if not trends_mode:
+        try:
+            stars = _meditation_stars(tenant)
+            if stars:
+                signals["constellation_stars"] = stars
+        except Exception:
+            logger.debug("gather_meditation_signals: constellation read failed", exc_info=True)
+        try:
+            words = _recent_user_words(tenant)
+            if words:
+                signals["recent_user_words"] = words
+        except Exception:
+            logger.debug("gather_meditation_signals: user-words read failed", exc_info=True)
+        try:
+            goals = _active_goal_titles(tenant)
+            if goals:
+                signals["active_goals"] = goals
+        except Exception:
+            logger.debug("gather_meditation_signals: goals read failed", exc_info=True)
+    if trends_mode:
+        try:
+            from apps.common.tenant_tz import tenant_today
+            from apps.insights.day_digest import day_trends, ensure_recent_digests
+
+            today = tenant_today(tenant)
+        except Exception:
+            today = None
+            logger.debug("gather_meditation_signals: trend day read failed")
+        if today is not None:
+            try:
+                ensure_recent_digests(tenant, today=today)
+            except Exception:
+                logger.debug("gather_meditation_signals: digest refresh failed")
+            try:
+                trends = day_trends(tenant, today=today)
+                if trends.get("days_with_signal", 0) > 0:
+                    signals["day_trends"] = trends
+            except Exception:
+                logger.debug("gather_meditation_signals: day-trends read failed")
     # Fuel is consent-scoped: only surface a recent-activity line when the tenant
     # has Fuel enabled (the same enablement gate the Fuel plugin/UI honor).
     if getattr(tenant, "fuel_enabled", False):
@@ -144,6 +172,24 @@ def gather_meditation_signals(tenant: Tenant) -> dict:
     # can gently orient toward it. Do NOT import the Purpose model yet — it is
     # built in a parallel branch; wire this once that model is on main.
     return signals
+
+
+def _trends_recent_meditations(entries: list[dict]) -> list[dict]:
+    """Reduce recent sits to timing/title and safe lesson labels for trends mode.
+
+    Themes and lesson prose can carry user-authored specifics, so they never ride
+    along when the writer is supposed to see only counted trends.
+    """
+    safe: list[dict] = []
+    for entry in entries:
+        trimmed = {"date": entry.get("date", ""), "title": entry.get("title", "")}
+        lesson = entry.get("lesson")
+        if isinstance(lesson, dict) and lesson:
+            lesson_trimmed = {key: lesson[key] for key in ("tradition", "teaching_slug", "intention") if key in lesson}
+            if lesson_trimmed:
+                trimmed["lesson"] = lesson_trimmed
+        safe.append(trimmed)
+    return safe
 
 
 def _recent_meditation_entries(tenant: Tenant, *, limit: int = 20) -> list[dict]:
@@ -260,6 +306,33 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
     owner attribution and do not depend on chat recall being enabled.
     """
     from apps.common.tenant_tz import tenant_tz
+
+    if days < 1 or limit < 1 or cap < 12:
+        return []
+    today = timezone.now().astimezone(tenant_tz(tenant)).date()
+    first_day = today - timedelta(days=days - 1)
+    return _own_words_between(tenant, first_day, today, limit=limit, cap=cap)
+
+
+def _own_words_between(
+    tenant: Tenant,
+    first_day: date,
+    last_day: date,
+    *,
+    limit: int,
+    cap: int,
+    stats: dict | None = None,
+) -> list[str]:
+    """Bounded owner-only excerpts, newest first, across tenant-local days.
+
+    ``first_day`` and ``last_day`` are tenant-local calendar dates, inclusive.
+    Chat recall is opt-in and starts at its birthday. App private/on-device turns
+    never enter server-side meditation context. Quick logs have their own explicit
+    owner attribution and do not depend on chat recall being enabled.
+    """
+    if stats is not None:
+        stats["unconfirmed"] = 0
+    from apps.common.tenant_tz import tenant_tz
     from apps.journal.md_utils import format_author_suffix
     from apps.journal.models import Document
     from apps.pii.authoring import truncate_placeholder_safe
@@ -267,13 +340,15 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
     from apps.router import enc_columns, enc_read
     from apps.router.models import AppChatMessage, ConversationTurn
 
-    if days < 1 or limit < 1 or cap < 12:
+    if first_day > last_day or limit < 1 or cap < 12:
         return []
     now = timezone.now()
     tz = tenant_tz(tenant)
     today = now.astimezone(tz).date()
-    first_day = today - timedelta(days=days - 1)
+    # For a past day range, ``now`` ends at the close of ``last_day`` in tenant tz.
+    upper = now if last_day >= today else datetime.combine(last_day, time.max, tzinfo=tz)
     since = datetime.combine(first_day, time.min, tzinfo=tz)
+    day_span = (last_day - first_day).days + 1
     candidates = []
     # Bound the scan before filtering phatic messages; never scan full transcripts.
     scan_limit = limit * 8
@@ -285,7 +360,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 tenant=tenant,
                 source=AppChatMessage.Source.TENANT,
                 created_at__gte=chat_since,
-                created_at__lte=now,
+                created_at__lte=upper,
             )
             .order_by("-created_at", "-id")
             .only("created_at", "user_text", "user_text_enc")[:scan_limit]
@@ -299,7 +374,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
         candidates.extend((m.created_at, text.reveal()) for m, text in zip(messages, texts))
         # ConversationTurn is already placeholder-space; it has no encrypted sidecar.
         candidates.extend(
-            ConversationTurn.objects.filter(tenant=tenant, created_at__gte=chat_since, created_at__lte=now)
+            ConversationTurn.objects.filter(tenant=tenant, created_at__gte=chat_since, created_at__lte=upper)
             .order_by("-created_at", "-id")
             .values_list("created_at", "user_text")[:scan_limit]
         )
@@ -312,10 +387,10 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 tenant=tenant,
                 kind="daily",
                 slug__gte=str(first_day),
-                slug__lte=str(today),
+                slug__lte=str(last_day),
             )
             .order_by("-slug")
-            .values_list("slug", "markdown")[:days]
+            .values_list("slug", "markdown")[:day_span]
         )
         for slug, markdown in docs:
             # Do not slice raw text across a possible PII span before detection.
@@ -332,7 +407,7 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
                 except ValueError:
                     continue
                 body = re.split(r"(?m)^#{1,6}\s", markdown[match.end() : 32000], maxsplit=1)[0]
-                if stamp <= now:
+                if stamp <= upper:
                     candidates.append((stamp, body))
 
     out = []
@@ -364,8 +439,12 @@ def _recent_user_words(tenant: Tenant, *, days: int = 3, limit: int = 8, cap: in
             )
         except Exception:
             logger.warning("meditation user-words redaction failed; excerpt omitted")
+            if stats is not None:
+                stats["unconfirmed"] += 1
             continue
         if not outcome.confirmed:
+            if stats is not None:
+                stats["unconfirmed"] += 1
             continue
         out.append(f"{stamp.astimezone(tz).date()}: {truncate_placeholder_safe(outcome.text, cap)}")
     return out

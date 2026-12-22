@@ -32,6 +32,7 @@ from apps.pii.redactor import reuse_detections
 
 from . import access, services
 from . import project_services as projects
+from .mission_actions import MissionAction as A
 from .project_contracts import OWN_SIDE_KINDS, ProjectChange, ProjectDraftSpec, ProjectProposalSpec
 from .project_flags import projects_v2_enabled
 from .project_hygiene import (  # noqa: F401 — re-exported; callers import them from here
@@ -66,13 +67,15 @@ def keep_step_notes(tenant, task_id, incoming: str) -> tuple[str, str | None]:
     at all must not wipe what I told it last week. Sending the old notes back with
     more on the end adds only the new part. The caller saves only if the row still
     holds the returned snapshot. Any other Task: unchanged, snapshot None."""
-    from apps.journal.models import Task
-
-    task = Task.objects.filter(tenant=tenant, id=task_id).only("id", "tenant_id", "description").first()
+    task = (
+        access.authorize_mission(tenant, A.NBHD_TASK_UPDATE, {"task_id": task_id})
+        .only("id", "tenant_id", "description")
+        .first()
+    )
     if task is None:
         return incoming, None
     with access.backstop_service_context():
-        if access.assignment_for_task(task) is None:
+        if access.authorize_mission(tenant, A.NBHD_TASK_UPDATE, {"linked_task": task, "preflight": True}) is None:
             return incoming, None
     stored = task.description or ""
     # Compare ignoring spacing, so a CRLF or re-wrapped echo is still seen as one.
@@ -109,9 +112,7 @@ def runtime_context(tenant) -> dict:
     # zone, so the assistant relays day counts instead of doing date math. One date
     # for the whole reply, so a read that straddles midnight cannot disagree with itself.
     today = tenant_today(tenant)
-    out = [
-        _project_context(tenant, m, today) for m in access.my_active_project_memberships(tenant, include_finished=True)
-    ]
+    out = [_project_context(tenant, m, today) for m in access.authorize_mission(tenant, A.NBHD_PROJECT_CONTEXT, {})]
     _mark_gone_quiet(out, today)
     cache.set(_taint_key(tenant), timezone.now().isoformat(), TAINT_WINDOW_SECONDS)
     return {
@@ -324,7 +325,9 @@ def _project_context(tenant, membership, today) -> dict:
         for s in plan["steps"]
         if any(a["membership_id"] == str(membership.id) and a["status"] == "asked" for a in s.get("assignments", []))
     ]
-    note_count = access.mission_updates().filter(shared_goal=goal, kind=SharedGoalUpdate.Kind.NOTE).count()
+    note_count = (
+        access.mission_updates_for(viewer=tenant).filter(shared_goal=goal, kind=SharedGoalUpdate.Kind.NOTE).count()
+    )
     return {
         "mission_id": str(goal.id),
         "status": plan["status"],
@@ -374,25 +377,25 @@ def _uuid(value):
 # ── Drafts ───────────────────────────────────────────────────────────────────
 
 
-def _validate_draft_people(tenant, spec: ProjectDraftSpec) -> None:
+def _validate_draft_people(tenant, spec: ProjectDraftSpec) -> dict:
     neighbors = access.my_neighbor_edges_by_handle(tenant)
     for step in spec.steps:
         owner = (step.owner or "").lstrip("@").lower()
         if owner and owner != "me" and owner not in neighbors:
             raise ValidationError(f"step {step.key}: owner @{owner} isn't one of your neighbors")
+    return neighbors
 
 
 def create_draft(tenant, raw) -> dict:
     """The assistant writes a PRIVATE draft for its own human. Shares nothing."""
-    if not projects_v2_enabled(tenant):
-        raise PermissionDenied("Shared projects aren't enabled for this account yet.")
+    drafts = access.authorize_mission(tenant, A.NBHD_PROJECT_DRAFT, {})
     try:
         spec = ProjectDraftSpec.model_validate(raw if isinstance(raw, dict) else {})
     except PydanticValidationError as exc:
         raise _pydantic_error(exc) from exc
     _validate_draft_people(tenant, spec)
     since = timezone.now() - timedelta(days=1)
-    if access.my_project_drafts(tenant).filter(created_at__gte=since).count() >= DRAFTS_PER_DAY:
+    if drafts.filter(created_at__gte=since).count() >= DRAFTS_PER_DAY:
         raise ValidationError("That's enough drafts for today — let your human review the ones waiting.")
     draft = access.create_project_draft(
         tenant, payload=spec.model_dump(mode="json"), source="chat", expires_at=timezone.now() + DRAFT_TTL
@@ -414,14 +417,12 @@ def list_drafts(tenant) -> list[dict]:
             "step_count": len(d.payload.get("steps", [])),
             "created_at": d.created_at.isoformat(),
         }
-        for d in access.my_project_drafts(tenant).order_by("-created_at")[:20]
+        for d in access.authorize_mission(tenant, A.DRAFTS, {}).order_by("-created_at")[:20]
     ]
 
 
 def get_draft(tenant, draft_id) -> dict:
-    draft = access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).first()
-    if draft is None:
-        raise NotFound("No such draft.")
+    draft = access.authorize_mission(tenant, A.DRAFT, {"draft_id": draft_id})
     neighbors = access.my_neighbor_edges_by_handle(tenant)
     return {
         "draft_id": str(draft.id),
@@ -431,10 +432,9 @@ def get_draft(tenant, draft_id) -> dict:
     }
 
 
+@transaction.atomic
 def update_draft(tenant, draft_id, raw) -> dict:
-    draft = access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).first()
-    if draft is None:
-        raise NotFound("No such draft.")
+    draft = access.authorize_mission(tenant, A.EDIT_DRAFT, {"draft_id": draft_id})
     try:
         spec = ProjectDraftSpec.model_validate(raw if isinstance(raw, dict) else {})
     except PydanticValidationError as exc:
@@ -445,20 +445,19 @@ def update_draft(tenant, draft_id, raw) -> dict:
     return {"draft_id": str(draft.id)}
 
 
+@transaction.atomic
 def delete_draft(tenant, draft_id) -> None:
-    access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).delete()
+    access.authorize_mission(tenant, A.DELETE_DRAFT, {"draft_id": draft_id}).delete()
 
 
 def publish_draft(tenant, user, draft_id, extra_member_friendship_ids=None) -> dict:
     """The HUMAN starts the project from a draft: invites the suggested owners (and
     any extra neighbors), lays out milestones/steps/dependencies, asks each owner.
     Owners still answer every ask; "me" steps are taken by the human."""
-    draft = access.my_project_drafts(tenant).filter(id=_uuid(draft_id)).first()
-    if draft is None:
-        raise NotFound("No such draft.")
+    scope = {"draft_id": draft_id, "user_id": user.id}
+    draft = access.authorize_mission(tenant, A.PUBLISH, {**scope, "preflight": True})
     spec = ProjectDraftSpec.model_validate(draft.payload)
-    _validate_draft_people(tenant, spec)
-    neighbors = access.my_neighbor_edges_by_handle(tenant)
+    neighbors = _validate_draft_people(tenant, spec)
     owner_handles = {(s.owner or "").lstrip("@").lower() for s in spec.steps} - {"", "me"}
     friendship_ids = {str(neighbors[h].id) for h in owner_handles}
     friendship_ids |= {str(f) for f in (extra_member_friendship_ids or [])}
@@ -482,6 +481,10 @@ def publish_draft(tenant, user, draft_id, extra_member_friendship_ids=None) -> d
     goal = None
     try:
         with suppress_refresh(), transaction.atomic():
+            locked = access.authorize_mission(tenant, A.PUBLISH, scope)
+            if locked.payload != draft.payload:
+                raise projects.Conflict()
+            draft = locked
             goal = services.create_mission(
                 tenant, user, member_friendship_ids=sorted(friendship_ids), title=spec.title, description=spec.goal
             )
@@ -551,58 +554,26 @@ def publish_draft(tenant, user, draft_id, extra_member_friendship_ids=None) -> d
 # ── Proposals ────────────────────────────────────────────────────────────────
 
 
-def _project_for(tenant, mission_id, *, lock=False):
+def _project_for(tenant, mission_id):
     if not projects_v2_enabled(tenant):
         raise PermissionDenied("Shared projects aren't enabled for this account yet.")
-    if lock:
-        return access.lock_project(tenant, mission_id)
-    return services._assert_mission_member(tenant, mission_id)
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    return grant.goal, grant.member
 
 
 def _check_change(tenant, goal, change: ProjectChange, *, steps=None) -> None:
-    """Every id a change names must belong to THIS project (or to me, for goals)."""
-    if steps is None:
-        steps = set(access.project_steps(goal).values_list("id", flat=True))
-    for field in ("step_id", "blocker_id", "blocked_id"):
-        value = getattr(change, field)
-        if value and _uuid(value) not in steps:
-            raise ValidationError(f"{change.kind}: {field} isn't a step in this project")
-    for step_id in change.waits_on:
-        if _uuid(step_id) not in steps:
-            raise ValidationError(f"{change.kind}: waits_on names a step outside this project")
-    if change.milestone_id and not access.project_milestones(goal).filter(id=_uuid(change.milestone_id)).exists():
-        raise ValidationError(f"{change.kind}: milestone isn't in this project")
-    if change.dependency_id and not access.project_dependencies(goal).filter(id=_uuid(change.dependency_id)).exists():
-        raise ValidationError(f"{change.kind}: dependency isn't in this project")
-    if change.member_handle and _member_by_handle(goal, change.member_handle) is None:
-        raise ValidationError(f"{change.kind}: @{change.member_handle.lstrip('@')} isn't in this project")
-    if change.goal_id:
-        from apps.journal.models import Goal
-
-        if not Goal.objects.filter(id=_uuid(change.goal_id), tenant=tenant).exists():
-            raise ValidationError("link_goal: that isn't one of the user's goals")
-
-
-def _member_by_handle(goal, handle):
-    from .models import NeighborProfile
-
-    handle = (handle or "").lstrip("@").lower()
-    for member in access.mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"]):
-        profile = NeighborProfile.objects.filter(tenant_id=member.tenant_id).only("handle").first()
-        if profile and (profile.handle or "").lower() == handle:
-            return member
-    return None
+    access.bind_project_change(tenant, goal, change, steps=steps)
 
 
 @transaction.atomic
 def propose(tenant, mission_id, raw) -> dict:
-    goal, _ = _project_for(tenant, mission_id, lock=True)
     try:
         spec = ProjectProposalSpec.model_validate(raw if isinstance(raw, dict) else {})
     except PydanticValidationError as exc:
         raise _pydantic_error(exc) from exc
-    for change in spec.changes:
-        _check_change(tenant, goal, change)
+    goal = access.authorize_mission(
+        tenant, A.NBHD_PROJECT_PROPOSE_CHANGE, {"mission_id": mission_id, "changes": spec.changes}
+    ).goal
     pending = access.my_project_proposals(tenant).filter(status="pending", expires_at__gt=timezone.now())
     if pending.count() >= MAX_PENDING_PROPOSALS:
         raise ValidationError("Your human already has plenty of suggestions waiting. Let them catch up first.")
@@ -676,12 +647,11 @@ def _describe(goal, change: dict, plan_steps: dict, milestones: dict) -> str:
 
 def list_proposals(tenant, mission_id=None) -> list[dict]:
     now = timezone.now()
-    access.my_project_proposals(tenant).filter(status="pending", expires_at__lte=now).update(
-        status="expired", resolved_at=now
+    rows = access.authorize_mission(
+        tenant, A.FILTERED if mission_id else A.PROPOSALS, {"mission_id": _uuid(mission_id)}
     )
-    rows = access.my_project_proposals(tenant).filter(status="pending").select_related("shared_goal")
-    if mission_id:
-        rows = rows.filter(shared_goal_id=_uuid(mission_id))
+    rows.filter(expires_at__lte=now).update(status="expired", resolved_at=now)
+    rows = rows.select_related("shared_goal")
     out = []
     for row in rows.order_by("-created_at")[:20]:
         goal = row.shared_goal
@@ -746,7 +716,7 @@ def _apply(tenant, user, goal, member, change: ProjectChange) -> str:
     elif change.kind == "remove_dependency":
         projects.dependency_write(tenant, mission_id, dependency_id=change.dependency_id)
     elif change.kind == "ask_member":
-        target = _member_by_handle(goal, change.member_handle)
+        target = access.project_member_by_handle(goal, change.member_handle)
         if target is None:
             raise NotFound("That member isn't in this project any more.")
         projects.ask(tenant, user, mission_id, _uuid(change.step_id), [str(target.id)])
@@ -761,12 +731,8 @@ def approve(tenant, user, proposal_id) -> dict:
     the rules refuse is reported, never forced."""
     now = timezone.now()
     with transaction.atomic():
-        row = access.my_project_proposals(tenant).select_for_update().filter(id=_uuid(proposal_id)).first()
-        if row is None:
-            raise NotFound("No such suggestion.")
-        if row.status != "pending" or row.expires_at <= now:
-            raise ValidationError("This suggestion is no longer waiting.")
-        goal, member = _project_for(tenant, row.shared_goal_id, lock=True)
+        grant = access.authorize_mission(tenant, A.APPROVE, {"proposal_id": proposal_id, "user_id": user.id})
+        row, goal, member = grant.target, grant.goal, grant.member
         row.status = "approved"  # claim; refined below
         row.resolved_at = now
         row.save(update_fields=["status", "resolved_at"])
@@ -826,16 +792,7 @@ def approve(tenant, user, proposal_id) -> dict:
 
 @transaction.atomic
 def reject(tenant, proposal_id) -> dict:
-    row = access.my_project_proposals(tenant).filter(id=_uuid(proposal_id)).first()
-    if row is None:
-        raise NotFound("No such suggestion.")
-    access.lock_project(tenant, row.shared_goal_id, allow_finished=True)
-    now = timezone.now()
-    updated = (
-        access.my_project_proposals(tenant)
-        .filter(id=_uuid(proposal_id), status="pending")
-        .update(status="rejected", resolved_at=now)
-    )
-    if not updated:
-        raise NotFound("No such suggestion waiting.")
+    row = access.authorize_mission(tenant, A.REJECT, {"proposal_id": proposal_id}).target
+    row.status, row.resolved_at = "rejected", timezone.now()
+    row.save(update_fields=["status", "resolved_at"])
     return {"proposal_id": str(proposal_id), "status": "rejected"}

@@ -156,7 +156,7 @@ def resolve_task_projects(tenant, tasks) -> dict[str, dict | None]:
         if not isinstance(ref, dict):
             continue
         object_type = ref.get("object_type")
-        if object_type not in {"SharedGoalStep", "shared_goal"}:
+        if object_type not in ("SharedGoalStep", "shared_goal"):
             continue
         try:
             object_id = uuid.UUID(str(ref.get("object_id")))
@@ -184,6 +184,22 @@ def resolve_task_projects(tenant, tasks) -> dict[str, dict | None]:
         elif object_id in titles:
             out[task_id] = {"id": str(object_id), "title": titles[object_id], "step_id": None}
     return out
+
+
+def _is_shared_task_ref(ref):
+    # The project reader uses object_type alone. Never trust a client-supplied
+    # pillar to distinguish a private reference from a shared one.
+    kind = ref.get("object_type") if isinstance(ref, dict) else None
+    if not isinstance(kind, str):
+        return False
+    return kind.strip().casefold().replace("_", "").replace("-", "") in {
+        "sharedgoal",
+        "sharedgoalstep",
+        "mission",
+        "missionstep",
+        "project",
+        "projectstep",
+    }
 
 
 class TaskSerializer(_RehydrateTitleDescriptionMixin, serializers.ModelSerializer):
@@ -217,6 +233,21 @@ class TaskSerializer(_RehydrateTitleDescriptionMixin, serializers.ModelSerialize
 
     def get_project(self, task):
         return self.context.get("task_projects", {}).get(str(task.id))
+
+    def validate_related_ref(self, value):
+        # Both Journal and runtime use this serializer. Project services mint
+        # or adopt Tasks directly. Omitted fields on PATCH stay untouched.
+        stored = getattr(self.instance, "related_ref", None)
+        if self.partial and value == {} and _is_shared_task_ref(stored):
+            # The runtime sends an empty object when editing unrelated fields.
+            # Only the project changes a shared link, so this is "no change".
+            raise serializers.SkipField
+        if _is_shared_task_ref(stored) or _is_shared_task_ref(value):
+            if value == stored:
+                # Treat an exact echo like an omitted field on PATCH.
+                raise serializers.SkipField
+            raise serializers.ValidationError("Manage shared task links from the project.")
+        return value
 
     def to_representation(self, instance):
         data = super().to_representation(instance)

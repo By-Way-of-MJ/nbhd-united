@@ -331,7 +331,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     "/onboarding",
     "/yardtalk",
   ];
-  if (isInvitePage || fullBleedPages.includes(pathname) || pathname === "/constellation/play") {
+  if (isInvitePage || fullBleedPages.includes(pathname)) {
     return (
       <ErrorBoundary>
         <a href="#main-content" className="skip-link">Skip to main content</a>

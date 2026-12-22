@@ -12,6 +12,7 @@ from apps.tenants.authentication import JWTAuthenticationWithRLS
 
 from . import access, project_notes, project_prep
 from . import project_services as projects
+from .mission_actions import MissionAction as A
 from .project_flags import projects_v2_enabled
 from .throttling import StepNoteDayThrottle
 from .views import FriendsView
@@ -285,8 +286,9 @@ class StepNotesView(ProjectView):
         tenant = self.get_tenant(request)
         with transaction.atomic():
             set_rls_context(tenant_id=tenant.id, user_id=request.user.id, as_tenant=True)
-            goal, _member, _step = project_notes.check_step(tenant, mission_id, step_id)
-            access.assert_project_writable(goal)
+            access.authorize_mission(
+                tenant, A.ADD_NOTE, {"mission_id": mission_id, "step_id": step_id, "preflight": True}
+            )
         if set(data) - {"text", "photos"} or set(request.FILES) - {"photos"}:
             raise ValidationError("Unknown note fields.")
         text, prepared = project_notes.prepare(data.get("text"), request.FILES.getlist("photos"))

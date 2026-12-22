@@ -19,11 +19,13 @@ from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
 from . import access
+from .mission_actions import MissionAction as A
 from .models import (
     AbsorbedItem,
     Circle,
     CircleMembership,
     ContentReport,
+    Friendship,
     FriendThread,
     FriendThreadMembership,
     NeighborProfile,
@@ -68,6 +70,18 @@ def _assert_circle_admin(tenant, circle_id):
     return circle, membership
 
 
+def _lock_and_recheck(circle, tenant, *, admin):
+    """Take the circle row lock, then re-read the caller's membership under it.
+    Not an active member -> NotFound (no-reveal). admin=True and not host -> PermissionDenied."""
+    circle = Circle.objects.select_for_update().get(id=circle.id)
+    membership = CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").first()
+    if membership is None:
+        raise NotFound("No such circle.")
+    if admin and membership.role != "admin":
+        raise PermissionDenied("Only a circle admin can do that.")
+    return circle, membership
+
+
 def _circle_thread(circle):
     return FriendThread.objects.filter(circle=circle, kind=FriendThread.Kind.CIRCLE).first()
 
@@ -96,9 +110,25 @@ def _add_active_member(circle, tenant, user, role="member"):
     if not created and membership.status != "active":
         membership.status = "active"
         membership.left_at = None
-        membership.save(update_fields=["status", "left_at"])
+        membership.role = role
+        # A returning member joins the back of the host line.
+        membership.joined_at = timezone.now()
+        membership.save(update_fields=["status", "left_at", "role", "joined_at"])
     _sync_circle_thread_membership(circle, tenant, user, active=True)
     return membership
+
+
+def _ensure_circle_host(circle) -> None:
+    """A circle with active members always has a host: if none is active, the
+    earliest-joined active member becomes host (same rule as missions).
+    Caller must hold the circle row lock."""
+    active = CircleMembership.objects.filter(circle=circle, status="active")
+    if active.filter(role="admin").exists():
+        return
+    heir = active.order_by("joined_at", "id").first()
+    if heir is not None:
+        heir.role = "admin"
+        heir.save(update_fields=["role"])
 
 
 @transaction.atomic
@@ -145,6 +175,11 @@ def list_circles(tenant) -> list[dict]:
 
 def get_circle_detail(tenant, circle_id) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
+    blocked_by_me_ids = set()
+    for requester_id, addressee_id in Friendship.objects.filter(
+        blocked_by=tenant, status=Friendship.Status.BLOCKED
+    ).values_list("requester_id", "addressee_id"):
+        blocked_by_me_ids.add(addressee_id if requester_id == tenant.id else requester_id)
     members = []
     for other in CircleMembership.objects.filter(circle=circle, status="active"):
         profile = NeighborProfile.objects.filter(tenant_id=other.tenant_id).first()
@@ -156,6 +191,7 @@ def get_circle_detail(tenant, circle_id) -> dict:
                 "photo_url": access.photo_url(profile),
                 "role": other.role,
                 "is_me": other.tenant_id == tenant.id,
+                "blocked_by_me": other.tenant_id in blocked_by_me_ids,
             }
         )
     thread = _circle_thread(circle)
@@ -173,15 +209,26 @@ def get_circle_detail(tenant, circle_id) -> dict:
 
 @transaction.atomic
 def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict:
-    circle = Circle.objects.filter(invite_code=(invite_code or "").strip()).first()
+    code = (invite_code or "").strip()
+    circle = Circle.objects.filter(invite_code=code).first()
     if circle is None:
         raise NotFound("Invite code not found.")
-    # Built ON edges: a joiner must already be an accepted neighbor of the circle
-    # creator (the inviter) — you can't reach into a circle of strangers.
-    if not access.are_neighbors(tenant, circle.created_by_id):
+    circle = Circle.objects.select_for_update().get(id=circle.id)
+    # Decide under the lock: a code regenerated while we waited no longer opens the circle.
+    if circle.invite_code != code:
+        raise NotFound("Invite code not found.")
+    # Built ON edges: a joiner must be an accepted neighbor of a CURRENT host
+    # (not the creator, who may have left). A circle with no host yet (older data)
+    # can be joined through any active member; the earliest member then becomes host.
+    active = CircleMembership.objects.filter(circle=circle, status="active")
+    gate_ids = list(active.filter(role="admin").values_list("tenant_id", flat=True)) or list(
+        active.values_list("tenant_id", flat=True)
+    )
+    if not any(access.are_neighbors(tenant, host_id) for host_id in gate_ids):
         raise PermissionDenied("You can only join a circle through a neighbor you're connected with.")
     _assert_circle_has_room(circle, tenant)
     _add_active_member(circle, tenant, user, role="member")
+    _ensure_circle_host(circle)
     if agent_absorb_enabled is not None:
         FriendThreadMembership.objects.filter(thread=_circle_thread(circle), tenant=tenant).update(
             agent_absorb_enabled=agent_absorb_enabled
@@ -189,10 +236,12 @@ def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict
     return {"circle_id": str(circle.id), "status": "active"}
 
 
+@transaction.atomic
 def add_circle_member(tenant, user, circle_id, handle) -> dict:
     """A member waves a neighbor into the circle — the target must be an accepted
     neighbor of the adder (built on edges)."""
     circle, _membership = _assert_circle_member(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=False)
     profile = (
         NeighborProfile.objects.select_related("tenant", "tenant__user")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
@@ -205,6 +254,7 @@ def add_circle_member(tenant, user, circle_id, handle) -> dict:
         raise PermissionDenied("You can only add a neighbor you're connected with.")
     _assert_circle_has_room(circle, profile.tenant)
     _add_active_member(circle, profile.tenant, profile.tenant.user, role="member")
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "added": profile.handle}
 
 
@@ -226,16 +276,24 @@ def _depart(circle, tenant, membership, *, purge, new_status):
         )
 
 
+@transaction.atomic
 def leave_circle(tenant, circle_id, *, purge=True) -> dict:
     circle, membership = _assert_circle_member(tenant, circle_id)
+    Circle.objects.select_for_update().get(id=circle.id)
+    membership = CircleMembership.objects.get(id=membership.id)  # re-read under the lock
+    if membership.status != "active":
+        raise NotFound("No such circle.")
     _depart(circle, tenant, membership, purge=purge, new_status="left")
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "status": "left", "purged": bool(purge)}
 
 
+@transaction.atomic
 def remove_circle_member(tenant, circle_id, handle) -> dict:
     """Admin removes a member by @handle. Same as leave with a default purge of
     the removed member's circle-scoped absorbed items."""
     circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
     profile = NeighborProfile.objects.filter(handle=(handle or "").strip().lower()).first()
     if profile is None:
         raise NotFound("No such member.")
@@ -250,11 +308,32 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
     if target is None:
         raise NotFound("No such member.")
     _depart(circle, target.tenant, target, purge=True, new_status="removed")  # removal defaults to purge
+    _ensure_circle_host(circle)
     return {"circle_id": str(circle.id), "removed": profile.handle}
 
 
+def release_tenant_from_circles(tenant) -> None:
+    """Account deletion: leave every circle the normal way (under each circle's
+    lock) so hosting passes on before the membership rows are deleted.
+    Must run inside the caller's transaction."""
+    circle_ids = list(
+        CircleMembership.objects.filter(tenant=tenant, status="active")
+        .order_by("circle_id")
+        .values_list("circle_id", flat=True)
+    )
+    for circle_id in circle_ids:
+        circle = Circle.objects.select_for_update().get(id=circle_id)
+        membership = CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").first()
+        if membership is None:
+            continue
+        _depart(circle, tenant, membership, purge=True, new_status="left")
+        _ensure_circle_host(circle)
+
+
+@transaction.atomic
 def regenerate_invite_code(tenant, circle_id) -> dict:
     circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
     circle.invite_code = secrets.token_urlsafe(16)
     circle.save(update_fields=["invite_code"])
     return {"circle_id": str(circle.id), "invite_code": circle.invite_code}
@@ -294,15 +373,8 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
     if target_kind == "project_note":
         from .project_services import _uuid
 
-        note = access.project_note_report_target(tenant, _uuid(target_id))
-        if note is None:
-            raise NotFound("No such project note.")
-        goal, member = access.lock_project(tenant, note.shared_goal_id, allow_finished=True)
-        note = access.project_notes(goal).filter(id=note.id).first()
-        if note is None:
-            raise NotFound("No such project note.")
-        if note.author_id == member.id:
-            raise PermissionDenied("You cannot report your own note.")
+        grant = access.authorize_mission(tenant, A.REPORT, {"note_id": _uuid(target_id), "user_id": user.id})
+        note = access.project_notes_all(grant.goal).only("id").get(pk=grant.target)
         report, _created = ContentReport.objects.get_or_create(
             reporter_tenant=tenant,
             project_note=note,
@@ -322,9 +394,26 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
     elif target_kind == "profile_photo":
         # target_id = the person's profile id (from their photo URL). Only a photo
         # the reporter can actually see can be reported; the report hides it at once.
-        profile = NeighborProfile.objects.filter(id=_uuid_or_none(target_id)).first()
-        if profile is None or profile.tenant_id == tenant.id or not access.can_view_photo(tenant, profile):
+        profile = access.authorize_mission(tenant, A.PROFILE_PHOTO, {"profile_id": _uuid_or_none(target_id)})
+        if profile.tenant_id == tenant.id:
             raise NotFound("No such photo.")
         report.photo_profile = profile
     report.save()
+    # A report must tombstone the reporter's ledger rows for the same source, so
+    # every AbsorbedItem reader agrees with the source-level hide (same intent as
+    # a block's purge). Only this reporter's rows move; the other party's stay.
+    if target_kind == "shared_lesson":
+        AbsorbedItem.objects.filter(
+            tenant=tenant,
+            source_kind=AbsorbedItem.SourceKind.SHARED_LESSON,
+            source_id=shared_lesson.id,
+            purged_at__isnull=True,
+        ).update(purged_at=timezone.now())
+    elif target_kind == "friend_message":
+        AbsorbedItem.objects.filter(
+            tenant=tenant,
+            source_kind=AbsorbedItem.SourceKind.FRIEND_MESSAGE,
+            source_id=message.public_id,
+            purged_at__isnull=True,
+        ).update(purged_at=timezone.now())
     return {"report_id": str(report.id), "hidden": is_content}

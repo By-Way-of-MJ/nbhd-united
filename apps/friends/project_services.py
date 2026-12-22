@@ -2,7 +2,8 @@
 
 Text authoring for a private journal mirror runs before the transaction. The
 locked recheck is the lease validation: a changed step asks the caller to retry.
-No other tenant's journal is ever loaded or changed.
+Private Task mirrors are owner-only. Releasing an assignment also retires that
+holder's step preparation and its generated page.
 """
 
 import logging
@@ -12,17 +13,12 @@ from uuid import UUID
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
-from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, NotFound, ValidationError
 
 from . import access, plan_projection, services
+from .mission_actions import MissionAction as A
 from .project_hygiene import clean_text
-from .project_permissions import (
-    can_cancel_invite,
-    can_edit_milestone,
-    can_edit_project,
-    can_edit_step,
-    can_remove_member,
-)
+from .project_permissions import can_edit_project
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +49,6 @@ def _date(value):
         raise ValidationError("Dates must be YYYY-MM-DD.") from exc
 
 
-def _row(qs, pk):
-    row = qs.filter(id=_uuid(pk)).first()
-    if row is None:
-        raise NotFound("No such project item.")
-    return row
-
-
 def _fields(data, *, milestone=False, creating=False):
     allowed = (
         {"title", "order", "target_date"}
@@ -88,34 +77,13 @@ def _fields(data, *, milestone=False, creating=False):
     return result
 
 
-def _validate_step(goal, fields, step=None):
-    if fields.get("milestone_id"):
-        _row(access.project_milestones(goal), fields["milestone_id"])
+def _validate_step(fields, step=None):
     start = fields.get("start_date", getattr(step, "start_date", None))
     due = fields.get("due_date", getattr(step, "due_date", None))
     if start and due and start > due:
         raise ValidationError("Start must be on or before due date.")
     if step and step.status in {"done", "skipped", "in_review"} and "status" in fields:
         raise ValidationError("Use reopen to change completion.")
-
-
-def _assert_step_editor(goal, member, step):
-    """Return the caller's accepted assignment, if any, after checking edit rights.
-
-    A creator retains control until another member is asked or accepts. Historical
-    declined/countered assignments do not reserve editing rights for that member.
-    Call under the project lock before mutating; PATCH also checks before authoring.
-    """
-    assignments = list(access.project_assignments(goal).filter(step=step))
-    if can_edit_step(
-        member.role,
-        member.tenant_id,
-        member.id,
-        step.created_by_id,
-        [{"membership_id": row.membership_id, "status": row.status} for row in assignments],
-    ):
-        return next((row for row in assignments if row.membership_id == member.id and row.status == "accepted"), None)
-    raise PermissionDenied("Ask the step's owner to change it.")
 
 
 def _check_step_version(step, data):
@@ -128,7 +96,8 @@ def _check_step_version(step, data):
 def get_plan(tenant, mission_id):
     from apps.common.tenant_tz import tenant_tz
 
-    goal, member = services._assert_mission_member(tenant, mission_id)
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    goal, member = grant.goal, grant.member
     plan = plan_projection.build_plan(
         access.project_snapshot(goal, viewer=tenant), today=timezone.now().astimezone(tenant_tz(tenant)).date()
     )
@@ -146,9 +115,7 @@ def get_plan(tenant, mission_id):
 
 @transaction.atomic
 def finish_project(tenant, user, mission_id, data, *, reopen=False):
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=reopen)
-    if not can_edit_project(member.role):
-        raise PermissionDenied("Only a project owner can finish or reopen it.")
+    goal = access.authorize_mission(tenant, A.REOPEN_PROJECT if reopen else A.FINISH, {"mission_id": mission_id}).goal
     if set(data) != {"version"} or type(data.get("version")) is not int:
         raise ValidationError("Only an integer version is required.")
     if data["version"] != goal.version:
@@ -160,6 +127,7 @@ def finish_project(tenant, user, mission_id, data, *, reopen=False):
     goal.version += 1
     goal.save(update_fields=["status", "achieved_at", "version"])
     if not reopen:
+        access.retire_step_preps(goal, None)
         access.expire_project_proposals(goal)
     services._append_update(goal, tenant, user, "project_reopened" if reopen else "project_finished")
     return {
@@ -181,10 +149,8 @@ def add_members(tenant, mission_id, friendship_ids):
 
     if not isinstance(friendship_ids, list) or not friendship_ids or len(friendship_ids) > MAX_PROJECT_PEOPLE:
         raise ValidationError("member_friendship_ids must be a non-empty list.")
-    goal, member = access.lock_project(tenant, mission_id)
-    if not can_edit_project(member.role):
-        raise PermissionDenied("Only a project owner can add people.")
-    edges = [access.assert_neighbors(tenant, value) for value in friendship_ids]
+    grant = access.authorize_mission(tenant, A.INVITE, {"mission_id": mission_id, "friendship_ids": friendship_ids})
+    goal, edges = grant.goal, grant.target
     other_ids = {e.addressee_id if e.requester_id == tenant.id else e.requester_id for e in edges}
     existing = {m.tenant_id: m for m in access.mission_memberships().filter(shared_goal=goal)}
     live = sum(m.status in {"active", "invited"} for m in existing.values())
@@ -218,13 +184,16 @@ def delete_project(tenant, mission_id):
     ``abandoned`` and every membership ``left`` — so nobody's own journal Tasks are
     touched, and it drops out of lists, plans, nudges and assistant context, which
     all read active memberships only."""
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
-    if member.role != "owner":
-        raise PermissionDenied("Only a project owner can delete it.")
+    goal = access.authorize_mission(tenant, A.DELETE, {"mission_id": mission_id}).goal
     access.mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"]).update(
         status="left", left_at=timezone.now()
     )
+    # The legacy action queryset excludes abandoned projects.
+    access.pending_goal_actions().filter(shared_goal=goal, status="pending").update(
+        status="expired", resolved_at=timezone.now()
+    )
     access.set_mission_status(goal, "abandoned")
+    access.retire_step_preps(goal, None)
     access.expire_project_proposals(goal)
 
 
@@ -232,7 +201,7 @@ def linked_projects(tenant):
     """My projects linked to one of MY Horizons goals, for that goal's card in
     Horizons: progress plus my own next open step."""
     out = []
-    for member in access.my_active_project_memberships(tenant).filter(linked_goal_id__isnull=False):
+    for member in access.authorize_mission(tenant, A.LINKED, {}).filter(linked_goal_id__isnull=False):
         goal = member.shared_goal
         steps = list(access.project_steps(goal).values("id", "title", "status", "start_date", "due_date"))
         mine = set(
@@ -269,9 +238,11 @@ def _append_order(rows, fields):
 
 @transaction.atomic
 def create_step(tenant, user, mission_id, data):
-    goal, _ = access.lock_project(tenant, mission_id)
+    goal = access.authorize_mission(
+        tenant, A.CREATE_STEP, {"mission_id": mission_id, "milestone_id": data.get("milestone_id")}
+    ).goal
     fields = _fields(data, creating=True)
-    _validate_step(goal, fields)
+    _validate_step(fields)
     if access.project_steps(goal).count() >= 60:
         raise ValidationError("A project can have at most 60 steps.")
     _append_order(access.project_steps(goal).filter(milestone_id=fields.get("milestone_id")), fields)
@@ -325,7 +296,7 @@ def _take_new_step(tenant, goal, assignment, prepared, linked_goal_id):
 
 def _write_step_updates(updates):
     """Keep the activity stream ordered even when bulk auto_now_add times tie."""
-    access.mission_updates().bulk_create(updates)
+    access.mission_updates_all().bulk_create(updates)
     if len(updates) > 1:
         # auto_now_add overrides supplied timestamps during bulk insertion.
         # Normalize afterward in one write, while still holding the project lock.
@@ -333,17 +304,18 @@ def _write_step_updates(updates):
         for update in updates[1:]:
             update.created_at = max(update.created_at, previous + timedelta(microseconds=1))
             previous = update.created_at
-        access.mission_updates().bulk_update(updates, ["created_at"])
+        access.mission_updates_all().bulk_update(updates, ["created_at"])
 
 
 def assign_published_steps(tenant, user, goal, rows, items, prepared_tasks, ask_other):
     """Preserve publication's ordered ask phase, then its own-step answer phase."""
     with transaction.atomic():
-        goal, member = access.lock_project(tenant, goal.id)
+        grant = access.authorize_mission(tenant, A.CREATE_STEP, {"mission_id": goal.id})
+        goal, member = grant.goal, grant.member
         linked_goal_id = services._linked_goal_for(tenant, goal)
         assignments, updates = [], []
         assignment_model = access.project_assignments(goal).model
-        update_model = access.mission_updates().model
+        update_model = access.mission_updates_all().model
 
         def audit(kind, step, **payload):
             updates.append(
@@ -385,7 +357,8 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
     asking oneself sends no notification to any device.
     """
     with transaction.atomic():
-        goal, member = access.lock_project(tenant, mission_id)
+        grant = access.authorize_mission(tenant, A.CREATE_STEP, {"mission_id": mission_id})
+        goal, member = grant.goal, grant.member
         step_rows = list(access.project_steps(goal).values_list("id", "milestone_id", "order"))
         step_ids = {step_id for step_id, _milestone, _order in step_rows}
         milestones = set(access.project_milestones(goal).values_list("id", flat=True))
@@ -395,7 +368,7 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
         next_orders = {}
         for _step_id, milestone_id, order in step_rows:
             next_orders[milestone_id] = max(next_orders.get(milestone_id, order + 1), order + 1)
-        update_model = access.mission_updates().model
+        update_model = access.mission_updates_all().model
         assignment_model = access.project_assignments(goal).model
 
         def audit(kind, step, **payload):
@@ -431,7 +404,7 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
                         if fields.get("milestone_id") and fields["milestone_id"] not in milestones:
                             raise NotFound("No such project item.")
                         # Dates use the same validator; milestone membership was read once.
-                        _validate_step(goal, {k: v for k, v in fields.items() if k != "milestone_id"})
+                        _validate_step(fields)
                         blockers = [_uuid(value) for value in waits_on]
                         if any(pk not in step_ids for pk in blockers):
                             raise ValidationError("add_step: waits_on names a step outside this project")
@@ -480,17 +453,27 @@ def create_steps(tenant, user, mission_id, items, prepared_tasks):
         return results
 
 
+def _set_step_status(goal, step, status, *, changed=()):
+    """Save a transition and its accompanying edits under the caller's project lock."""
+    step.status = status
+    step.version += 1
+    step.save(update_fields=["status", "version", *changed])
+    if status in {"done", "in_review", "skipped"}:
+        access.retire_step_preps(goal, [step.id])
+
+
 def patch_step(tenant, mission_id, step_id, data):
     from apps.journal.models import Task
     from apps.pii.authoring import author_text, truncate_placeholder_safe
 
-    goal, member = services._assert_mission_member(tenant, mission_id, for_write=True)
-    step = _row(access.project_steps(goal), step_id)
-    assignment = _assert_step_editor(goal, member, step)
+    scope = {"mission_id": mission_id, "step_id": step_id, "milestone_id": data.get("milestone_id")}
+    grant = access.authorize_mission(tenant, A.EDIT_STEP, {**scope, "preflight": True})
+    goal, step, assignment = grant.goal, grant.step, grant.assignment
     _check_step_version(step, data)
     fields = _fields(data)
-    _validate_step(goal, fields, step)
-    mirror = bool({"title", "start_date", "due_date"} & fields.keys())
+    _validate_step(fields, step)
+    material_fields = {"title", "start_date", "due_date"} & fields.keys()
+    mirror = bool(material_fields)
     linked_task_id = assignment.task_id if assignment and mirror else None
     # Journal authoring may do external work. Prepare before taking either lock.
     authored_title = (
@@ -507,17 +490,21 @@ def patch_step(tenant, mission_id, step_id, data):
             if linked_task_id
             else None
         )
-        goal, member = access.lock_project(tenant, mission_id)
-        step = _row(access.project_steps(goal), step_id)
-        assignment = _assert_step_editor(goal, member, step)
+        grant = access.authorize_mission(tenant, A.EDIT_STEP, scope)
+        goal, step, assignment = grant.goal, grant.step, grant.assignment
         _check_step_version(step, data)
         if mirror and (assignment.task_id if assignment else None) != linked_task_id:
             raise Conflict()
-        _validate_step(goal, fields, step)
+        _validate_step(fields, step)
+        material_change = any(getattr(step, key) != fields[key] for key in material_fields)
+        status = fields.pop("status", None)
         for key, value in fields.items():
             setattr(step, key, value)
-        step.version += 1
-        step.save()
+        if status is not None:
+            _set_step_status(goal, step, status, changed=fields)
+        else:
+            step.version += 1
+            step.save(update_fields=["version", *fields])
         if task:
             update_fields = ["updated_at"]
             if {"start_date", "due_date"} & fields.keys():
@@ -528,34 +515,35 @@ def patch_step(tenant, mission_id, step_id, data):
                 task.pii_receipts = {**(task.pii_receipts or {}), "title": authored_title.receipt}
                 update_fields.extend(["title", "pii_receipts"])
             task.save(update_fields=update_fields)
+        if material_change:
+            from .project_notifications import notify_step_change
+
+            notify_step_change(goal, step.id, tenant)
         _refresh_milestones(goal, tenant, None)
         return step
 
 
 @transaction.atomic
 def delete_step(tenant, mission_id, step_id):
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
-    _assert_step_editor(goal, member, step)
+    from .project_notifications import notify_step_change
+
+    grant = access.authorize_mission(tenant, A.DELETE_STEP, {"mission_id": mission_id, "step_id": step_id})
+    goal, step = grant.goal, grant.step
+    access.retire_step_preps(goal, [step.id])
+    notify_step_change(goal, step.id, tenant, cancelled=True)
     step.delete()
     _refresh_milestones(goal, tenant, None)
 
 
 @transaction.atomic
 def ask(tenant, user, mission_id, step_id, membership_ids):
-    goal, _ = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
-    if not isinstance(membership_ids, list) or not membership_ids:
-        raise ValidationError("membership_ids must be a nonempty list.")
-    ids = {_uuid(value) for value in membership_ids}
-    members = list(access.mission_memberships().filter(shared_goal=goal, status__in=["active", "invited"], id__in=ids))
-    if len(members) != len(ids):
-        raise NotFound("No such project member.")
+    grant = access.authorize_mission(
+        tenant, A.ASK, {"mission_id": mission_id, "step_id": step_id, "membership_ids": membership_ids}
+    )
+    goal, step, members = grant.goal, grant.step, grant.target
     from .project_flags import projects_v2_enabled
 
     for member in members:
-        if member.status == "invited":
-            access.assert_project_invitee(member.tenant_id, goal, member)
         if member.tenant_id != tenant.id and not projects_v2_enabled(member.tenant):
             # Their app can't show or answer an ask yet — refuse rather than dead-end.
             raise ValidationError("They need the newest version of the app before you can ask them.")
@@ -566,6 +554,9 @@ def ask(tenant, user, mission_id, step_id, membership_ids):
         )
         if not created and assignment.status in {"accepted", "asked"}:
             continue
+        if not created:
+            # Legacy guard for preps left live by older versions when a holder stepped back.
+            access.retire_step_preps(goal, [step.id], membership=member)
         assignment.status = "asked"
         assignment.asked_by = tenant
         assignment.asked_at = timezone.now()
@@ -584,8 +575,11 @@ def ask(tenant, user, mission_id, step_id, membership_ids):
 
 
 def respond(tenant, user, mission_id, step_id, data):
-    goal, member = services._assert_mission_member(tenant, mission_id, for_write=True)
     answer = data.get("answer")
+    action = A.SUGGEST if answer == "other" else A.RESPOND
+    scope = {"mission_id": mission_id, "step_id": step_id, "membership_id": data.get("suggest_membership_id")}
+    grant = access.authorize_mission(tenant, action, {**scope, "preflight": True})
+    before, existing = grant.step, grant.assignment
     if answer not in {"yes", "dates", "smaller", "no", "other"}:
         raise ValidationError("answer must be yes, dates, smaller, no, or other.")
     note = clean_text(data.get("note"), limit=200 if answer == "smaller" else 500)
@@ -596,10 +590,6 @@ def respond(tenant, user, mission_id, step_id, data):
         raise ValidationError("Suggest a start or due date.")
     if answer == "smaller" and not note:
         raise ValidationError("Describe the smaller part.")
-    before = _row(access.project_steps(goal), step_id)
-    existing = access.project_assignments(goal).filter(step=before, membership=member).first()
-    if existing is None or existing.status not in {"asked", "countered", "accepted"}:
-        raise PermissionDenied("Only the asked member can respond.")
     if existing.status == "accepted" and answer != "yes":
         raise ValidationError("This step is already accepted.")
     # My private Task takes the step's title (I just read it and said yes) but never
@@ -613,13 +603,10 @@ def respond(tenant, user, mission_id, step_id, data):
         else None
     )
     with transaction.atomic():
-        goal, member = access.lock_project(tenant, mission_id)
-        step = _row(access.project_steps(goal), step_id)
+        grant = access.authorize_mission(tenant, action, scope)
+        goal, step, assignment = grant.goal, grant.step, grant.assignment
         if step.version != before.version:
             raise Conflict()
-        assignment = access.project_assignments(goal).filter(step=step, membership=member).first()
-        if assignment is None or assignment.status not in {"asked", "countered", "accepted"}:
-            raise PermissionDenied("Only the asked member can respond.")
         if assignment.status == "accepted":
             if answer == "yes":
                 return assignment
@@ -635,17 +622,7 @@ def respond(tenant, user, mission_id, step_id, data):
         assignment.note = note
         assignment.responded_at = timezone.now()
         # "Not me — maybe them?" only points; the asker decides whether to ask them.
-        assignment.suggested_membership = None
-        if answer == "other" and data.get("suggest_membership_id"):
-            suggested = (
-                access.mission_memberships()
-                .filter(shared_goal=goal, status__in=["active", "invited"], id=_uuid(data["suggest_membership_id"]))
-                .exclude(id=member.id)
-                .first()
-            )
-            if suggested is None:
-                raise NotFound("No such project member.")
-            assignment.suggested_membership = suggested
+        assignment.suggested_membership = grant.target
         if answer == "yes" and not assignment.task_id:
             if prepared is None:
                 raise Conflict()
@@ -664,12 +641,13 @@ def respond(tenant, user, mission_id, step_id, data):
 
 
 def add_owned_step(tenant, user, mission_id, *, title, description="", due_date=None, prepared=None):
-    services._assert_mission_member(tenant, mission_id, for_write=True)
+    access.authorize_mission(tenant, A.LEGACY_TASK, {"mission_id": mission_id, "preflight": True})
     title, description = clean_text(title, limit=120, required=True), clean_text(description)
     if prepared is None:
         prepared = services._prepare_member_task(tenant, title, description)
     with transaction.atomic():
-        goal, member = access.lock_project(tenant, mission_id)
+        grant = access.authorize_mission(tenant, A.LEGACY_TASK, {"mission_id": mission_id})
+        goal, member = grant.goal, grant.member
         step = create_step(tenant, user, mission_id, {"title": title, "description": description, "due_date": due_date})
         task = services._mint_member_task(tenant, goal, title, description, due_date, step=step, prepared=prepared)
         access.project_assignments(goal).create(
@@ -704,14 +682,12 @@ def _refresh_milestones(goal, tenant, user):
 
 
 _FINISH_FIELDS = [
-    "status",
     "completed_at",
     "completed_by",
     "done_note",
     "done_link",
     "reviewed_at",
     "reviewed_by",
-    "version",
 ]
 
 
@@ -722,11 +698,10 @@ def _finish(goal, step, tenant, user, *, reopen=False, note="", link=""):
     if reopen:
         if step.status == "open":
             return
-        step.status, step.completed_at, step.completed_by = "open", None, None
+        step.completed_at, step.completed_by = None, None
         step.done_note = step.done_link = ""
         step.reviewed_at = step.reviewed_by = None
-        step.version += 1
-        step.save(update_fields=_FINISH_FIELDS)
+        _set_step_status(goal, step, "open", changed=_FINISH_FIELDS)
         _refresh_milestones(goal, tenant, user)
         return
     if step.status in {"done", "in_review"}:
@@ -734,9 +709,8 @@ def _finish(goal, step, tenant, user, *, reopen=False, note="", link=""):
     step.completed_at, step.completed_by = timezone.now(), tenant
     step.done_note, step.done_link = note, link
     # Park only if someone is able to give the look; otherwise it would wait forever.
-    step.status = "in_review" if step.needs_review and _can_anyone_look(goal, step, tenant) else "done"
-    step.version += 1
-    step.save(update_fields=_FINISH_FIELDS)
+    status = "in_review" if step.needs_review and _can_anyone_look(goal, step, tenant) else "done"
+    _set_step_status(goal, step, status, changed=_FINISH_FIELDS)
     if step.status == "in_review":
         services._append_update(goal, tenant, user, "step_submitted", payload={"step_id": str(step.id)})
         from .project_notifications import notify_step_needs_look
@@ -808,21 +782,16 @@ def complete(tenant, user, mission_id, step_id, *, reopen=False, data=None):
     # Match journal writes' lock order: private Task first, project second.
     # Otherwise Task.save's synchronous receiver (Task -> project) can deadlock
     # against a project completion holding the project while waiting on Task.
-    goal, member = services._assert_mission_member(tenant, mission_id, for_write=True)
-    step = _row(access.project_steps(goal), step_id)
-    assignment = access.project_assignments(goal).filter(step=step, membership=member, status="accepted").first()
-    if assignment is None:
-        if reopen and member.role == "owner":
-            return _unpark(tenant, user, mission_id, step_id)
-        raise PermissionDenied("Only an accepted owner can complete or reopen this step.")
-    linked_task_id = assignment.task_id
+    action = A.REOPEN_STEP if reopen else A.COMPLETE
+    scope = {"mission_id": mission_id, "step_id": step_id}
+    before = access.authorize_mission(tenant, action, {**scope, "preflight": True})
+    linked_task_id = before.assignment.task_id if before.assignment else None
     task = Task.objects.select_for_update().filter(id=linked_task_id, tenant=tenant).first() if linked_task_id else None
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
-    assignment = access.project_assignments(goal).filter(step=step, membership=member, status="accepted").first()
+    grant = access.authorize_mission(tenant, action, scope)
+    goal, step, assignment = grant.goal, grant.step, grant.assignment
     if assignment is None:
-        raise PermissionDenied("Only an accepted owner can complete or reopen this step.")
-    if assignment.task_id != linked_task_id:
+        return _unpark(tenant, user, goal, step)
+    if before.assignment is None or assignment.task_id != linked_task_id:
         raise Conflict()
     _finish(goal, step, tenant, user, reopen=reopen, note=note, link=link)
     # Owner-only private mirror; never fetch another owner's task.
@@ -834,17 +803,14 @@ def complete(tenant, user, mission_id, step_id, *, reopen=False, data=None):
     return step
 
 
-def _unpark(tenant, user, mission_id, step_id):
+def _unpark(tenant, user, goal, step):
     """A project owner reopens a step stuck waiting for a look after everyone who held
     it has left. While an active member still holds it, reopening is theirs. Only
     ``in_review`` — never finished work — and no private Task is touched."""
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
     held = access.project_assignments(goal).filter(step=step, status="accepted")
-    if member.role != "owner" or step.status != "in_review" or held.filter(membership__status="active").exists():
-        raise PermissionDenied("Only an accepted owner can complete or reopen this step.")
     # The people who held it are gone: their rows become "had this", so the step
     # shows as open again and its creator can edit it.
+    access.retire_step_preps(goal, [step.id])
     held.update(status="released", released_at=timezone.now(), note="")
     _finish(goal, step, tenant, user, reopen=True)
     return step
@@ -860,8 +826,8 @@ def set_second_look(tenant, mission_id, step_id, on):
     doer alone (unless they asked for it themselves)."""
     if type(on) is not bool:
         raise ValidationError("on must be true or false.")
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
+    grant = access.authorize_mission(tenant, A.SECOND_LOOK, {"mission_id": mission_id, "step_id": step_id, "on": on})
+    goal, step = grant.goal, grant.step
     if step.status not in {"open", "in_progress"}:
         raise ValidationError("Change this before the step is ticked off.")
     if step.needs_review == on:
@@ -871,9 +837,6 @@ def set_second_look(tenant, mission_id, step_id, on):
             raise ValidationError("A second look needs a second person in the project.")
         step.needs_review, step.review_set_by = True, tenant
     else:
-        holds = access.project_assignments(goal).filter(step=step, membership=member, status="accepted").exists()
-        if step.review_set_by_id != tenant.id and (holds or member.role != "owner"):
-            raise PermissionDenied("Whoever asked for the second look, or a project owner, can switch it off.")
         step.needs_review, step.review_set_by = False, None
     step.version += 1
     step.save(update_fields=["needs_review", "review_set_by", "version"])
@@ -883,18 +846,10 @@ def set_second_look(tenant, mission_id, step_id, on):
 @transaction.atomic
 def confirm(tenant, user, mission_id, step_id):
     """The second look: a member who doesn't own the step says it's really done."""
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
-    if step.status != "in_review":
-        raise ValidationError("This step isn't waiting for a look.")
-    if (
-        step.completed_by_id == tenant.id
-        or access.project_assignments(goal).filter(step=step, membership=member, status="accepted").exists()
-    ):
-        raise PermissionDenied("Someone who didn't do the step takes the second look.")
-    step.status, step.reviewed_at, step.reviewed_by = "done", timezone.now(), tenant
-    step.version += 1
-    step.save(update_fields=["status", "reviewed_at", "reviewed_by", "version"])
+    grant = access.authorize_mission(tenant, A.CONFIRM, {"mission_id": mission_id, "step_id": step_id})
+    goal, step = grant.goal, grant.step
+    step.reviewed_at, step.reviewed_by = timezone.now(), tenant
+    _set_step_status(goal, step, "done", changed=["reviewed_at", "reviewed_by"])
     _announce_done(goal, step, tenant, user, credit=step.completed_by)
     from .project_notifications import notify_step_confirmed
 
@@ -908,13 +863,13 @@ def question(tenant, user, mission_id, step_id, data):
     step; the owner decides. One per member, per step, per day."""
     from datetime import timedelta
 
-    goal, _member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
+    grant = access.authorize_mission(tenant, A.QUESTION, {"mission_id": mission_id, "step_id": step_id})
+    goal, step = grant.goal, grant.step
     if step.status not in {"done", "in_review"}:
         raise ValidationError("You can ask about a step once it's ticked off.")
     note = clean_text((data or {}).get("note"), limit=200)
     if (
-        access.mission_updates()
+        access.mission_updates_all()
         .filter(
             shared_goal=goal,
             tenant=tenant,
@@ -942,28 +897,18 @@ def change_member(tenant, user, mission_id, membership_id, data, *, cancel=False
     A removed membership cannot self-rejoin; an owner must invite them again.
     The required version is the plan's project version, checked under its lock.
     """
-    goal, actor = access.lock_project(tenant, mission_id)
-    if not can_edit_project(actor.role):
-        raise PermissionDenied("Only a project owner can manage people.")
+    grant = access.authorize_mission(
+        tenant, A.CANCEL if cancel else A.REMOVE, {"mission_id": mission_id, "membership_id": membership_id}
+    )
+    goal, actor, target = grant.goal, grant.member, grant.target
     if set(data) - {"version"} or type(data.get("version")) is not int:
         raise ValidationError("Only an integer version is required.")
-    target = _row(access.mission_memberships().filter(shared_goal=goal), membership_id)
-    permitted = (
-        can_cancel_invite(actor.role, target.status)
-        if cancel
-        else can_remove_member(actor.role, target.role, target.status)
-    )
-    if not permitted:
-        raise PermissionDenied(
-            "Only a pending invitation can be cancelled."
-            if cancel
-            else "Only an active member who is not an owner can be removed."
-        )
     if data["version"] != goal.version:
         raise Conflict({"detail": "This project changed — refresh and try again.", "version": goal.version})
     # Match leave's release + member_left activity, without its notification.
     released, _declined = _release(goal, target)
     if not cancel:
+        access.expire_member_actions(target)
         for step in released:
             services._append_update(
                 goal,
@@ -1027,6 +972,7 @@ def _release(goal, member, *, picks=None):
             released.append(row.step)
         else:
             declined.append(row)
+    access.retire_step_preps(goal, picks, membership=member)
     return released, declined
 
 
@@ -1035,18 +981,12 @@ def step_back(tenant, user, mission_id, data):
     """I stay in the project but let go of steps: ``{"all": true}`` or
     ``{"steps": [{"step_id", "note"?}]}``. Each goes back to "anyone", with my
     optional hand-off line. Nobody is told why."""
-    goal, member = access.lock_project(tenant, mission_id)
     data = data or {}
-    picks = None
-    if data.get("all") is not True:
-        items = data.get("steps")
-        if not isinstance(items, list) or not items or len(items) > 60:
-            raise ValidationError("Choose the steps to let go of.")
-        picks = {}
-        for item in items:
-            if not isinstance(item, dict):
-                raise ValidationError("Choose the steps to let go of.")
-            picks[_uuid(item.get("step_id"))] = clean_text(item.get("note"), limit=500)
+    grant = access.authorize_mission(
+        tenant, A.RELEASE, {"mission_id": mission_id, "all": data.get("all"), "steps": data.get("steps")}
+    )
+    goal, member = grant.goal, grant.member
+    picks = None if grant.target is None else {pk: clean_text(note, limit=500) for pk, note in grant.target.items()}
     released, declined = _release(goal, member, picks=picks)
     for step in released:
         services._append_update(
@@ -1069,11 +1009,8 @@ def step_back(tenant, user, mission_id, data):
 @transaction.atomic
 def keep_step(tenant, mission_id, step_id):
     """ "Still yours?" → yes. Quiets the overdue flag for a week."""
-    goal, member = access.lock_project(tenant, mission_id)
-    step = _row(access.project_steps(goal), step_id)
-    assignment = access.project_assignments(goal).filter(step=step, membership=member, status="accepted").first()
-    if assignment is None:
-        raise PermissionDenied("Only the step's owner can say that.")
+    grant = access.authorize_mission(tenant, A.KEEP, {"mission_id": mission_id, "step_id": step_id})
+    step, assignment = grant.step, grant.assignment
     assignment.kept_at = timezone.now()
     assignment.save(update_fields=["kept_at"])
     return step
@@ -1083,24 +1020,16 @@ def keep_step(tenant, mission_id, step_id):
 def set_owner_role(tenant, user, mission_id, data):
     """A project owner shares or passes on looking after the project: make another
     active member an owner, or step down themselves once someone else is one."""
-    goal, member = access.lock_project(tenant, mission_id)
-    if member.role != "owner":
-        raise PermissionDenied("Only a project owner can change who looks after it.")
     role = (data or {}).get("role")
     if role not in {"owner", "member"}:
         raise ValidationError("role must be owner or member.")
-    target = (
-        access.mission_memberships()
-        .filter(shared_goal=goal, status="active", id=_uuid((data or {}).get("membership_id")))
-        .first()
+    grant = access.authorize_mission(
+        tenant, A.PROMOTE, {"mission_id": mission_id, "membership_id": data.get("membership_id"), "role": role}
     )
-    if target is None:
-        raise NotFound("No such project member.")
+    goal, member, target = grant.goal, grant.member, grant.target
     if target.role == role:
         return target
     if role == "member":
-        if target.id != member.id:
-            raise PermissionDenied("You can only step down yourself.")
         if not (
             access.mission_memberships()
             .filter(shared_goal=goal, status="active", role="owner")
@@ -1122,11 +1051,11 @@ def set_owner_role(tenant, user, mission_id, data):
 
 @transaction.atomic
 def milestone_write(tenant, mission_id, data=None, *, milestone_id=None, delete=False):
-    goal, member = access.lock_project(tenant, mission_id)
+    action = A.CREATE_MILESTONE if not milestone_id else A.DELETE_MILESTONE if delete else A.EDIT_MILESTONE
+    grant = access.authorize_mission(tenant, action, {"mission_id": mission_id, "milestone_id": milestone_id})
+    goal = grant.goal
     if milestone_id:
-        milestone = _row(access.project_milestones(goal), milestone_id)
-        if not can_edit_milestone(member.role, tenant.id, milestone.created_by_id):
-            raise PermissionDenied("Ask the milestone's creator or a project owner to change it.")
+        milestone = grant.target
         if delete:
             milestone.delete()
             return None
@@ -1143,14 +1072,18 @@ def milestone_write(tenant, mission_id, data=None, *, milestone_id=None, delete=
 
 @transaction.atomic
 def dependency_write(tenant, mission_id, data=None, *, dependency_id=None):
-    goal, member = access.lock_project(tenant, mission_id)
     if dependency_id:
-        edge = _row(access.project_dependencies(goal), dependency_id)
-        _assert_step_editor(goal, member, _row(access.project_steps(goal), edge.blocked_id))
+        edge = access.authorize_mission(
+            tenant, A.UNLINK, {"mission_id": mission_id, "dependency_id": dependency_id}
+        ).target
         edge.delete()
         return None
-    blocker = _row(access.project_steps(goal), data.get("blocker_id"))
-    blocked = _row(access.project_steps(goal), data.get("blocked_id"))
+    grant = access.authorize_mission(
+        tenant,
+        A.DEPENDENCY,
+        {"mission_id": mission_id, "blocker_id": data.get("blocker_id"), "blocked_id": data.get("blocked_id")},
+    )
+    goal, blocker, blocked = grant.goal, grant.blocker, grant.blocked
     edges = list(access.project_dependencies(goal))
     for edge in edges:
         if edge.blocker_id == blocker.id and edge.blocked_id == blocked.id:
@@ -1174,7 +1107,7 @@ def dependency_write(tenant, mission_id, data=None, *, dependency_id=None):
 @transaction.atomic
 def set_muted(tenant, mission_id, muted):
     """My own switch: no pushes from this project for me. Nobody else sees it."""
-    _goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
+    member = access.authorize_mission(tenant, A.SETTINGS, {"mission_id": mission_id}).member
     if member.muted != muted:
         member.muted = muted
         member.save(update_fields=["muted"])
@@ -1191,12 +1124,10 @@ def set_linked_goal(tenant, mission_id, goal_id):
     """
     from django.db.models import Q
 
-    from apps.journal.models import Goal, Task
+    from apps.journal.models import Task
 
-    goal, member = access.lock_project(tenant, mission_id, allow_finished=True)
     new_id = _uuid(goal_id) if goal_id else None
-    if new_id and not Goal.objects.filter(id=new_id, tenant=tenant).exists():
-        raise NotFound("No such goal.")
+    member = access.authorize_mission(tenant, A.LINK, {"mission_id": mission_id, "goal_id": new_id}).member
     old_id = member.linked_goal_id
     if old_id == new_id:
         return member
