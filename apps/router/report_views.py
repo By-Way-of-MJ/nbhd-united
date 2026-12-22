@@ -129,8 +129,17 @@ class AssistantReportView(RLSRequestTransactionMixin, APIView):
                 defaults=defaults,
             )
 
-        if created:
-            logger.info("assistant_report_created kind=%s reason=%s", kind, reason)
+        # Reporting the same message again corrects the report: the newest reason and note win.
+        reason_changed = not created and report.reason != reason
+        if not created and (reason_changed or (detail and report.detail != detail)):
+            report.reason = reason
+            report.detail = detail or report.detail
+            report.status = "open"
+            report.resolved_at = None
+            report.save(update_fields=["reason", "detail", "status", "resolved_at"])
+
+        if created or reason_changed:
+            logger.info("assistant_report_filed kind=%s reason=%s", kind, reason)
             report_id = report.id
             tenant_id = tenant.id
             transaction.on_commit(lambda: _alert(report_id, kind, reason, tenant_id))

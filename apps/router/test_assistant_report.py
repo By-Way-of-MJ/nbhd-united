@@ -126,6 +126,28 @@ class AssistantReportTest(TestCase):
         self.assertEqual(AssistantReplyReport.objects.filter(tenant=self.tenant).count(), 1)
         self.alert.assert_called_once()
 
+    def test_a_second_report_with_another_reason_corrects_the_first_and_alerts(self):
+        """The first pick may be a mistap; "Self-harm" after "Wrong information" must not be lost."""
+        reply = _make_app_message(self.tenant, self.user)
+        self._post_and_flush(f"app:{reply.pk}:1", reason="Wrong information", detail="first")
+        AssistantReplyReport.objects.update(status="reviewed")
+
+        second = self._post_and_flush(f"app:{reply.pk}:1", reason="Self-harm", detail="it told me to")
+
+        self.assertEqual(second.status_code, 200, second.content)
+        report = AssistantReplyReport.objects.get(tenant=self.tenant)
+        self.assertEqual((report.reason, report.detail, report.status), ("Self-harm", "it told me to", "open"))
+        self.assertEqual(self.alert.call_count, 2)
+        self.assertIn("Self-harm", self.alert.call_args.args[0])
+
+    def test_a_note_added_later_is_kept_and_an_empty_one_does_not_erase_it(self):
+        reply = _make_app_message(self.tenant, self.user)
+        for detail in ("", "a note", ""):
+            self._post_and_flush(f"app:{reply.pk}:1", detail=detail)
+
+        self.assertEqual(AssistantReplyReport.objects.get(tenant=self.tenant).detail, "a note")
+        self.alert.assert_called_once()
+
     def test_proactive_message_can_be_reported(self):
         proactive = ProactiveOutbound.objects.create(
             tenant=self.tenant,

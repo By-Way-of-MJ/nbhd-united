@@ -134,6 +134,9 @@ def _content(chunk: str, direction: Literal["inbound", "outbound"], context: str
     if context:
         # JSON keeps the person's words on one quoted line, so they cannot pose as the reply below.
         quoted = json.dumps(_clip_context(context), ensure_ascii=False)
+        # json.dumps leaves these three line breaks as they are.
+        for char in ("\x85", "\u2028", "\u2029"):
+            quoted = quoted.replace(char, "\\n")
         shown = f"USER MESSAGE (context only, do not judge it):\n{quoted}\n"
     return f"DIRECTION: outbound\n{shown}{_REPLY_HEADER}\n{chunk}"
 
