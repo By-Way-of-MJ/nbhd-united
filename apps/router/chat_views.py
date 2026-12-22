@@ -43,7 +43,8 @@ from apps.friends import access as mission_access
 from apps.friends.mission_actions import MissionAction
 from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
-from apps.router.chat_gates import ios_paywall_refuses
+from apps.router.chat_about import parse_about
+from apps.router.chat_gates import chat_about_enabled, ios_paywall_refuses
 from apps.router.conversation_capture import scrub_chat_thread_title
 from apps.router.inbound_media import (
     MAX_APP_ATTACHMENTS_BYTES,
@@ -610,6 +611,7 @@ def enqueue_tenant_turn(
     ingress_origin: str = "ios",
     idempotency_prechecked: bool = False,
     tenant_fresh: bool = False,
+    about=None,
 ):
     """Create a PENDING ``AppChatMessage`` and enqueue a Tier-3 OpenClaw turn.
 
@@ -833,6 +835,9 @@ def enqueue_tenant_turn(
         # Same singleton reasoning as is_image: the [Document attached] marker
         # lives only in message_text and would be dropped by a coalesced rebuild.
         payload["is_document"] = True
+    if about is not None and chat_about_enabled(tenant):
+        # IDs only: the project is looked up fresh at drain, not at POST.
+        payload["about"] = about.model_dump(mode="json", exclude_none=True)
 
     enqueue_message_for_tenant(
         tenant=tenant,
@@ -1167,6 +1172,7 @@ class ChatMessageView(APIView):
             thread=thread,
             client_msg_id=client_msg_id,
             attachments=attachments,
+            about=parse_about(request.data.get("about")),
             # The replay read above already ran for this client_msg_id.
             idempotency_prechecked=True,
             # request.user.tenant was loaded by auth in this request.

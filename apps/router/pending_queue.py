@@ -827,9 +827,20 @@ def _row_is_document(msg: PendingMessage) -> bool:
     return bool(payload.get("is_document"))
 
 
+def _row_is_about(msg: PendingMessage) -> bool:
+    """A row is "about" if its payload carries project ``about`` ids.
+
+    The row stays a singleton because its block is built from that row's
+    payload at drain; a coalesced turn can only carry one project block, and
+    two messages may be about two different projects.
+    """
+    payload = msg.payload or {}
+    return bool(payload.get("about"))
+
+
 def _row_is_singleton_media(msg: PendingMessage) -> bool:
-    """Rows that must never fold into a coalesced text batch (voice/image/PDF)."""
-    return _row_is_voice(msg) or _row_is_image(msg) or _row_is_document(msg)
+    """Rows that must never fold into a coalesced text batch (voice/image/PDF/about)."""
+    return _row_is_voice(msg) or _row_is_image(msg) or _row_is_document(msg) or _row_is_about(msg)
 
 
 def _claim_pending_batch_for_key(
@@ -2960,6 +2971,10 @@ def _drain_ios_batch(
 
     thread_id = batch[0].channel_user_id
     content, user_param, user_tz = _build_batch_chat_content(batch, thread_id, channel="ios", tenant=tenant)
+    if len(batch) == 1 and (batch[0].payload or {}).get("about") is not None:
+        from apps.router.chat_about import build_about_block, parse_about
+
+        content = build_about_block(tenant, parse_about(batch[0].payload["about"])) + content
 
     # Bridge proactive-message continuity into the iOS turn. Unlike the
     # Telegram/LINE ingress handlers (which prepend this block before enqueue),

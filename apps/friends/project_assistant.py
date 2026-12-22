@@ -124,6 +124,103 @@ def runtime_context(tenant) -> dict:
     }
 
 
+PROJECT_ABOUT_TOP_KEYS = (
+    "mission_id",
+    "status",
+    "title",
+    "goal",
+    "health",
+    "progress",
+    "my_steps",
+    "other_steps",
+    "asks_for_me",
+)
+PROJECT_ABOUT_STEP_KEYS = ("id", "title", "owner", "status", "start_date", "due_date", "timing")
+PROJECT_ABOUT_OPENED_STEP_KEYS = (
+    "id",
+    "title",
+    "owner",
+    "status",
+    "start_date",
+    "due_date",
+    "timing",
+    "slack_days",
+    "waits_on",
+    "unlocks",
+    "task_id",
+    "my_notes",
+    "shared_notes",
+)
+PROJECT_ABOUT_ASK_KEYS = ("step_id", "title", "shared_notes")
+PROJECT_ABOUT_STEP_LIMIT = 5
+
+
+def project_about(tenant, project_id, step_id=None) -> dict | None:
+    """The tagged project for an app chat message, or None when not visible to me."""
+    if not projects_v2_enabled(tenant):
+        return None
+    with access.tenant_read_context(tenant):
+        membership = (
+            access.authorize_mission(tenant, A.NBHD_PROJECT_CONTEXT, {}).filter(shared_goal_id=project_id).first()
+        )
+        if membership is None:
+            return None
+        today = tenant_today(tenant)
+        context = _project_context(tenant, membership, today)
+
+        def step_keys(step):
+            return {key: step[key] for key in PROJECT_ABOUT_STEP_KEYS if key in step}
+
+        def open_steps(rows):
+            return [step_keys(step) for step in rows if step.get("status") not in ("done", "skipped")][
+                :PROJECT_ABOUT_STEP_LIMIT
+            ]
+
+        def ask_keys(ask):
+            return {key: ask[key] for key in PROJECT_ABOUT_ASK_KEYS if key in ask}
+
+        data = {key: context[key] for key in PROJECT_ABOUT_TOP_KEYS}
+        data["my_steps"] = open_steps(context["my_steps"])
+        data["other_steps"] = open_steps(context["other_steps"])
+        data["asks_for_me"] = [ask_keys(ask) for ask in context["asks_for_me"][:PROJECT_ABOUT_STEP_LIMIT]]
+
+        if step_id is not None:
+            wanted = str(step_id)
+            opened = next(
+                (step for step in context["my_steps"] if str(step.get("id")) == wanted),
+                None,
+            )
+            ask = None
+            if opened is None:
+                ask = next(
+                    (step for step in context["asks_for_me"] if str(step.get("step_id")) == wanted),
+                    None,
+                )
+            if ask is not None:
+                other = next(
+                    (step for step in context["other_steps"] if str(step.get("id")) == wanted),
+                    None,
+                )
+                if other is not None:
+                    ask_opened = {key: other[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in other}
+                else:
+                    ask_opened = ask_keys(ask)
+                ask_opened["asked_of_me"] = True
+                data["opened_step"] = ask_opened
+            elif opened is None:
+                opened = next(
+                    (step for step in context["other_steps"] if str(step.get("id")) == wanted),
+                    None,
+                )
+                if opened is not None:
+                    data["opened_step"] = {key: opened[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in opened}
+            else:
+                data["opened_step"] = {key: opened[key] for key in PROJECT_ABOUT_OPENED_STEP_KEYS if key in opened}
+
+        cache.set(_taint_key(tenant), timezone.now().isoformat(), TAINT_WINDOW_SECONDS)
+        return data
+
+
 # What the user says about a step has to land ON the step, or the next reader (the
 # morning check-in, a later chat) starts from nothing. Each step I own already has a
 # private journal Task behind it; its description is the step's notes. The task
