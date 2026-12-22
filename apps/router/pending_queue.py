@@ -827,9 +827,20 @@ def _row_is_document(msg: PendingMessage) -> bool:
     return bool(payload.get("is_document"))
 
 
+def _row_is_about(msg: PendingMessage) -> bool:
+    """A row is "about" if its payload carries ``is_about=True``.
+
+    Same load-bearing reason as ``_row_is_image``: the ``[opened-from-app]``
+    block lives only in ``payload.message_text``, so a coalesced rebuild from
+    ``user_text`` would drop it. Keeping it singular keeps the block on the wire.
+    """
+    payload = msg.payload or {}
+    return bool(payload.get("is_about"))
+
+
 def _row_is_singleton_media(msg: PendingMessage) -> bool:
-    """Rows that must never fold into a coalesced text batch (voice/image/PDF)."""
-    return _row_is_voice(msg) or _row_is_image(msg) or _row_is_document(msg)
+    """Rows that must never fold into a coalesced text batch (voice/image/PDF/about)."""
+    return _row_is_voice(msg) or _row_is_image(msg) or _row_is_document(msg) or _row_is_about(msg)
 
 
 def _claim_pending_batch_for_key(

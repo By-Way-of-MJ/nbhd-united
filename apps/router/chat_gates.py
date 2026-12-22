@@ -42,6 +42,11 @@ def chat_shape_enabled(tenant) -> bool:
     return _tenant_allowed(tenant, "CHAT_SHAPE_TENANT_IDS")
 
 
+def chat_about_enabled(tenant) -> bool:
+    """Project about tag on app chat messages."""
+    return _tenant_allowed(tenant, "CHAT_ABOUT_TENANT_IDS")
+
+
 def chat_panels_tool_enabled(tenant) -> bool:
     """Tool panels: allowlist only after verifying the running plugin manifest."""
     return _tenant_allowed(tenant, "CHAT_PANELS_TOOL_TENANT_IDS")
