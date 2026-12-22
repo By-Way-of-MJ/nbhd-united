@@ -30,9 +30,9 @@ uses the existing comma-list helper (empty denies all; exact `*` enables all).
 The plan contains member identity (`id`, `handle`, `display_name`, `hue`, role,
 status), `my_membership_id`, `my_role`, ordered milestones and
 steps, assignment states/counters, and dependency edges. Private Task fields and
-IDs are excluded. Only the caller's membership includes `muted`; it is absent from
-other members, including their identity in step owners. No journal rows are read
-by the projection.
+IDs are excluded. Only the caller's membership includes `muted` and `archived`; they
+are absent from other members, including their identity in step owners. No journal
+rows are read by the projection.
 
 Step PATCH and DELETE require active membership and at least one of:
 
@@ -199,3 +199,9 @@ the project (`step_answer` with a step, else `milestone_reached`).
 **Mute.** `PATCH missions/<id>/membership/` also accepts `muted` (boolean): the
 caller gets no pushes from this project. Only the caller's own plan membership
 carries it.
+
+**Archive.** `PATCH missions/<id>/membership/` also accepts `archived` (boolean):
+the caller puts the project away for themselves. It never changes the project, its
+status, other members, pushes or permissions. Only the caller's own plan membership
+carries `archived` (a boolean), and the PATCH returns it only when the request
+included it.
