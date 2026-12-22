@@ -1115,6 +1115,20 @@ def set_muted(tenant, mission_id, muted):
 
 
 @transaction.atomic
+def set_archived(tenant, mission_id, archived):
+    """My own switch: put this project away for me. Nobody else sees it."""
+    member = access.authorize_mission(tenant, A.SETTINGS, {"mission_id": mission_id}).member
+    if archived:
+        if member.archived_at is None:
+            member.archived_at = timezone.now()
+            member.save(update_fields=["archived_at"])
+    else:
+        member.archived_at = None
+        member.save(update_fields=["archived_at"])
+    return member
+
+
+@transaction.atomic
 def set_linked_goal(tenant, mission_id, goal_id):
     """Link this project to ONE of my own Horizons goals (or clear it with None).
 

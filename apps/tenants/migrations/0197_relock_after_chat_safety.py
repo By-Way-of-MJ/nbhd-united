@@ -10,7 +10,7 @@ from django.db import migrations
 class Migration(migrations.Migration):
     dependencies = [
         ("router", "0044_assistantreplyreport"),
-        ("tenants", "0195_relock_after_day_digest"),
+        ("tenants", "0196_relock_after_project_archive"),
     ]
 
     operations = [

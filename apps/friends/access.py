@@ -2299,14 +2299,14 @@ def _step_snapshot_fields(row):
 
 
 def project_snapshot(goal, *, viewer):
-    """Eager control-plane data; mute preferences are private to the viewer.
+    """Eager control-plane data; mute and archive preferences are private to the viewer.
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
     """
     members = list(
         mission_memberships()
         .filter(shared_goal=goal)
-        .values("id", "tenant_id", "role", "status", "muted", "linked_goal_id")
+        .values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id")
     )
     viewer_id = _tenant_id(viewer)
     viewer_member = next((m for m in members if m["tenant_id"] == viewer_id and m["status"] == "active"), None)
@@ -2349,6 +2349,7 @@ def project_snapshot(goal, *, viewer):
         if member["id"] == viewer_membership_id:
             person.update(
                 muted=member["muted"],
+                archived=member["archived_at"] is not None,
                 linked_goal_id=member["linked_goal_id"],
                 linked_goal_title=_own_goal_title(viewer, member["linked_goal_id"]),
             )

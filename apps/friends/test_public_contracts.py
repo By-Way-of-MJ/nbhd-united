@@ -27,6 +27,7 @@ SUMMARY = {
     "my_commitment",
     "my_status",
     "my_role",
+    "archived",
 }
 STATUS = {
     "mission_id",
@@ -67,7 +68,7 @@ VIEWER = {
     "can_reopen",
 }
 PERSON = {"id", "role", "status", "can_remove", "can_cancel_invite", "handle", "display_name", "hue", "photo_url"}
-SELF = {"muted", "linked_goal_id", "linked_goal_title"}
+SELF = {"muted", "archived", "linked_goal_id", "linked_goal_title"}
 MILESTONE = {"id", "title", "target_date", "order", "reached_at", "can_edit"}
 EDGE = {"id", "blocker_id", "blocked_id"}
 STEP = {
