@@ -3336,9 +3336,9 @@ def _store_ios_turn_reply(
         # Measure-only: AGENTS.md bans character drawings; count how often it slips.
         logger.info("chat_reply_character_drawing tenant=%s chars=%d", tenant.id, len(ai_text))
     if ai_text or panels or a2ui:
-        from apps.router.chat_safety import reply_verdict
+        from apps.router.chat_safety import batch_context, reply_verdict
 
-        safety = reply_verdict(tenant, ai_text, channel="ios")
+        safety = reply_verdict(tenant, ai_text, channel="ios", context=batch_context(batch))
         if verdict_out is not None:
             verdict_out.append(safety)
         if safety.blocks_outbound():

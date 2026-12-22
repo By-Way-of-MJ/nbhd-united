@@ -244,6 +244,23 @@ class SiriChatSafetyTest(TestCase):
         mock_check.assert_called_once()
         self.assertIs(mock_check.call_args.kwargs["redaction_confirmed"], False)
 
+    def test_reply_check_sees_the_question_only_when_redaction_is_confirmed(self):
+        for confirmed, expected in ((True, "redacted words"), (False, "")):
+            outcome = RedactionOutcome(text="redacted words", confirmed=confirmed, reason="redacted")
+            snap, check, reply, fast, escalate = self._patches()
+            with (
+                self.subTest(confirmed=confirmed),
+                snap,
+                patch("apps.pii.redactor.redact_user_message_checked", return_value=outcome),
+                check,
+                reply as mock_reply,
+                fast,
+                escalate,
+            ):
+                resp = self._post("Call a person")
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertEqual(mock_reply.call_args.kwargs.get("context"), expected)
+
     def test_confirmed_redaction_is_passed_to_the_guard(self):
         outcome = RedactionOutcome(text="t", confirmed=True, reason="redacted")
         snap, check, reply, fast, escalate = self._patches()

@@ -269,7 +269,13 @@ class SiriRespondView(APIView):
 
         answer = self._fast_answer(tenant, model_intent, snapshot)
         if answer is not None:
-            safety = reply_verdict(tenant, answer, channel="siri", timeout=_SIRI_GUARD_TIMEOUT_S)
+            safety = reply_verdict(
+                tenant,
+                answer,
+                channel="siri",
+                timeout=_SIRI_GUARD_TIMEOUT_S,
+                context=model_intent if intent_confirmed else "",
+            )
             if safety.blocks_outbound():
                 blocked = safety_text("reply_blocked", getattr(request.user, "language", None))
                 return _no_store(Response({"answered": True, "escalated": False, "text": blocked}))
