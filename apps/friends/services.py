@@ -2038,9 +2038,10 @@ def join_mission(tenant, user, mission_id, commitment="") -> dict:
     if membership.status != "active":
         membership.status = "active"
         membership.left_at = None
+        membership.archived_at = None
         if commitment:
             membership.commitment = clean_text(commitment, limit=200)
-        membership.save(update_fields=["status", "left_at", "commitment"])
+        membership.save(update_fields=["status", "left_at", "commitment", "archived_at"])
         _append_update(mission, tenant, user, SharedGoalUpdate.Kind.JOINED, text="joined")
     return {"mission_id": str(mission.id), "status": "active"}
 

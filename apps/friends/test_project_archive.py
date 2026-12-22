@@ -213,3 +213,26 @@ class ArchivingTests(_Base):
             response.json(),
             {"non_field_errors": ["Only linked_goal_id, muted and archived can be changed here."]},
         )
+
+    def test_rejoining_after_archiving_and_leaving_unarchives_for_me(self):
+        response = self.client_for(self.b).patch(self.url("membership/"), {"archived": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(self.member(self.b).archived_at)
+
+        services.leave_mission(self.b, self.goal.id)
+        projects.add_members(self.a, self.goal.id, [str(self.ab.id)])
+        services.join_mission(self.b, self.b.user, self.goal.id)
+
+        self.assertIs(self.my_membership(self.b)["archived"], False)
+        self.assertIsNone(self.member(self.b).archived_at)
+
+    def test_joining_while_already_active_does_not_unarchive(self):
+        response = self.client_for(self.b).patch(self.url("membership/"), {"archived": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        old = timezone.now() - timedelta(days=2)
+        SharedGoalMembership.objects.filter(id=self.member(self.b).id).update(archived_at=old)
+
+        services.join_mission(self.b, self.b.user, self.goal.id)
+
+        self.assertIs(self.my_membership(self.b)["archived"], True)
+        self.assertEqual(self.member(self.b).archived_at, old)
