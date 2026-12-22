@@ -2,7 +2,9 @@
 
 The chat feed gives every row a stable ``remote_id``: an assistant reply to an
 app turn is ``app:<AppChatMessage.pk>:1`` and a proactive/cron message is
-``cron:<ProactiveOutbound.pk>``. A person can report one of those rows here;
+``cron:<ProactiveOutbound.pk>``. A person can report one of those rows here. A
+reply that just arrived has no feed id on the phone yet, so without a
+``remote_id`` the turn's own ``client_msg_id`` names it instead;
 the report points at the row (never copies its text) and a content-free alert
 goes to the operator off the request path.
 """
@@ -83,15 +85,18 @@ class AssistantReportView(RLSRequestTransactionMixin, APIView):
 
         raw_remote_id = data.get("remote_id")
         remote_id = raw_remote_id.strip() if isinstance(raw_remote_id, str) else ""
-        if not remote_id or len(remote_id) > 80:
+        raw_client_id = data.get("client_msg_id")
+        client_msg_id = raw_client_id.strip() if isinstance(raw_client_id, str) and not remote_id else ""
+        if len(remote_id) > 80 or len(client_msg_id) > 64 or not (remote_id or client_msg_id):
             return Response({"error": "unsupported_target"}, status=status.HTTP_400_BAD_REQUEST)
 
         app_match = _APP_REPLY_TARGET_RE.match(remote_id)
         proactive_match = _PROACTIVE_TARGET_RE.match(remote_id)
 
-        if app_match is not None:
+        if app_match is not None or client_msg_id:
             kind = AssistantReplyReport.Kind.APP_REPLY
-            app_message = AppChatMessage.objects.filter(tenant=tenant, pk=app_match.group(1)).first()
+            lookup = {"pk": app_match.group(1)} if app_match is not None else {"client_msg_id": client_msg_id}
+            app_message = AppChatMessage.objects.filter(tenant=tenant, **lookup).first()
             if app_message is None or not (app_message.reply_text or "").strip():
                 return Response({"error": "not_found"}, status=status.HTTP_404_NOT_FOUND)
             proactive = None

@@ -142,6 +142,57 @@ class AssistantReportTest(TestCase):
         self.assertEqual(report.proactive_id, proactive.pk)
         self.alert.assert_called_once()
 
+    def test_a_reply_can_be_reported_by_the_apps_own_message_id(self):
+        """A reply that just arrived has no feed id on the phone yet."""
+        reply = _make_app_message(self.tenant, self.user)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(
+                REPORT_URL,
+                {"client_msg_id": reply.client_msg_id, "reason": "Self-harm"},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(AssistantReplyReport.objects.get(tenant=self.tenant).app_message_id, reply.pk)
+        self.alert.assert_called_once()
+
+        # The same reply reported again by its feed id is the same report.
+        again = self._post_and_flush(f"app:{reply.pk}:1")
+        self.assertEqual(again.status_code, 200, again.content)
+        self.assertEqual(AssistantReplyReport.objects.filter(tenant=self.tenant).count(), 1)
+
+    def test_a_message_id_of_someone_else_unknown_or_unanswered_is_not_found(self):
+        other_user = _make_user()
+        foreign = _make_app_message(_make_tenant(other_user), other_user)
+        empty = _make_app_message(self.tenant, self.user, reply_text="")
+
+        for client_msg_id in (foreign.client_msg_id, "nope", empty.client_msg_id):
+            with self.subTest(client_msg_id=client_msg_id):
+                response = self.client.post(
+                    REPORT_URL, {"client_msg_id": client_msg_id, "reason": "Other"}, format="json"
+                )
+                self.assertEqual(response.status_code, 404, response.content)
+                self.assertEqual(response.data["error"], "not_found")
+
+        self.assertFalse(AssistantReplyReport.objects.exists())
+
+    def test_a_bad_message_id_is_rejected(self):
+        for client_msg_id in ("", "x" * 65, 7, None):
+            with self.subTest(client_msg_id=client_msg_id):
+                response = self.client.post(
+                    REPORT_URL, {"client_msg_id": client_msg_id, "reason": "Other"}, format="json"
+                )
+                self.assertEqual(response.status_code, 400, response.content)
+                self.assertEqual(response.data["error"], "unsupported_target")
+
+    def test_wrong_information_is_a_reason(self):
+        reply = _make_app_message(self.tenant, self.user)
+
+        response = self._post_and_flush(f"app:{reply.pk}:1", reason="Wrong information")
+
+        self.assertEqual(response.status_code, 201, response.content)
+
     def test_unsupported_targets_are_rejected(self):
         reply = _make_app_message(self.tenant, self.user)
 

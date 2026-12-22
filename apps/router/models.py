@@ -1227,7 +1227,16 @@ class AssistantReplyReport(models.Model):
     optional note.
     """
 
-    REASONS = ("Harassment", "Hate or abuse", "Sexual content", "Violence or danger", "Self-harm", "Spam", "Other")
+    REASONS = (
+        "Violence or danger",
+        "Self-harm",
+        "Sexual content",
+        "Hate or abuse",
+        "Harassment",
+        "Wrong information",
+        "Spam",
+        "Other",
+    )
 
     class Kind(models.TextChoices):
         APP_REPLY = "app_reply", "App reply"
