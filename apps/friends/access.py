@@ -1998,6 +1998,37 @@ def _task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
     return step_goals, titles
 
 
+@contextlib.contextmanager
+def tenant_read_context(tenant):
+    """Pin multi-read tenant lookups to one transaction with tenant RLS context.
+
+    ``SharedGoal`` project reads span several FORCE-RLS tables. Over the
+    transaction-mode pooler the request's session-scoped GUC is not present on
+    later statements, so every read must share one transaction that re-asserts
+    the tenant context. A nested atomic is a savepoint; remember and restore the
+    caller's GUC values exactly as ``mission_summary`` does, never on a broken
+    transaction.
+    """
+    from apps.tenants.middleware import set_rls_context
+
+    with transaction.atomic():
+        previous_tenant = previous_service = ""
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cur:
+                cur.execute("SELECT current_setting('app.tenant_id', true), current_setting('app.service_role', true)")
+                previous_tenant, previous_service = cur.fetchone()
+            set_rls_context(tenant_id=_tenant_id(tenant), as_tenant=True)
+        yield
+        # Same restore discipline as backstop_service_context: rollback already
+        # undoes SET LOCAL, so never issue restoration SQL on a broken txn.
+        if connection.vendor == "postgresql" and not connection.needs_rollback:
+            with connection.cursor() as cur:
+                cur.execute(
+                    "SELECT set_config('app.tenant_id', %s, true), set_config('app.service_role', %s, true)",
+                    [previous_tenant or "", previous_service or ""],
+                )
+
+
 def mission_summary(tenant, mission_id) -> dict | None:
     """Owner-facing mission summary on a transaction-pinned tenant backend.
 

@@ -211,8 +211,13 @@ def redact_known_value_fields(
     *,
     seam: str,
     text_fields: frozenset[str],
+    strict: bool = False,
 ) -> Any:
-    """Recursively guard allowlisted human-text fields in a JSON-like payload."""
+    """Recursively guard allowlisted human-text fields in a JSON-like payload.
+
+    With ``strict=True`` a redaction failure is re-raised instead of returning
+    the original payload, so a caller that must fail closed can drop the data.
+    """
     try:
         from apps.pii.store_registry import is_cardio_machine_path
 
@@ -238,6 +243,8 @@ def redact_known_value_fields(
             seam,
             exc_info=True,
         )
+        if strict:
+            raise
         return payload
 
 

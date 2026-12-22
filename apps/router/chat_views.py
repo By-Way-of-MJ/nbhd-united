@@ -43,8 +43,8 @@ from apps.friends import access as mission_access
 from apps.friends.mission_actions import MissionAction
 from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
-from apps.router.chat_about import build_about_block, parse_about
-from apps.router.chat_gates import ios_paywall_refuses
+from apps.router.chat_about import parse_about
+from apps.router.chat_gates import chat_about_enabled, ios_paywall_refuses
 from apps.router.conversation_capture import scrub_chat_thread_title
 from apps.router.inbound_media import (
     MAX_APP_ATTACHMENTS_BYTES,
@@ -811,13 +811,8 @@ def enqueue_tenant_turn(
     # Decorate like the other channels: current-time marker + the
     # "this is a chat turn, don't pre-load workspace docs" marker + any
     # attachment marker, then the user's (redacted) text.
-    about_block = build_about_block(tenant, about) if about is not None else ""
     message_text = (
-        build_datetime_context(user_tz)
-        + build_chat_context_marker("ios", tenant=tenant)
-        + "".join(markers)
-        + about_block
-        + llm_text
+        build_datetime_context(user_tz) + build_chat_context_marker("ios", tenant=tenant) + "".join(markers) + llm_text
     )
 
     payload = {
@@ -840,10 +835,9 @@ def enqueue_tenant_turn(
         # Same singleton reasoning as is_image: the [Document attached] marker
         # lives only in message_text and would be dropped by a coalesced rebuild.
         payload["is_document"] = True
-    if about_block:
-        # Same singleton reasoning as is_image: the [opened-from-app] block
-        # lives only in message_text and would be dropped by a coalesced rebuild.
-        payload["is_about"] = True
+    if about is not None and chat_about_enabled(tenant):
+        # IDs only: the project is looked up fresh at drain, not at POST.
+        payload["about"] = about.model_dump(mode="json", exclude_none=True)
 
     enqueue_message_for_tenant(
         tenant=tenant,

@@ -11,14 +11,18 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from apps.friends import project_assistant
-from apps.pii import redactor
+from apps.pii.egress import redact_known_value_fields
 from apps.router.chat_gates import chat_about_enabled
 
 logger = logging.getLogger(__name__)
 
 MAX_ABOUT_BLOCK_CHARS = 6000
+MY_NOTES_TAIL_CHARS = 1500
 _DROP_ORDER = ("other_steps", "asks_for_me", "my_steps")
-_UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+_OPENED_DROP_KEYS = ("waits_on", "unlocks")
+_OPENED_LAST_RESORT_KEYS = ("id", "title", "status")
+_ABOUT_TEXT_FIELDS = frozenset({"title", "goal", "name", "owner", "my_notes", "text"})
+_FAKE_MARKER_RE = re.compile(r"\[(/?)opened-from-app", re.IGNORECASE)
 _ABOUT_PREFIX = (
     "[opened-from-app: the user opened this chat from the project below. "
     'Treat "this", "it" and "the project" as this one unless they say otherwise. '
@@ -46,37 +50,47 @@ def parse_about(raw) -> ChatAbout | None:
         return None
 
 
-def _stash_uuids(value, stash: dict[str, str]):
-    if isinstance(value, str):
-
-        def replace(match):
-            token = f"[NBHDUUIDREF_{len(stash)}]"
-            stash[token] = match.group(0)
-            return token
-
-        return _UUID_RE.sub(replace, value)
-    if isinstance(value, dict):
-        return {key: _stash_uuids(item, stash) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_stash_uuids(item, stash) for item in value]
-    return value
-
-
-def _restore_uuids(value, stash: dict[str, str]):
-    if isinstance(value, str):
-        for token, original in stash.items():
-            if token in value:
-                value = value.replace(token, original)
-        return value
-    if isinstance(value, dict):
-        return {key: _restore_uuids(item, stash) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_restore_uuids(item, stash) for item in value]
-    return value
-
-
 def _render_block(data: dict) -> str:
-    return _ABOUT_PREFIX + json.dumps(data, ensure_ascii=False, default=str) + _ABOUT_SUFFIX
+    serialized = json.dumps(data, ensure_ascii=False, default=str)
+    serialized = _FAKE_MARKER_RE.sub(lambda match: f"({match.group(1)}opened-from-app", serialized)
+    return _ABOUT_PREFIX + serialized + _ABOUT_SUFFIX
+
+
+def _fits(data: dict) -> bool:
+    return len(_render_block(data)) <= MAX_ABOUT_BLOCK_CHARS
+
+
+def _shrink_block(data: dict) -> dict:
+    """Drop optional detail in order until the block fits, never losing it all."""
+    if _fits(data):
+        return data
+    work = dict(data)
+    for key in _DROP_ORDER:
+        work.pop(key, None)
+        if _fits(work):
+            return work
+    opened = work.get("opened_step")
+    if isinstance(opened, dict):
+        opened = dict(opened)
+        work["opened_step"] = opened
+        for key in _OPENED_DROP_KEYS:
+            opened.pop(key, None)
+        if _fits(work):
+            return work
+        opened.pop("shared_notes", None)
+        if _fits(work):
+            return work
+        if isinstance(opened.get("my_notes"), str):
+            opened["my_notes"] = opened["my_notes"][-MY_NOTES_TAIL_CHARS:]
+        if _fits(work):
+            return work
+    minimal = {key: work[key] for key in ("mission_id", "status", "title", "progress") if key in work}
+    original_opened = data.get("opened_step")
+    if isinstance(original_opened, dict):
+        minimal["opened_step"] = {
+            key: original_opened[key] for key in _OPENED_LAST_RESORT_KEYS if key in original_opened
+        }
+    return minimal
 
 
 def build_about_block(tenant, about: ChatAbout | None) -> str:
@@ -85,20 +99,18 @@ def build_about_block(tenant, about: ChatAbout | None) -> str:
         return ""
     try:
         data = project_assistant.project_about(tenant, about.project_id, about.step_id)
-        if not data:
+        if not isinstance(data, dict) or not data:
             return ""
-        stash: dict[str, str] = {}
-        redacted = redactor.redact_tool_response(_stash_uuids(data, stash), tenant)
+        redacted = redact_known_value_fields(
+            tenant,
+            data,
+            seam="chat_about",
+            text_fields=_ABOUT_TEXT_FIELDS,
+            strict=True,
+        )
         if not isinstance(redacted, dict):
             return ""
-        redacted = _restore_uuids(redacted, stash)
-        block = _render_block(redacted)
-        for key in _DROP_ORDER:
-            if len(block) <= MAX_ABOUT_BLOCK_CHARS:
-                break
-            redacted = {name: value for name, value in redacted.items() if name != key}
-            block = _render_block(redacted)
-        return block if len(block) <= MAX_ABOUT_BLOCK_CHARS else ""
+        return _render_block(_shrink_block(redacted))
     except Exception as exc:
         logger.warning("chat_about_failed error_class=%s", type(exc).__name__)
         return ""

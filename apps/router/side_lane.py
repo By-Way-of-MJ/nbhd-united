@@ -96,7 +96,9 @@ def _key_rows(tenant, thread_id):
 def _eligible(row):
     payload = row.payload or {}
     return bool(payload.get("client_msg_id")) and not any(
-        payload.get(key) for key in ("is_image", "is_document", "is_voice", "attachment_path", "attachment_paths")
+        payload.get(key)
+        # The side recap is built from bare text, so a project `about` row would lose it.
+        for key in ("is_image", "is_document", "is_voice", "attachment_path", "attachment_paths", "about")
     )
 
 
