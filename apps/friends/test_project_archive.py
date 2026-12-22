@@ -236,3 +236,21 @@ class ArchivingTests(_Base):
 
         self.assertIs(self.my_membership(self.b)["archived"], True)
         self.assertEqual(self.member(self.b).archived_at, old)
+
+    def test_list_missions_row_says_archived_for_me_only(self):
+        response = self.client_for(self.b).patch(self.url("membership/"), {"archived": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        b_row = next(row for row in services.list_missions(self.b) if row["mission_id"] == str(self.goal.id))
+        a_row = next(row for row in services.list_missions(self.a) if row["mission_id"] == str(self.goal.id))
+        self.assertIs(b_row.get("archived"), True)
+        self.assertIs(a_row.get("archived"), False)
+
+    def test_list_missions_row_says_not_archived_after_unarchive(self):
+        client = self.client_for(self.b)
+        response = client.patch(self.url("membership/"), {"archived": True}, format="json")
+        self.assertEqual(response.status_code, 200)
+        response = client.patch(self.url("membership/"), {"archived": False}, format="json")
+        self.assertEqual(response.status_code, 200)
+        [row] = services.list_missions(self.b)
+        self.assertEqual(row["mission_id"], str(self.goal.id))
+        self.assertIs(row.get("archived"), False)

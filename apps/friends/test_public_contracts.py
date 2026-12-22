@@ -27,6 +27,7 @@ SUMMARY = {
     "my_commitment",
     "my_status",
     "my_role",
+    "archived",
 }
 STATUS = {
     "mission_id",

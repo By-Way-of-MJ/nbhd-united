@@ -1906,6 +1906,7 @@ def list_missions(tenant, *, include_invited=False) -> list[dict]:
             "my_commitment": memberships[mission.id].commitment,
             "my_status": memberships[mission.id].status,
             "my_role": memberships[mission.id].role,
+            "archived": memberships[mission.id].status == "active" and memberships[mission.id].archived_at is not None,
         }
         for mission in missions
         if mission.id in memberships
