@@ -193,6 +193,11 @@ class _JobChangePending(Exception):
 
 def deliver_helper(*, tenant, occurrence_key, message_text, thread_id=None, expired_only=False, **content):
     """Wait outside transactions for an admitted side decision before publishing."""
+    if not getattr(tenant, "is_eval_sink", False) and message_text != FAILURE_MESSAGE:
+        from apps.router.proactive_context import apply_proactive_safety
+
+        # The guard is a network call; run it here, outside the delivery transaction.
+        message_text, content = apply_proactive_safety(tenant, message_text, content)
     deadline = time.monotonic() + 60
     while True:
         try:
@@ -269,6 +274,7 @@ def _deliver_helper_once(*, tenant, occurrence_key, message_text, thread_id=None
             job_name="_subagent_result",
             thread_id=row.thread_id,
             defer_push=True,
+            safety_check=False,
             **content,
         )
         if outbound is None:
