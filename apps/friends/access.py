@@ -2724,7 +2724,7 @@ def create_project_proposal(tenant, goal, **fields):
 
 
 def my_active_project_memberships(tenant, *, include_finished=False):
-    """Projects I have joined that are still active (or finished if asked)."""
+    """Projects I have joined that are still active (for the assistant's context)."""
     return (
         mission_memberships()
         .filter(
@@ -2733,7 +2733,6 @@ def my_active_project_memberships(tenant, *, include_finished=False):
             status="active",
             shared_goal__status__in=["active", "achieved"] if include_finished else ["active"],
         )
-        .exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
         .select_related("shared_goal", "shared_goal__created_by")
     )
 

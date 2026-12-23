@@ -385,13 +385,21 @@ class PeopleChatsTest(TestCase):
             with self.subTest(person=person.user.username):
                 self.assertEqual(self.people(person), [])
 
-    def test_deleted_project_and_switched_off_chat_are_not_listed(self):
+    def test_deleted_project_is_not_listed(self):
         me = self.person("deletedme")
         deleted = self.project(me, title="Deleted Project")
-        project_services.delete_project(me, deleted.id)
-        switched_off = self.project(me, title="Switched Off Project")
-        self.assertIsNotNone(switched_off.id)
+        SharedGoal.objects.filter(pk=deleted.pk).update(status=SharedGoal.Status.ABANDONED)
+        live = self.project(me, title="Live Project")
 
+        mission_ids = [row["mission_id"] for row in self.people(me)]
+        self.assertEqual(mission_ids, [str(live.id)])
+
+    def test_switched_off_chat_is_not_listed(self):
+        me = self.person("switchedoffme")
+        project = self.project(me, title="Switched Off Project")
+
+        mission_ids = [row["mission_id"] for row in self.people(me)]
+        self.assertEqual(mission_ids, [str(project.id)])
         with override_settings(PROJECT_CHAT_TENANT_IDS=""):
             self.assertEqual(self.people(me), [])
 
