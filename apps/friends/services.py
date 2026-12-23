@@ -1632,25 +1632,29 @@ def list_threads(tenant) -> list[dict]:
     return out
 
 
-def list_people_chats(tenant) -> list[dict]:
+def list_people_chats(tenant, *, include_projects) -> list[dict]:
     """Every direct, circle and project chat this person has with people."""
     from .project_flags import project_chat_enabled
 
     viewer_id = tenant.id
-    memberships = access.chat_memberships_with_preview(
-        tenant,
-        kinds=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE, FriendThread.Kind.PROJECT),
-    )
-    project_threads = {
-        membership.thread.shared_goal_id: membership
-        for membership in memberships
-        if membership.thread.kind == FriendThread.Kind.PROJECT
-    }
-    projects = [
-        membership
-        for membership in access.my_active_project_memberships(tenant, include_finished=True)
-        if project_chat_enabled(membership.shared_goal)
-    ]
+    kinds = (FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+    if include_projects:
+        kinds = (*kinds, FriendThread.Kind.PROJECT)
+    memberships = access.chat_memberships_with_preview(tenant, kinds=kinds)
+    project_threads = {}
+    if include_projects:
+        project_threads = {
+            membership.thread.shared_goal_id: membership
+            for membership in memberships
+            if membership.thread.kind == FriendThread.Kind.PROJECT
+        }
+    projects = []
+    if include_projects:
+        projects = [
+            membership
+            for membership in access.my_active_project_memberships(tenant, include_finished=True)
+            if project_chat_enabled(membership.shared_goal)
+        ]
 
     entries = []
     profile_ids = set()

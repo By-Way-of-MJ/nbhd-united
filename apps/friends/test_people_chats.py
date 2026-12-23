@@ -11,6 +11,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.tenants.pat_models import PersonalAccessToken, generate_pat
+
 from . import access, circles, project_services, services
 from .models import (
     ContentReport,
@@ -440,6 +442,35 @@ class PeopleChatsTest(TestCase):
                 self.assertNotIn("direct", kinds)
                 self.assertIn("circle", kinds)
                 self.assertIn("project", kinds)
+
+    def test_a_personal_access_token_sees_no_project_chats(self):
+        me = self.person("patme")
+        friend = self.person("patfriend")
+        _edge, _direct = self.direct(me, friend)
+        _circle, _circle_thread = self.circle(me, friend, name="Token Circle")
+        goal = self.project(me, friend, title="Token Project Title")
+        project_thread = project_services.open_project_chat(me, goal.id)
+        _send(project_thread, friend, "pat-project-message", "hello project")
+        raw, prefix, hashed = generate_pat()
+        PersonalAccessToken.objects.create(
+            user=me.user,
+            name="people chat token",
+            token_prefix=prefix,
+            token_hash=hashed,
+        )
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw}")
+
+        response = client.get("/api/v1/friends/threads/?people=1")
+
+        self.assertEqual(response.status_code, 200)
+        people = self.people_from(response)
+        self.assertEqual({row["kind"] for row in people}, {"direct", "circle"})
+        self.assertNotIn(str(goal.id), {row["mission_id"] for row in people})
+        self.assertNotIn("Token Project Title", response.content.decode())
+        app_people = self.people(me)
+        self.assertIn("project", {row["kind"] for row in app_people})
+        self.assertIn(str(goal.id), {row["mission_id"] for row in app_people})
 
     def test_unfriending_removes_the_direct_chat(self):
         me = self.person("unfriendme")

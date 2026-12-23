@@ -420,7 +420,7 @@ class ThreadsView(FriendsView):
     def get(self, request):
         tenant = self.get_tenant(request)
         if request.query_params.get("people") == "1":
-            return Response({"people": services.list_people_chats(tenant)})
+            return Response({"people": services.list_people_chats(tenant, include_projects=self.is_app_login(request))})
         return Response(services.list_threads(tenant))
 
     def post(self, request):
