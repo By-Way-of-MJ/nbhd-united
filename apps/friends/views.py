@@ -433,7 +433,11 @@ class ThreadMessagesView(FriendsView):
         tenant = self.get_tenant(request)
         return Response(
             services.get_thread_messages(
-                tenant, thread_id, request.query_params.get("since"), request.query_params.get("limit")
+                tenant,
+                thread_id,
+                request.query_params.get("since"),
+                request.query_params.get("limit"),
+                window=_is_truthy(request.query_params.get("window")),
             )
         )
 

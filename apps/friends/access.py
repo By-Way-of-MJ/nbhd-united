@@ -876,18 +876,25 @@ def visible_messages(thread, viewer_tenant) -> QuerySet[FriendMessage]:
     return qs
 
 
+def visible_message_window(thread, viewer_tenant, size=200) -> dict:
+    """The newest visible messages as public ids, oldest first, plus the seq
+    below which older visible rows exist (0 when the window is the whole chat)."""
+    size = max(1, int(size))
+    rows = list(visible_messages(thread, viewer_tenant).order_by("-seq").values_list("seq", "public_id")[: size + 1])
+    has_earlier = len(rows) > size
+    rows = rows[:size]
+    rows.reverse()
+    return {
+        "ids": [str(public_id) for _seq, public_id in rows],
+        "from_seq": rows[0][0] if has_earlier else 0,
+    }
+
+
 def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id) -> list[FriendMessage]:
     """Ascending page of live messages with ``seq > after_seq`` (the caller has
     already run :func:`assert_participant`). Messages the viewer has reported and
     a blocked counterpart's messages are hidden."""
     return list(visible_messages(thread, viewer_tenant_id).filter(seq__gt=after_seq).order_by("seq")[:limit])
-
-
-def get_friend_message_by_public_id(public_id) -> FriendMessage | None:
-    try:
-        return FriendMessage.objects.get(public_id=public_id)
-    except (FriendMessage.DoesNotExist, ValueError, ValidationError):
-        return None
 
 
 def delete_own_project_message(tenant, thread, public_id):

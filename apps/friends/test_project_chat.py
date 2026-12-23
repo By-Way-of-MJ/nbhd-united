@@ -963,3 +963,184 @@ class ProjectChatModerationTests(_Base):
         on = client.post(f"/api/v1/friends/threads/{thread.id}/messages/", payload, format="json")
         self.assertEqual(on.status_code, 409)
         self.assertEqual(FriendMessage.objects.filter(thread=thread).count(), 1)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatFeedTests(_Base):
+    def project_thread(self, owner, *people, title="Garden"):
+        project = project_of(owner, title)
+        member(project, owner, role="owner")
+        for person in people:
+            member(project, person)
+        thread = projects.open_project_chat(owner, project.id)
+        return project, thread
+
+    def feed(self, tenant, thread, query=""):
+        return _http(tenant).get(f"/api/v1/friends/threads/{thread.id}/messages/{query}")
+
+    def test_a_feed_item_says_kind(self):
+        owner, other, friend = self.person("fa_owner"), self.person("fa_other"), self.person("fa_friend")
+        _project, thread = self.project_thread(owner, other)
+        self.send(other, thread, "fa-1", "hello")
+        edge = _edge(owner, friend)
+        direct = services.open_thread(owner, str(edge.id))
+        self.send(owner, direct, "fa-direct", "hi")
+        expected_keys = {"public_id", "seq", "text", "kind", "mine", "author", "created_at"}
+
+        for label, viewer, chat in (("project", owner, thread), ("direct", owner, direct)):
+            with self.subTest(kind=label):
+                body = self.feed(viewer, chat).json()
+                self.assertIn("messages", body)
+                item = body["messages"][0]
+                self.assertIn("kind", item)
+                self.assertEqual(set(item), expected_keys)
+                self.assertEqual(item["kind"], "text")
+
+    def test_c_window_since_end_lists_live_ids(self):
+        owner, other = self.person("fc_owner"), self.person("fc_other")
+        _project, thread = self.project_thread(owner, other)
+        first, _ = self.send(owner, thread, "fc-1", "one")
+        second, _ = self.send(other, thread, "fc-2", "two")
+        page = self.feed(owner, thread, "?limit=50").json()
+        self.assertIn("next_cursor", page)
+        body = self.feed(owner, thread, f"?window=1&since={page['next_cursor']}").json()
+        self.assertEqual(body["messages"], [])
+        self.assertIn("window", body)
+        self.assertEqual(body["window"]["ids"], [str(first.public_id), str(second.public_id)])
+        self.assertEqual(body["window"]["from_seq"], 0)
+
+    def window(self, tenant, thread):
+        response = self.feed(tenant, thread, "?window=1")
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIn("window", body)
+        return body["window"]
+
+    def test_b_window_only_when_requested_for_project(self):
+        owner, other, friend = self.person("fb_owner"), self.person("fb_other"), self.person("fb_friend")
+        _project, thread = self.project_thread(owner, other)
+        self.send(owner, thread, "fb-1", "hello")
+
+        without = self.feed(owner, thread).json()
+        self.assertIn("messages", without)
+        self.assertNotIn("window", without)
+        with_window = self.feed(owner, thread, "?window=1").json()
+        self.assertIn("window", with_window)
+
+        edge = _edge(owner, friend)
+        direct = services.open_thread(owner, str(edge.id))
+        self.send(owner, direct, "fb-direct", "hi")
+        direct_body = self.feed(owner, direct, "?window=1").json()
+        self.assertIn("messages", direct_body)
+        self.assertNotIn("window", direct_body)
+
+    def test_d_sender_delete_hides_for_everybody(self):
+        owner, sender, other = self.person("fd_del_owner"), self.person("fd_del_sender"), self.person("fd_del_other")
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "fd-del", "bye")
+        deleted = _http(sender).delete(f"/api/v1/friends/threads/{thread.id}/messages/{message.public_id}/")
+        self.assertEqual(deleted.status_code, 204)
+        for viewer in (sender, owner, other):
+            with self.subTest(viewer=viewer.user.username):
+                self.assertNotIn(str(message.public_id), self.window(viewer, thread)["ids"])
+
+    def test_d_report_hides_only_for_reporter(self):
+        owner, sender, other = (
+            self.person("fd_rep_owner"),
+            self.person("fd_rep_sender"),
+            self.person("fd_rep_other"),
+        )
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "fd-rep", "spam")
+        reported = _http(owner).post(
+            "/api/v1/friends/report/",
+            {"target_kind": "friend_message", "target_id": str(message.public_id), "reason": "spam"},
+            format="json",
+        )
+        self.assertEqual(reported.status_code, 200)
+        self.assertNotIn(str(message.public_id), self.window(owner, thread)["ids"])
+        self.assertIn(str(message.public_id), self.window(sender, thread)["ids"])
+        self.assertIn(str(message.public_id), self.window(other, thread)["ids"])
+
+    def test_d_block_hides_each_side_from_the_other(self):
+        me, sender, third = self.person("fd_blk_me"), self.person("fd_blk_sender"), self.person("fd_blk_third")
+        edge = _edge(me, sender)
+        _project, thread = self.project_thread(me, sender, third)
+        mine, _ = self.send(me, thread, "fd-blk-me", "mine")
+        theirs, _ = self.send(sender, thread, "fd-blk-them", "theirs")
+        services.respond_to_wave(me, edge.id, "block")
+        self.assertEqual(self.window(me, thread)["ids"], [str(mine.public_id)])
+        self.assertEqual(self.window(sender, thread)["ids"], [str(theirs.public_id)])
+        self.assertEqual(self.window(third, thread)["ids"], [str(mine.public_id), str(theirs.public_id)])
+
+    def test_d_sender_account_delete_hides_for_everybody(self):
+        owner, sender, other = (
+            self.person("fd_acct_owner"),
+            self.person("fd_acct_sender"),
+            self.person("fd_acct_other"),
+        )
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "fd-acct", "gone")
+        sender.user.delete()
+        for viewer in (owner, other):
+            with self.subTest(viewer=viewer.user.username):
+                self.assertNotIn(str(message.public_id), self.window(viewer, thread)["ids"])
+        self.assertFalse(FriendMessage.objects.filter(public_id=message.public_id).exists())
+
+    def test_e_window_size_and_from_seq(self):
+        owner, other = self.person("fe_owner"), self.person("fe_other")
+        _project, thread = self.project_thread(owner, other)
+        self.assertEqual(access.visible_message_window(thread, owner, size=3), {"ids": [], "from_seq": 0})
+        sent = [self.send(owner, thread, f"fe-{index}", f"message {index}")[0] for index in range(1, 4)]
+        self.assertEqual(
+            access.visible_message_window(thread, owner, size=3),
+            {"ids": [str(message.public_id) for message in sent], "from_seq": 0},
+        )
+        fourth, _ = self.send(owner, thread, "fe-4", "message 4")
+        self.assertEqual(
+            access.visible_message_window(thread, owner, size=3),
+            {
+                "ids": [str(message.public_id) for message in sent[1:] + [fourth]],
+                "from_seq": sent[1].seq,
+            },
+        )
+
+    def test_f_outsider_window_is_not_found(self):
+        owner, outsider = self.person("ff_owner"), self.person("ff_outsider")
+        _project, thread = self.project_thread(owner)
+        self.send(owner, thread, "ff-1", "hello")
+        response = self.feed(outsider, thread, "?window=1")
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("window", response.content.decode())
+        self.assertNotIn("window", response.json())
+
+    def test_g_project_text_limit(self):
+        owner, sender, outsider = self.person("fg_owner"), self.person("fg_sender"), self.person("fg_outsider")
+        _project, thread = self.project_thread(owner, sender)
+        url = f"/api/v1/friends/threads/{thread.id}/messages/"
+        sender_client = _http(sender)
+
+        ok = sender_client.post(url, {"client_msg_id": "fg-4000", "text": "a" * 4000}, format="json")
+        self.assertEqual(ok.status_code, 201)
+        before = FriendMessage.objects.filter(thread=thread).count()
+        too_long = sender_client.post(url, {"client_msg_id": "fg-4001", "text": "a" * 4001}, format="json")
+        self.assertEqual(too_long.status_code, 400)
+        self.assertEqual(FriendMessage.objects.filter(thread=thread).count(), before)
+        spaced = sender_client.post(
+            url, {"client_msg_id": "fg-spaced", "text": "  " + "b" * 4000 + "  "}, format="json"
+        )
+        self.assertEqual(spaced.status_code, 201)
+
+        outsider_response = _http(outsider).post(
+            url, {"client_msg_id": "fg-outside", "text": "a" * 4001}, format="json"
+        )
+        self.assertEqual(outsider_response.status_code, 404)
+
+        edge = _edge(owner, outsider)
+        direct = services.open_thread(owner, str(edge.id))
+        direct_response = _http(owner).post(
+            f"/api/v1/friends/threads/{direct.id}/messages/",
+            {"client_msg_id": "fg-direct", "text": "a" * 4001},
+            format="json",
+        )
+        self.assertEqual(direct_response.status_code, 201)

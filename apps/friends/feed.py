@@ -61,6 +61,7 @@ def build_thread_page(viewer_tenant, thread, *, cursor, limit) -> tuple[list[dic
             "public_id": str(m.public_id),
             "seq": m.seq,
             "text": m.text,  # raw human text — verbatim human↔human (design §4.6)
+            "kind": m.kind,
             "mine": m.sender_tenant_id == viewer_id,
             "author": {
                 "handle": profiles[m.sender_tenant_id].handle if m.sender_tenant_id in profiles else None,
