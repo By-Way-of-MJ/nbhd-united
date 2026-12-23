@@ -15,7 +15,7 @@ from django.db.models import Max
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
-from . import access, plan_projection, services
+from . import access, plan_projection, public_contracts, services
 from .mission_actions import MissionAction as A
 from .models import FriendThread
 from .project_hygiene import clean_text
@@ -112,6 +112,14 @@ def get_plan(tenant, mission_id):
         can_reopen=goal.status == "achieved" and can_edit_project(member.role),
     )
     return plan
+
+
+def plan_chat(tenant, mission_id):
+    try:
+        grant = access.authorize_mission(tenant, A.CHAT, {"mission_id": mission_id})
+    except NotFound:
+        return None
+    return public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
 
 
 @transaction.atomic

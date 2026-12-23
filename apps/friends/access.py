@@ -785,6 +785,24 @@ def assert_participant(viewer_tenant, thread_id, action=A.CHAT) -> FriendThread:
     return thread
 
 
+def project_chat_state(goal, viewer):
+    """The viewer's live project chat state. Reads only; never opens or syncs."""
+    viewer_id = _tenant_id(viewer)
+    membership = (
+        FriendThreadMembership.objects.filter(thread__shared_goal=goal, tenant_id=viewer_id, left_at__isnull=True)
+        .select_related("thread")
+        .first()
+    )
+    if membership is None:
+        return {"thread_id": None, "unread": 0, "muted": False}
+    thread = membership.thread
+    return {
+        "thread_id": str(thread.id),
+        "unread": unread_count(thread, membership.last_read_seq, viewer_id),
+        "muted": membership.muted,
+    }
+
+
 def sync_project_chat(goal):
     """Match the project thread's members to the project's active members.
 

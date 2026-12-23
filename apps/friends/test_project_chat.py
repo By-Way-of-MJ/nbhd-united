@@ -7,8 +7,13 @@ from uuid import uuid4
 
 from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
+
+from apps.tenants.models import User
 
 from . import access, project_services, services
 from . import project_services as projects
@@ -360,3 +365,265 @@ class ProjectChatRlsTests(_AppUserRoleMixin, _Base):
         with self._app_user(tenant_id=invited.id) as cur:
             cur.execute("SELECT seq FROM friend_messages")
             self.assertEqual({r[0] for r in cur.fetchall()}, {first.seq, second.seq})
+
+
+def _http(tenant):
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(tenant.user).access_token}")
+    return client
+
+
+def _rows(*models):
+    return {model.__name__: list(model.objects.order_by("pk").values_list()) for model in models}
+
+
+@override_settings(**SETTINGS)
+class ProjectChatPlanTests(_Base):
+    def test_plan_chat_state_switches_with_open_read_and_mute(self):
+        owner, sender = self.person("plan_owner"), self.person("plan_sender")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, sender)
+        owner_client, sender_client = _http(owner), _http(sender)
+        plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
+
+        body = owner_client.get(plan_url).json()
+        self.assertIn("chat", body)
+        self.assertEqual(set(body["chat"]), {"thread_id", "unread", "muted"})
+        self.assertEqual(body["chat"], {"thread_id": None, "unread": 0, "muted": False})
+
+        opened = owner_client.post(f"/api/v1/friends/missions/{project.id}/chat/", {}, format="json")
+        self.assertEqual(opened.status_code, 200)
+        thread_id = opened.json()["thread_id"]
+        for index in range(2):
+            sent = sender_client.post(
+                f"/api/v1/friends/threads/{thread_id}/messages/",
+                {"client_msg_id": f"plan-{index}", "text": f"message {index}"},
+                format="json",
+            )
+            self.assertEqual(sent.status_code, 201)
+
+        body = owner_client.get(plan_url).json()
+        self.assertIn("chat", body)
+        self.assertEqual(set(body["chat"]), {"thread_id", "unread", "muted"})
+        self.assertEqual(body["chat"], {"thread_id": thread_id, "unread": 2, "muted": False})
+
+        read = owner_client.post(f"/api/v1/friends/threads/{thread_id}/read/", {}, format="json")
+        self.assertEqual(read.status_code, 200)
+        body = owner_client.get(plan_url).json()
+        self.assertIn("chat", body)
+        self.assertEqual(set(body["chat"]), {"thread_id", "unread", "muted"})
+        self.assertEqual(body["chat"], {"thread_id": thread_id, "unread": 0, "muted": False})
+
+        muted = owner_client.patch(f"/api/v1/friends/threads/{thread_id}/membership/", {"muted": True}, format="json")
+        self.assertEqual(muted.status_code, 200)
+        body = owner_client.get(plan_url).json()
+        self.assertIn("chat", body)
+        self.assertEqual(set(body["chat"]), {"thread_id", "unread", "muted"})
+        self.assertEqual(body["chat"], {"thread_id": thread_id, "unread": 0, "muted": True})
+
+    def test_plan_omits_chat_when_switch_empty(self):
+        owner, invited = self.person("off_owner"), self.person("off_invited")
+        _edge(owner, invited)
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, invited, status="invited", invited_by=owner)
+        owner_client = _http(owner)
+        plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
+
+        on = owner_client.get(plan_url)
+        self.assertEqual(on.status_code, 200)
+        on_keys = set(on.json())
+        self.assertIn("chat", on_keys)
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""):
+            off = owner_client.get(plan_url)
+            self.assertEqual(off.status_code, 200)
+            off_body = off.json()
+            self.assertNotIn("chat", off_body)
+            self.assertEqual(set(off_body), on_keys - {"chat"})
+
+            invited_client = _http(invited)
+            detail = invited_client.get(f"/api/v1/friends/missions/{project.id}/")
+            self.assertEqual(detail.status_code, 200)
+            self.assertNotIn("chat", detail.json())
+            plan = invited_client.get(plan_url)
+            self.assertEqual(plan.status_code, 404)
+
+    def test_get_plan_service_never_includes_chat(self):
+        owner = self.person("svc_owner")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        plan = project_services.get_plan(owner, project.id)
+        self.assertNotIn("chat", plan)
+
+    def test_join_while_switch_empty_reads_existing_messages(self):
+        owner, joiner = self.person("f_owner"), self.person("f_joiner")
+        _edge(owner, joiner)
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, joiner, status="invited", invited_by=owner)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "f-1", "one")
+        self.send(owner, thread, "f-2", "two")
+
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""):
+            services.join_mission(joiner, joiner.user, project.id)
+
+        response = _http(joiner).get(f"/api/v1/friends/threads/{thread.id}/messages/?limit=50")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row["text"] for row in response.json()["messages"]], ["one", "two"])
+
+    def test_forced_project_membership_user_cannot_read_chat(self):
+        owner, person = self.person("g_owner"), self.person("g_person")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        person_membership = member(project, person)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "g-1", "hello")
+        SharedGoalMembership.objects.filter(pk=person_membership.pk).update(user=owner.user)
+
+        response = _http(person).get(f"/api/v1/friends/threads/{thread.id}/messages/")
+        self.assertEqual(response.status_code, 404)
+
+    def test_send_locks_project_and_read_does_not(self):
+        owner = self.person("h_owner")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        thread = projects.open_project_chat(owner, project.id)
+
+        with CaptureQueriesContext(connection) as send_queries:
+            self.send(owner, thread, "h-send", "hello")
+        self.assertTrue(
+            any(
+                "shared_goals" in query["sql"] and "FOR UPDATE" in query["sql"].upper()
+                for query in send_queries.captured_queries
+            )
+        )
+
+        with CaptureQueriesContext(connection) as read_queries:
+            services.get_thread_messages(owner, str(thread.id), None, 50)
+        self.assertFalse(
+            any(
+                "shared_goals" in query["sql"] and "FOR UPDATE" in query["sql"].upper()
+                for query in read_queries.captured_queries
+            )
+        )
+
+
+@override_settings(**SETTINGS)
+class ProjectChatOutsiderHttpTests(_Base):
+    def test_outsiders_get_not_found_without_changes(self):
+        owner = self.person("d_owner")
+        people = {name: self.person(f"d_{name}") for name in ("stranger", "invited", "declined", "left", "removed")}
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, people["invited"], status="invited", invited_by=owner)
+        member(project, people["declined"], status="declined")
+        member(project, people["left"], status="left", left_at=timezone.now())
+        member(project, people["removed"], status="removed", left_at=timezone.now())
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "d-base", "hello")
+        for person in people.values():
+            FriendThreadMembership.objects.create(
+                thread=thread, tenant=person, user=person.user, agent_absorb_enabled=False
+            )
+        models = (FriendThread, FriendThreadMembership, FriendMessage)
+        before = _rows(*models)
+
+        for name, person in people.items():
+            with self.subTest(person=name):
+                client = _http(person)
+                opened = client.post(f"/api/v1/friends/missions/{project.id}/chat/", {}, format="json")
+                self.assertEqual(opened.status_code, 404)
+                calls = (
+                    ("get", f"/api/v1/friends/threads/{thread.id}/messages/", None),
+                    (
+                        "post",
+                        f"/api/v1/friends/threads/{thread.id}/messages/",
+                        {"client_msg_id": f"d-{name}", "text": "nope"},
+                    ),
+                    ("post", f"/api/v1/friends/threads/{thread.id}/read/", {}),
+                    ("patch", f"/api/v1/friends/threads/{thread.id}/membership/", {"muted": True}),
+                )
+                for method, url, payload in calls:
+                    random_url = url.replace(str(thread.id), str(uuid4()))
+                    if method == "get":
+                        real = client.get(url)
+                        fake = client.get(random_url)
+                    else:
+                        real = getattr(client, method)(url, payload, format="json")
+                        fake = getattr(client, method)(random_url, payload, format="json")
+                    self.assertEqual(real.status_code, 404)
+                    self.assertEqual(fake.status_code, 404)
+                    self.assertEqual(real.json(), fake.json())
+
+        self.assertEqual(_rows(*models), before)
+
+    def test_abandoned_project_refuses_all_chat_calls_without_changes(self):
+        owner, active = self.person("e_owner"), self.person("e_active")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, active)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "e-base", "hello")
+        SharedGoal.objects.filter(pk=project.pk).update(status="abandoned")
+        models = (SharedGoal, SharedGoalMembership, FriendThread, FriendThreadMembership, FriendMessage)
+        before = _rows(*models)
+
+        client = _http(active)
+        opened = client.post(f"/api/v1/friends/missions/{project.id}/chat/", {}, format="json")
+        self.assertEqual(opened.status_code, 404)
+        calls = (
+            ("get", f"/api/v1/friends/threads/{thread.id}/messages/", None),
+            (
+                "post",
+                f"/api/v1/friends/threads/{thread.id}/messages/",
+                {"client_msg_id": "e-send", "text": "nope"},
+            ),
+            ("post", f"/api/v1/friends/threads/{thread.id}/read/", {}),
+            ("patch", f"/api/v1/friends/threads/{thread.id}/membership/", {"muted": True}),
+        )
+        for method, url, payload in calls:
+            with self.subTest(method=method, url=url):
+                if method == "get":
+                    response = client.get(url)
+                else:
+                    response = getattr(client, method)(url, payload, format="json")
+                self.assertEqual(response.status_code, 404)
+
+        self.assertEqual(_rows(*models), before)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatRlsSyncTests(_AppUserRoleMixin, _Base):
+    def test_sync_project_chat_reads_latest_seq_under_bound_role(self):
+        owner, invited = self.person("rls_sync_owner"), self.person("rls_sync_invited")
+        _edge(owner, invited)
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        invited_membership = member(project, invited, status="invited", invited_by=owner)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "sync-1", "one")
+        second, _ = self.send(owner, thread, "sync-2", "two")
+        SharedGoalMembership.objects.filter(pk=invited_membership.pk).update(status="active")
+
+        thread_table = FriendThread._meta.db_table
+        membership_table = FriendThreadMembership._meta.db_table
+        goal_table = SharedGoal._meta.db_table
+        goal_membership_table = SharedGoalMembership._meta.db_table
+        user_table = User._meta.db_table
+        with connection.cursor() as cur:
+            cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            cur.execute(f"GRANT SELECT, INSERT, UPDATE ON {membership_table} TO app_user")
+            cur.execute(
+                f"GRANT SELECT ON {thread_table}, {goal_table}, {goal_membership_table}, {user_table} TO app_user"
+            )
+            for table in (membership_table, thread_table, goal_table, goal_membership_table, user_table):
+                cur.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
+
+        with self._app_user(tenant_id=invited.id):
+            self.assertEqual(access.latest_seq(thread), 0)
+            access.sync_project_chat(project)
+
+        row = FriendThreadMembership.objects.get(thread=thread, tenant=invited)
+        self.assertEqual(row.last_read_seq, second.seq)

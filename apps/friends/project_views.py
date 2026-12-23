@@ -43,7 +43,13 @@ class ProjectView(FriendsView):
 
 class PlanView(ProjectView):
     def get(self, request, mission_id):
-        return Response(projects.get_plan(self.get_tenant(request), mission_id))
+        tenant = self.get_tenant(request)
+        plan = projects.get_plan(tenant, mission_id)
+        chat = projects.plan_chat(tenant, mission_id)
+        # Keep chat out of get_plan: the assistant also reads that plan.
+        if chat is not None:
+            plan["chat"] = chat
+        return Response(plan)
 
 
 class StepsView(ProjectView):
