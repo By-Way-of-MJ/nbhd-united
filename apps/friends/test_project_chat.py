@@ -444,12 +444,59 @@ class ProjectChatPlanTests(_Base):
         plan = invited_client.get(f"/api/v1/friends/missions/{project.id}/plan/")
         self.assertEqual(plan.status_code, 404)
 
+    def test_plan_omits_chat_for_one_active_member_without_messages(self):
+        owner = self.person("alone_owner")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertNotIn("chat", body)
+
+    def test_plan_omits_chat_for_one_active_member_and_invited_person(self):
+        owner, invited = self.person("solo_owner"), self.person("solo_invited")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, invited, status="invited", invited_by=owner)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertNotIn("chat", body)
+
+    def test_plan_includes_chat_for_two_active_members(self):
+        owner, other = self.person("pair_owner"), self.person("pair_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertIn("chat", body)
+
+    def test_plan_keeps_chat_after_other_member_leaves_with_message_history(self):
+        owner, other = self.person("hist_owner"), self.person("hist_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "hist-1", "hello")
+        services.leave_mission(other, project.id)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertEqual(body["chat"]["thread_id"], str(thread.id))
+
+    def test_plan_keeps_chat_for_deleted_message_history(self):
+        owner, other = self.person("del_owner"), self.person("del_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        thread = projects.open_project_chat(owner, project.id)
+        message, _ = self.send(owner, thread, "del-1", "hello")
+        FriendMessage.objects.filter(pk=message.pk).update(deleted_at=timezone.now())
+        services.leave_mission(other, project.id)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertEqual(body["chat"]["thread_id"], str(thread.id))
+
     def test_plan_omits_chat_when_switch_empty(self):
-        owner, invited = self.person("off_owner"), self.person("off_invited")
+        owner, invited, active = self.person("off_owner"), self.person("off_invited"), self.person("off_active")
         _edge(owner, invited)
         project = project_of(owner)
         member(project, owner, role="owner")
         member(project, invited, status="invited", invited_by=owner)
+        member(project, active)
         owner_client = _http(owner)
         plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
 

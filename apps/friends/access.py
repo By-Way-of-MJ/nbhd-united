@@ -785,6 +785,11 @@ def assert_participant(viewer_tenant, thread_id, action=A.CHAT) -> FriendThread:
     return thread
 
 
+def project_chat_has_messages(goal):
+    """Whether the project thread has any message row, including deleted ones."""
+    return FriendMessage.objects.filter(thread__shared_goal=goal).exists()
+
+
 def project_chat_state(goal, viewer):
     """The viewer's live project chat state. Reads only; never opens or syncs."""
     viewer_id = _tenant_id(viewer)
