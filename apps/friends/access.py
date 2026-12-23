@@ -923,7 +923,7 @@ def chat_memberships_with_preview(viewer_tenant, kinds) -> list[FriendThreadMemb
     last_seqs = [m.last_visible_seq for m in memberships if m.last_visible_seq is not None]
     last_by_seq = {}
     if last_seqs:
-        last_by_seq = {message.seq: message for message in FriendMessage.objects.filter(seq__in=last_seqs)}
+        last_by_seq = {message.seq: message for message in _visible_message_rows(viewer_id).filter(seq__in=last_seqs)}
     for membership in memberships:
         membership.last_visible = last_by_seq.get(membership.last_visible_seq)
     return memberships
@@ -2724,7 +2724,7 @@ def create_project_proposal(tenant, goal, **fields):
 
 
 def my_active_project_memberships(tenant, *, include_finished=False):
-    """Projects I have joined that are still active (for the assistant's context)."""
+    """Projects I have joined that are still active (or finished if asked)."""
     return (
         mission_memberships()
         .filter(
@@ -2733,7 +2733,8 @@ def my_active_project_memberships(tenant, *, include_finished=False):
             status="active",
             shared_goal__status__in=["active", "achieved"] if include_finished else ["active"],
         )
-        .select_related("shared_goal")
+        .exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
+        .select_related("shared_goal", "shared_goal__created_by")
     )
 
 
