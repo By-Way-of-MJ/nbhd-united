@@ -890,6 +890,56 @@ def get_friend_message_by_public_id(public_id) -> FriendMessage | None:
         return None
 
 
+def delete_own_project_message(tenant, thread, public_id):
+    """Soft-delete the caller's own message. Text stays if it was reported."""
+    with transaction.atomic():
+        try:
+            message = (
+                FriendMessage.objects.select_for_update(of=("self",))
+                .filter(thread=thread, public_id=public_id, sender_tenant_id=_tenant_id(tenant))
+                .first()
+            )
+        except (ValueError, ValidationError) as exc:
+            raise NotFound("No such message.") from exc
+        if message is None:
+            raise NotFound("No such message.")
+        if message.deleted_at is not None:
+            return message
+        fields = ["deleted_at"]
+        message.deleted_at = timezone.now()
+        if not ContentReport.objects.filter(friend_message=message).exists():
+            message.text = ""
+            fields.append("text")
+        message.save(update_fields=fields)
+        return message
+
+
+def reportable_message(tenant, public_id) -> FriendMessage:
+    """The message if the reporter is or was in its chat, else NotFound.
+
+    Project chats need active participation; direct and circle chats need any
+    thread membership row, even after leaving.
+    """
+    try:
+        message = (
+            FriendMessage.objects.select_for_update(of=("self",))
+            .filter(public_id=public_id, deleted_at__isnull=True)
+            .first()
+        )
+    except (ValueError, ValidationError) as exc:
+        raise NotFound("No such message.") from exc
+    if message is None:
+        raise NotFound("No such message.")
+    if message.thread.kind == FriendThread.Kind.PROJECT:
+        try:
+            assert_participant(tenant, message.thread_id)
+        except NotFound as exc:
+            raise NotFound("No such message.") from exc
+    elif not FriendThreadMembership.objects.filter(thread_id=message.thread_id, tenant_id=_tenant_id(tenant)).exists():
+        raise NotFound("No such message.")
+    return message
+
+
 def create_friend_message(thread, sender_tenant, sender_user, client_msg_id, text) -> tuple[FriendMessage, bool]:
     """Idempotent insert on ``(sender_tenant, client_msg_id)`` — an offline-outbox
     retry returns the existing row. Returns ``(message, created)``.
@@ -1647,6 +1697,11 @@ def _project_grant(actor, action, mission_id, *, lock, missing="No such mission.
         from .project_services import Conflict
 
         raise Conflict("This project is finished, so it can't be joined.")
+    if action in CHAT_ACTIONS:
+        from .project_flags import project_chat_enabled
+
+        if not project_chat_enabled(goal):
+            raise NotFound(missing)
     if action not in FINISHED_ACTIONS:
         assert_project_writable(goal)
     return MissionGrant(goal, member)
@@ -2009,11 +2064,6 @@ def authorize_mission(actor: Tenant, action: A, scope: dict):
         mission_id = Subquery(target.values("shared_goal_id")[:1])
     missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such mission."
     grant = _project_grant(actor, action, mission_id, lock=lock, missing=missing)
-    if action in CHAT_ACTIONS:
-        from .project_flags import project_chat_enabled
-
-        if not project_chat_enabled(grant.goal):
-            raise NotFound("No such mission.")
     if action == A.NBHD_PROJECT_PROPOSE_CHANGE:
         for change in scope.get("changes", ()):
             bind_project_change(actor, grant.goal, change)

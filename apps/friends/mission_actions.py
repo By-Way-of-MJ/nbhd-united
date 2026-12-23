@@ -34,6 +34,7 @@ class MissionAction(StrEnum):
     CHAT_OPEN = "chat-open"
     CHAT = "chat"
     CHAT_SEND = "chat-send"
+    CHAT_DELETE = "chat-delete"
     PROMOTE = "promote"
     RELEASE = "release"
     LINKED = "linked"
@@ -173,11 +174,12 @@ MIXED_ACTIONS = {
     A.NBHD_SEND_TO_USER,
 }
 
-CHAT_ACTIONS = {A.CHAT_OPEN, A.CHAT, A.CHAT_SEND}
+CHAT_ACTIONS = {A.CHAT_OPEN, A.CHAT, A.CHAT_SEND, A.CHAT_DELETE}
 
 PROJECT_READS = {A.DETAIL, A.PLAN, A.NOTES, A.PHOTO, A.CHAT}
 FINISHED_ACTIONS = PROJECT_READS | {
     A.CHAT_OPEN,
+    A.CHAT_DELETE,
     A.SETTINGS,
     A.LINK,
     A.DELETE,

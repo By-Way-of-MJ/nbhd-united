@@ -1654,6 +1654,14 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     return message, created
 
 
+def delete_friend_message(tenant, thread_id, public_id):
+    """Delete the caller's own message in a project chat."""
+    thread = access.assert_participant(tenant, thread_id, A.CHAT_DELETE)
+    if thread.kind != FriendThread.Kind.PROJECT:
+        raise NotFound("No such message.")
+    return access.delete_own_project_message(tenant, thread, public_id)
+
+
 def get_thread_messages(tenant, thread_id, cursor, limit) -> dict:
     from . import feed
 

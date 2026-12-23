@@ -15,9 +15,10 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.tenants.models import User
 
-from . import access, project_services, services
+from . import access, circles, project_services, services
 from . import project_services as projects
 from .models import (
+    ContentReport,
     FriendMessage,
     FriendThread,
     FriendThreadMembership,
@@ -649,3 +650,316 @@ class ProjectChatRlsSyncTests(_AppUserRoleMixin, _Base):
 
         row = FriendThreadMembership.objects.get(thread=thread, tenant=invited)
         self.assertEqual(row.last_read_seq, second.seq)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatModerationTests(_Base):
+    def project_thread(self, owner, *people, title="Garden"):
+        project = project_of(owner, title)
+        member(project, owner, role="owner")
+        for person in people:
+            member(project, person)
+        thread = projects.open_project_chat(owner, project.id)
+        return project, thread
+
+    def message_url(self, thread_id, public_id):
+        return f"/api/v1/friends/threads/{thread_id}/messages/{public_id}/"
+
+    def report(self, client, public_id):
+        return client.post(
+            "/api/v1/friends/report/",
+            {"target_kind": "friend_message", "target_id": str(public_id), "reason": "spam"},
+            format="json",
+        )
+
+    def test_sender_deletes_own_message(self):
+        owner, sender = self.person("a_owner"), self.person("a_sender")
+        project, thread = self.project_thread(owner, sender)
+        sender_client, owner_client = _http(sender), _http(owner)
+        sent = sender_client.post(
+            f"/api/v1/friends/threads/{thread.id}/messages/",
+            {"client_msg_id": "a-1", "text": "Secret"},
+            format="json",
+        )
+        self.assertEqual(sent.status_code, 201)
+        public_id = sent.json()["public_id"]
+        plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
+        self.assertEqual(self.texts(owner, thread), ["Secret"])
+        self.assertEqual(access.unread_count(thread, 0, owner.id), 1)
+        self.assertEqual(owner_client.get(plan_url).json()["chat"]["unread"], 1)
+
+        deleted = sender_client.delete(self.message_url(thread.id, public_id))
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(deleted.content, b"")
+
+        self.assertEqual(self.texts(owner, thread), [])
+        self.assertEqual(access.unread_count(thread, 0, owner.id), 0)
+        self.assertEqual(owner_client.get(plan_url).json()["chat"]["unread"], 0)
+        row = FriendMessage.objects.get(public_id=public_id)
+        self.assertIsNotNone(row.deleted_at)
+        self.assertEqual(row.text, "")
+
+        before = _rows(FriendMessage)
+        again = sender_client.delete(self.message_url(thread.id, public_id))
+        self.assertEqual(again.status_code, 204)
+        self.assertEqual(_rows(FriendMessage), before)
+
+    def test_other_member_and_owner_cannot_delete(self):
+        owner, sender, other = self.person("b_owner"), self.person("b_sender"), self.person("b_other")
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "b-1", "Mine")
+        before = _rows(FriendMessage)
+        for name, person in (("other", other), ("owner", owner)):
+            with self.subTest(person=name):
+                response = _http(person).delete(self.message_url(thread.id, message.public_id))
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(_rows(FriendMessage), before)
+        row = FriendMessage.objects.get(pk=message.pk)
+        self.assertIsNone(row.deleted_at)
+        self.assertEqual(row.text, "Mine")
+
+    def test_message_from_other_project_thread_not_found(self):
+        owner, sender = self.person("c_owner"), self.person("c_sender")
+        _project_a, thread_a = self.project_thread(owner, sender, title="A")
+        _project_b, thread_b = self.project_thread(owner, sender, title="B")
+        message, _ = self.send(sender, thread_a, "c-1", "In A")
+        before = _rows(FriendMessage)
+        response = _http(sender).delete(self.message_url(thread_b.id, message.public_id))
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(_rows(FriendMessage), before)
+
+    def test_reported_message_keeps_text_on_delete(self):
+        owner, sender, other = self.person("d_owner"), self.person("d_sender"), self.person("d_other")
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "d-1", "Reported text")
+        reported = self.report(_http(owner), message.public_id)
+        self.assertEqual(reported.status_code, 200)
+        self.assertTrue(reported.json()["hidden"])
+
+        deleted = _http(sender).delete(self.message_url(thread.id, message.public_id))
+        self.assertEqual(deleted.status_code, 204)
+        row = FriendMessage.objects.get(pk=message.pk)
+        self.assertIsNotNone(row.deleted_at)
+        self.assertEqual(row.text, "Reported text")
+        for person in (owner, sender, other):
+            with self.subTest(person=person.user.username):
+                self.assertEqual(self.texts(person, thread), [])
+
+    def test_retry_same_client_msg_id_after_delete(self):
+        owner, sender = self.person("e_owner"), self.person("e_sender")
+        _project, thread = self.project_thread(owner, sender)
+        client = _http(sender)
+        url = f"/api/v1/friends/threads/{thread.id}/messages/"
+        first = client.post(url, {"client_msg_id": "e-1", "text": "Once"}, format="json")
+        self.assertEqual(first.status_code, 201)
+        public_id = first.json()["public_id"]
+        self.assertEqual(client.delete(self.message_url(thread.id, public_id)).status_code, 204)
+
+        retry = client.post(url, {"client_msg_id": "e-1", "text": "Once"}, format="json")
+        self.assertEqual(retry.status_code, 200)
+        self.assertFalse(retry.json()["created"])
+        self.assertEqual(retry.json()["public_id"], public_id)
+        row = FriendMessage.objects.get(public_id=public_id)
+        self.assertIsNotNone(row.deleted_at)
+        self.assertEqual(row.text, "")
+        self.assertEqual(self.texts(owner, thread), [])
+
+    def test_finished_project_delete_and_direct_chat_refused(self):
+        owner, sender, friend = self.person("f_owner"), self.person("f_sender"), self.person("f_friend")
+        project, thread = self.project_thread(owner, sender)
+        message, _ = self.send(sender, thread, "f-1", "Finished")
+        SharedGoal.objects.filter(pk=project.pk).update(status="achieved")
+        deleted = _http(sender).delete(self.message_url(thread.id, message.public_id))
+        self.assertEqual(deleted.status_code, 204)
+        row = FriendMessage.objects.get(pk=message.pk)
+        self.assertIsNotNone(row.deleted_at)
+        self.assertEqual(row.text, "")
+
+        edge = _edge(owner, friend)
+        direct = services.open_thread(owner, str(edge.id))
+        direct_message, _ = self.send(owner, direct, "f-direct", "Keep me")
+        before = _rows(FriendMessage)
+        response = _http(owner).delete(self.message_url(direct.id, direct_message.public_id))
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(_rows(FriendMessage), before)
+
+    def test_outsiders_and_abandoned_project_refused_without_changes(self):
+        owner = self.person("g_owner")
+        people = {name: self.person(f"g_{name}") for name in ("stranger", "invited", "declined", "left", "removed")}
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, people["invited"], status="invited", invited_by=owner)
+        member(project, people["declined"], status="declined")
+        member(project, people["left"], status="left", left_at=timezone.now())
+        member(project, people["removed"], status="removed", left_at=timezone.now())
+        thread = projects.open_project_chat(owner, project.id)
+        message, _ = self.send(owner, thread, "g-base", "hello")
+        for person in people.values():
+            FriendThreadMembership.objects.create(
+                thread=thread, tenant=person, user=person.user, agent_absorb_enabled=False
+            )
+        models = (FriendMessage, ContentReport)
+        before = _rows(*models)
+        for name, person in people.items():
+            with self.subTest(person=name):
+                client = _http(person)
+                real_delete = client.delete(self.message_url(thread.id, message.public_id))
+                fake_delete = client.delete(self.message_url(thread.id, uuid4()))
+                fake_thread = client.delete(self.message_url(uuid4(), message.public_id))
+                for response in (real_delete, fake_delete, fake_thread):
+                    self.assertEqual(response.status_code, 404)
+                self.assertEqual(real_delete.json(), fake_delete.json())
+                self.assertEqual(real_delete.json(), fake_thread.json())
+                real_report = self.report(client, message.public_id)
+                fake_report = self.report(client, uuid4())
+                for response in (real_report, fake_report):
+                    self.assertEqual(response.status_code, 404)
+                self.assertEqual(real_report.json(), fake_report.json())
+        self.assertEqual(_rows(*models), before)
+
+        owner2, active = self.person("g2_owner"), self.person("g2_active")
+        project2 = project_of(owner2, "Abandoned")
+        member(project2, owner2, role="owner")
+        member(project2, active)
+        thread2 = projects.open_project_chat(owner2, project2.id)
+        message2, _ = self.send(owner2, thread2, "g-abandoned", "hello")
+        SharedGoal.objects.filter(pk=project2.pk).update(status="abandoned")
+        before2 = _rows(*models)
+        client = _http(active)
+        real_delete = client.delete(self.message_url(thread2.id, message2.public_id))
+        fake_delete = client.delete(self.message_url(thread2.id, uuid4()))
+        fake_thread = client.delete(self.message_url(uuid4(), message2.public_id))
+        for response in (real_delete, fake_delete, fake_thread):
+            self.assertEqual(response.status_code, 404)
+        self.assertEqual(real_delete.json(), fake_delete.json())
+        self.assertEqual(real_delete.json(), fake_thread.json())
+        real_report = self.report(client, message2.public_id)
+        fake_report = self.report(client, uuid4())
+        for response in (real_report, fake_report):
+            self.assertEqual(response.status_code, 404)
+        self.assertEqual(real_report.json(), fake_report.json())
+        self.assertEqual(_rows(*models), before2)
+
+    def test_project_report_hides_for_reporter_only(self):
+        owner, sender, other = self.person("h_owner"), self.person("h_sender"), self.person("h_other")
+        _project, thread = self.project_thread(owner, sender, other)
+        message, _ = self.send(sender, thread, "h-1", "Report me")
+        owner_client, sender_client, other_client = _http(owner), _http(sender), _http(other)
+
+        first = self.report(owner_client, message.public_id)
+        self.assertEqual(first.status_code, 200)
+        self.assertTrue(first.json()["hidden"])
+        report_id = first.json()["report_id"]
+        self.assertEqual(self.texts(owner, thread), [])
+        self.assertEqual(self.texts(sender, thread), ["Report me"])
+        self.assertEqual(self.texts(other, thread), ["Report me"])
+
+        second = self.report(owner_client, message.public_id)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json(), {"report_id": report_id, "hidden": True})
+        self.assertEqual(ContentReport.objects.filter(friend_message=message).count(), 1)
+
+        own = self.report(sender_client, message.public_id)
+        self.assertEqual(own.status_code, 404)
+
+        deleted = sender_client.delete(self.message_url(thread.id, message.public_id))
+        self.assertEqual(deleted.status_code, 204)
+        deleted_report = self.report(other_client, message.public_id)
+        self.assertEqual(deleted_report.status_code, 404)
+        self.assertEqual(ContentReport.objects.filter(friend_message=message).count(), 1)
+
+    def test_report_after_block_works(self):
+        blocker, sender = self.person("i_blocker"), self.person("i_sender")
+        edge = _edge(sender, blocker)
+        thread = services.open_thread(sender, str(edge.id))
+        message, _ = self.send(sender, thread, "i-1", "Blocked text")
+        services.respond_to_wave(blocker, edge.id, "block")
+        self.assertEqual(self.texts(blocker, thread), [])
+
+        response = self.report(_http(blocker), message.public_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["hidden"])
+        self.assertEqual(ContentReport.objects.filter(friend_message=message, reporter_tenant=blocker).count(), 1)
+
+    def test_direct_report_membership_and_unfriending(self):
+        sender, friend, stranger = self.person("j_sender"), self.person("j_friend"), self.person("j_stranger")
+        edge = _edge(sender, friend)
+        thread = services.open_thread(sender, str(edge.id))
+        first, _ = self.send(sender, thread, "j-1", "One")
+        second, _ = self.send(sender, thread, "j-2", "Two")
+
+        stranger_response = self.report(_http(stranger), first.public_id)
+        self.assertEqual(stranger_response.status_code, 404)
+        self.assertEqual(ContentReport.objects.filter(friend_message__in=[first, second]).count(), 0)
+
+        friend_client = _http(friend)
+        reported = self.report(friend_client, first.public_id)
+        self.assertEqual(reported.status_code, 200)
+        self.assertTrue(reported.json()["hidden"])
+        self.assertEqual(self.texts(friend, thread), ["Two"])
+        self.assertEqual(self.texts(sender, thread), ["One", "Two"])
+
+        services.unfriend(friend, str(edge.id))
+        after_unfriend = self.report(friend_client, second.public_id)
+        self.assertEqual(after_unfriend.status_code, 200)
+        self.assertTrue(after_unfriend.json()["hidden"])
+        self.assertEqual(self.texts(friend, thread), [])
+        self.assertEqual(ContentReport.objects.filter(reporter_tenant=friend).count(), 2)
+
+    def test_circle_report_former_member_allowed_stranger_refused(self):
+        owner, former, stranger = self.person("k_owner"), self.person("k_former"), self.person("k_stranger")
+        _edge(owner, former)
+        circle = circles.create_circle(owner, owner.user, name="Garden circle")
+        circles.join_circle(former, former.user, circle.invite_code)
+        thread = FriendThread.objects.get(circle=circle, kind=FriendThread.Kind.CIRCLE)
+        message, _ = self.send(owner, thread, "k-1", "Circle text")
+        circles.leave_circle(former, circle.id)
+
+        # This proves the app check only; the database rule for people who left is stricter.
+        stranger_response = self.report(_http(stranger), message.public_id)
+        self.assertEqual(stranger_response.status_code, 404)
+        self.assertEqual(ContentReport.objects.filter(friend_message=message).count(), 0)
+
+        response = self.report(_http(former), message.public_id)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["hidden"], True)
+        self.assertEqual(ContentReport.objects.filter(friend_message=message, reporter_tenant=former).count(), 1)
+
+    def test_switch_off_refuses_delete_and_report(self):
+        owner, active = self.person("l_owner"), self.person("l_active")
+        _project, thread = self.project_thread(owner, active)
+        message, _ = self.send(owner, thread, "l-1", "hello")
+        models = (FriendMessage, ContentReport)
+        before = _rows(*models)
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""):
+            client = _http(active)
+            real_delete = client.delete(self.message_url(thread.id, message.public_id))
+            fake_delete = client.delete(self.message_url(thread.id, uuid4()))
+            fake_thread = client.delete(self.message_url(uuid4(), message.public_id))
+            for response in (real_delete, fake_delete, fake_thread):
+                self.assertEqual(response.status_code, 404)
+            self.assertEqual(real_delete.json(), fake_delete.json())
+            self.assertEqual(real_delete.json(), fake_thread.json())
+            real_report = self.report(client, message.public_id)
+            fake_report = self.report(client, uuid4())
+            for response in (real_report, fake_report):
+                self.assertEqual(response.status_code, 404)
+            self.assertEqual(real_report.json(), fake_report.json())
+        self.assertEqual(_rows(*models), before)
+
+    def test_switch_off_finished_project_send_not_found(self):
+        owner, active = self.person("m_owner"), self.person("m_active")
+        project, thread = self.project_thread(owner, active)
+        self.send(owner, thread, "m-base", "hello")
+        SharedGoal.objects.filter(pk=project.pk).update(status="achieved")
+        client = _http(active)
+        payload = {"client_msg_id": "m-send", "text": "after"}
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""):
+            real = client.post(f"/api/v1/friends/threads/{thread.id}/messages/", payload, format="json")
+            fake = client.post(f"/api/v1/friends/threads/{uuid4()}/messages/", payload, format="json")
+            self.assertEqual(real.status_code, 404)
+            self.assertEqual(fake.status_code, 404)
+            self.assertEqual(real.json(), fake.json())
+        on = client.post(f"/api/v1/friends/threads/{thread.id}/messages/", payload, format="json")
+        self.assertEqual(on.status_code, 409)
+        self.assertEqual(FriendMessage.objects.filter(thread=thread).count(), 1)

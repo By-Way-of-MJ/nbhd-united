@@ -147,6 +147,7 @@ MATRIX = (
         ACTIVE,
         {"client_msg_id": "matrix-chat", "text": "Hello"},
     ),
+    Route("chat-delete", "DELETE", F + "threads/{thread_id}/messages/{public_id}/", ACTIVE),
     Route("promote", "POST", M + "owners/", OWNERS, {"membership_id": "{membership_id}", "role": "owner"}),
     Route("release", "POST", M + "step-back/", ACTIVE, {"steps": [{"step_id": "{step_id}"}]}),
     Route("linked", "GET", F + "projects/linked/", ROLES, visible=ACTIVE),
@@ -720,8 +721,19 @@ class MissionAccessMatrixTests(TestCase):
         source = "target" if foreign else role
         person = self.people[role]
         ids = {**self.ids, **self.private[source], "tenant_id": person.pk, "edge": self.edges[role]}
-        if name in ("chat", "chat-send"):
+        if name in ("chat", "chat-send", "chat-delete"):
             ids["thread_id"] = self.foreign_chat_thread.pk if foreign else self.chat_thread.pk
+        if name == "chat-delete":
+            if role in ACTIVE and not foreign:
+                ids["public_id"] = db.FriendMessage.objects.create(
+                    thread=self.chat_thread,
+                    sender_tenant=person,
+                    sender_user=person.user,
+                    client_msg_id=f"matrix-delete-{role}",
+                    text="Delete me",
+                ).public_id
+            else:
+                ids["public_id"] = ids["chat_message_id"]
         # Never-members have no pending row of their own. Try a real foreign ID.
         for key in ("proposal_id", "action_id"):
             ids.setdefault(key, self.private["target"][key])

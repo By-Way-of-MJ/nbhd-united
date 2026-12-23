@@ -448,6 +448,15 @@ class ThreadMessagesView(FriendsView):
         )
 
 
+class ThreadMessageView(FriendsView):
+    """DELETE /api/v1/friends/threads/<id>/messages/<public_id>/ — delete my message."""
+
+    def delete(self, request, thread_id, public_id):
+        tenant = self.get_tenant(request)
+        services.delete_friend_message(tenant, thread_id, public_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class ThreadReadView(FriendsView):
     """POST /api/v1/friends/threads/<id>/read/ — advance my last_read_seq."""
 
