@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import secrets
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import httpx
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -18,11 +19,15 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.crypto.nolog import RedactedStr
+from apps.router.job_changes import mark_suppressed_main
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.pending_queue import (
+    _store_ios_turn_reply,
     drain_pending_messages_for_tenant_task,
     retry_dropped_app_turn_task,
 )
+from apps.router.test_chat_safety import _guard
+from apps.router.test_ios_chat import _ok_chat_response
 from apps.tenants.models import Tenant, User
 from apps.tenants.test_utils import seed_internal_key
 
@@ -445,6 +450,7 @@ class ChatStepsTest(TestCase):
                 "meals",
                 "projects",
                 "projects_saved",
+                "projects_draft",
             },
         )
         for kind, labels in chat_steps.STEP_LABELS.items():
@@ -552,6 +558,100 @@ class ChatStepsTest(TestCase):
         self.assertEqual(turn.phase_detail, "thinking")
         self.assertEqual(turn.steps, [])
 
+    @patch("apps.router.pending_queue._dispatch_push")
+    @patch("apps.router.chat_safety.chat_completion")
+    def test_u_blocked_reply_clears_steps_and_feed_omits_them(self, completion, _push):
+        completion.return_value = _guard(["graphic_violence"])
+        turn = self._pending("blocked-reply")
+        AppChatMessage.objects.filter(pk=turn.pk).update(steps=[{"kind": "journal", "ok": True}])
+        batch = [
+            PendingMessage(
+                tenant=self.tenant,
+                channel=PendingMessage.Channel.IOS,
+                channel_user_id=str(self.thread.id),
+                payload={"client_msg_id": "blocked-reply"},
+                user_text="hi",
+            )
+        ]
+        with override_settings(CHAT_SAFETY_ENFORCE=True, OPENROUTER_API_KEY="test-key"):
+            _store_ios_turn_reply(self.tenant, batch, "Here is something blocked.")
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.READY)
+        self.assertEqual(turn.steps, [])
+        with self._gate_on():
+            feed = self._feed()
+        self.assertEqual(feed.status_code, 200, feed.content)
+        assistant = [row for row in feed.data["messages"] if row["role"] == "assistant"]
+        self.assertEqual(len(assistant), 1)
+        self.assertNotIn("steps", assistant[0])
+
+    def test_v_mark_suppressed_main_clears_steps(self):
+        turn = self._pending("suppressed")
+        stored = [{"kind": "journal", "ok": True}]
+        AppChatMessage.objects.filter(pk=turn.pk).update(steps=stored)
+        queue_row = self._queue("suppressed")
+
+        mark_suppressed_main(self.tenant, [queue_row])
+
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.READY)
+        self.assertEqual(turn.reply_text, "")
+        self.assertEqual(turn.steps, [])
+
+    def test_w_thread_history_with_steps_runs_same_queries_as_without(self):
+        step = [{"kind": "journal", "ok": True}]
+        turn_ids = []
+        for index in range(5):
+            turn = self._pending(f"history-{index}")
+            AppChatMessage.objects.filter(pk=turn.pk).update(
+                status=AppChatMessage.Status.READY,
+                reply_text=f"reply {index}",
+                replied_at=timezone.now(),
+                steps=step,
+            )
+            turn_ids.append(turn.pk)
+        url = f"/api/v1/chat/threads/{self.thread.id}/messages/"
+        with self._gate_on():
+            warm = self.poll.get(url)
+            self.assertEqual(warm.status_code, 200, warm.content)
+            with CaptureQueriesContext(connection) as with_steps:
+                resp_with = self.poll.get(url)
+            self.assertEqual(resp_with.status_code, 200, resp_with.content)
+            self.assertEqual(sum(1 for row in resp_with.data["messages"] if row.get("steps")), 5)
+            AppChatMessage.objects.filter(pk__in=turn_ids).update(steps=[])
+            with CaptureQueriesContext(connection) as without_steps:
+                resp_without = self.poll.get(url)
+            self.assertEqual(resp_without.status_code, 200, resp_without.content)
+        self.assertEqual(len(with_steps), len(without_steps))
+
+    def test_x_clear_steps_skips_ready_and_other_tenants_rows(self):
+        chat_steps = self._chat_steps()
+        clear_steps = getattr(chat_steps, "clear_steps", None)
+        self.assertTrue(callable(clear_steps), "chat_steps.clear_steps is missing")
+        pending = self._pending("shared")
+        ready = self._pending("ready")
+        ready.status = AppChatMessage.Status.READY
+        ready.reply_text = "done"
+        ready.save(update_fields=["status", "reply_text"])
+        other_user = _make_user()
+        other_tenant = _make_tenant(other_user)
+        other_thread = ChatThread.objects.create(tenant=other_tenant, user=other_user, is_main=True, title="Other")
+        other_pending = self._pending("shared", tenant=other_tenant, user=other_user, thread=other_thread)
+        stored = [{"kind": "journal", "ok": True}]
+        AppChatMessage.objects.filter(pk__in=[pending.pk, ready.pk, other_pending.pk]).update(steps=stored)
+
+        with CaptureQueriesContext(connection) as queries:
+            changed = clear_steps(self.tenant, ["shared", "ready"])
+
+        self.assertEqual(changed, 1)
+        self.assertEqual(len(queries), 1)
+        pending.refresh_from_db()
+        ready.refresh_from_db()
+        other_pending.refresh_from_db()
+        self.assertEqual(pending.steps, [])
+        self.assertEqual(ready.steps, stored)
+        self.assertEqual(other_pending.steps, stored)
+
 
 @override_settings(NBHD_INTERNAL_API_KEY="test-key", NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ChatStepsRetryResetTest(TestCase):
@@ -611,6 +711,19 @@ class ChatStepsRetryResetTest(TestCase):
                 PendingMessage.Channel.IOS,
                 str(self.thread.id),
             )
+
+    def _post_step(self, client_msg_id: str, *, kind: str = "search"):
+        return self.client.post(
+            self._url(),
+            {
+                "client_msg_id": client_msg_id,
+                "phase": "tool",
+                "step": {"kind": kind, "ok": True},
+            },
+            format="json",
+            HTTP_X_NBHD_INTERNAL_KEY="test-key",
+            HTTP_X_NBHD_TENANT_ID=str(self.tenant.id),
+        )
 
     @patch("apps.router.pending_queue._schedule_ios_digest_refresh")
     @patch("apps.router.push_views.notify_app_reply_ready")
@@ -672,3 +785,118 @@ class ChatStepsRetryResetTest(TestCase):
         self.assertEqual(turn.phase_detail, "")
         self.assertEqual(getattr(turn, "steps", None), [])
         self.assertEqual(turn.partial_text, "")
+
+    @patch("apps.router.chat_safety.chat_completion", return_value=_guard(["none"]))
+    @patch("apps.router.pending_queue._schedule_ios_digest_refresh")
+    @patch("apps.router.push_views.notify_app_reply_ready")
+    @patch("apps.router.push_views.notify_app_reply_error")
+    @patch("apps.router.pending_queue.httpx.get")
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch("apps.cron.publish.publish_task")
+    def test_s_ordinary_retry_replaces_stored_steps(
+        self,
+        publish,
+        post,
+        get,
+        notify_error,
+        notify_ready,
+        _digest,
+        _completion,
+    ):
+        turn, queue_row = self._pair("ordinary-retry")
+        PendingMessage.objects.filter(pk=queue_row.pk).update(delivery_attempts=0)
+        AppChatMessage.objects.filter(pk=turn.pk).update(steps=[{"kind": "journal", "ok": True}])
+        request = httpx.Request("POST", f"https://{self.tenant.container_fqdn}/v1/chat/completions")
+        post.side_effect = httpx.ReadTimeout("turn timed out", request=request)
+        get.return_value = MagicMock(status_code=200)
+        with self.assertRaises(RuntimeError):
+            self._drop()
+
+        def fake_post(url, **kwargs):
+            resp = self._post_step("ordinary-retry", kind="search")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return _ok_chat_response("fresh answer")
+
+        post.side_effect = fake_post
+        result = self._drop()
+        self.assertEqual(result["delivered"], 1)
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.READY)
+        self.assertEqual(turn.reply_text, "fresh answer")
+        self.assertEqual(turn.steps, [{"kind": "search", "ok": True}])
+
+    @patch("apps.router.chat_safety.chat_completion", return_value=_guard(["none"]))
+    @patch("apps.router.pending_queue._schedule_ios_digest_refresh")
+    @patch("apps.router.push_views.notify_app_reply_ready")
+    @patch("apps.router.push_views.notify_app_reply_error")
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch("apps.cron.publish.publish_task")
+    def test_t_coalesced_retry_only_reply_row_keeps_steps(
+        self,
+        publish,
+        post,
+        notify_error,
+        notify_ready,
+        _digest,
+        _completion,
+    ):
+        older, older_queue = self._pair("together-a")
+        newer, newer_queue = self._pair("together-b")
+        base = timezone.now()
+        PendingMessage.objects.filter(pk=older_queue.pk).update(
+            delivery_attempts=0,
+            created_at=base - timedelta(seconds=2),
+        )
+        PendingMessage.objects.filter(pk=newer_queue.pk).update(
+            delivery_attempts=0,
+            created_at=base - timedelta(seconds=1),
+        )
+        stored = [{"kind": "journal", "ok": True}]
+        AppChatMessage.objects.filter(pk__in=[older.pk, newer.pk]).update(steps=stored)
+
+        def fake_post(url, **kwargs):
+            resp = self._post_step("together-b", kind="search")
+            self.assertEqual(resp.status_code, 200, resp.content)
+            return _ok_chat_response("combined answer")
+
+        post.side_effect = fake_post
+        result = self._drop()
+        self.assertEqual(result["delivered"], 2)
+        newer.refresh_from_db()
+        older.refresh_from_db()
+        self.assertEqual(newer.status, AppChatMessage.Status.READY)
+        self.assertEqual(newer.reply_text, "combined answer")
+        self.assertEqual(newer.steps, [{"kind": "search", "ok": True}])
+        self.assertEqual(older.status, AppChatMessage.Status.READY)
+        self.assertEqual(older.reply_text, "")
+        self.assertEqual(older.steps, [])
+
+    @patch("apps.router.chat_safety.chat_completion", return_value=_guard(["none"]))
+    @patch("apps.router.pending_queue._schedule_ios_digest_refresh")
+    @patch("apps.router.push_views.notify_app_reply_ready")
+    @patch("apps.router.push_views.notify_app_reply_error")
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch("apps.cron.publish.publish_task")
+    def test_y_gate_off_keeps_stored_steps_and_skips_clear_update(
+        self,
+        publish,
+        post,
+        notify_error,
+        notify_ready,
+        _digest,
+        _completion,
+    ):
+        turn, queue_row = self._pair("gate-off-steps")
+        PendingMessage.objects.filter(pk=queue_row.pk).update(delivery_attempts=0)
+        stored = [{"kind": "journal", "ok": True}]
+        AppChatMessage.objects.filter(pk=turn.pk).update(steps=stored)
+        post.return_value = _ok_chat_response("plain answer")
+
+        with override_settings(CHAT_STEPS_TENANT_IDS=""), CaptureQueriesContext(connection) as queries:
+            result = self._drop()
+
+        self.assertEqual(result["delivered"], 1)
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.READY)
+        self.assertEqual(turn.steps, stored)
+        self.assertFalse(any("UPDATE" in query["sql"] and '"steps"' in query["sql"] for query in queries))
