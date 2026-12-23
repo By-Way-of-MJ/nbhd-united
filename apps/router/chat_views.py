@@ -536,6 +536,13 @@ def _serialize_message(msg: AppChatMessage, *, entity_map=None, user_text: Redac
         tenant = getattr(msg, "tenant", None)
         if chat_surfaces_enabled(tenant):
             surfaces = rehydrate_surfaces(msg.a2ui, entity_map, tenant_id=msg.tenant_id, tenant=tenant)
+    from apps.router.chat_steps import public_steps
+
+    steps = []
+    if msg.steps:
+        # Same lazy tenant touch as a2ui above: rows without steps cost no query.
+        tenant = getattr(msg, "tenant", None)
+        steps = public_steps(msg, tenant=tenant)
     return {
         "client_msg_id": msg.client_msg_id,
         "thread_id": str(msg.thread_id),
@@ -594,6 +601,9 @@ def _serialize_message(msg: AppChatMessage, *, entity_map=None, user_text: Redac
         # Validated A2UI v1.0 surface envelopes (nbhd/v1 catalog), REHYDRATED
         # above; always present, ``[]`` when empty or the tenant is gated off.
         "a2ui": surfaces,
+        # Ordered completed progress steps for gated tenants; always present,
+        # ``[]`` when empty, gated off, or moderation-blocked.
+        "steps": steps,
     }
 
 
@@ -1857,6 +1867,13 @@ class ChatProgressEventView(APIView):
         updated = 0
         if phase and partial_attributable:
             updated += qs.update(phase=phase, phase_detail=detail)
+            from apps.router.chat_gates import chat_steps_enabled
+            from apps.router.chat_steps import append_step, parse_step
+
+            if chat_steps_enabled(progress_tenant):
+                step = parse_step(request.data.get("step"))
+                if step is not None:
+                    updated += append_step(qs, step)
         # Partial text is seq-guarded: only apply when this seq is strictly newer
         # than what's stored, so an out-of-order or duplicate post can't rewind
         # the stream. The atomic ``partial_seq__lt`` filter defeats the race

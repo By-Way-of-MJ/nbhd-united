@@ -165,6 +165,7 @@ ATTENTION_HOLD_TENANT_IDS = env("ATTENTION_HOLD_TENANT_IDS", default="")
 KEEP_CHATTING_TENANT_IDS = env("KEEP_CHATTING_TENANT_IDS", default="")
 # A2UI surfaces in chat (rollout gate; comma-separated tenant UUIDs or *; empty = nobody)
 CHAT_SURFACES_TENANT_IDS = env("CHAT_SURFACES_TENANT_IDS", default="")
+CHAT_STEPS_TENANT_IDS = env("CHAT_STEPS_TENANT_IDS", default="")
 
 # iOS paywall gate — mirror of the base.py name so the Container App env var is
 # documented here. Comma-separated tenant UUIDs or "*"; UNSET (the state at

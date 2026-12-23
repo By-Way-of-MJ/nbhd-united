@@ -1543,6 +1543,7 @@ def retry_dropped_app_turn_task(turn_id: str) -> dict:
                     locked_turn.waking_at = None
                     locked_turn.phase = ""
                     locked_turn.phase_detail = ""
+                    locked_turn.steps = []
                     locked_turn.partial_text = ""
                     locked_turn.notified_at = None
                     locked_turn.save(
@@ -1553,6 +1554,7 @@ def retry_dropped_app_turn_task(turn_id: str) -> dict:
                             "waking_at",
                             "phase",
                             "phase_detail",
+                            "steps",
                             "partial_text",
                             "notified_at",
                         ]
