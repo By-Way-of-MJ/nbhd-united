@@ -142,6 +142,7 @@ class ProjectChatTests(_Base):
         self.assertEqual(self.texts(other, thread), ["hello"])
 
         projects.delete_project(owner, project.id)
+        self.assertFalse(FriendThreadMembership.objects.filter(thread=thread, left_at__isnull=True).exists())
         for tenant in (owner, other):
             with self.assertRaises(NotFound):
                 services.get_thread_messages(tenant, str(thread.id), None, 50)
@@ -421,6 +422,27 @@ class ProjectChatPlanTests(_Base):
         self.assertIn("chat", body)
         self.assertEqual(set(body["chat"]), {"thread_id", "unread", "muted"})
         self.assertEqual(body["chat"], {"thread_id": thread_id, "unread": 0, "muted": True})
+
+    def test_invited_person_gets_no_hint_of_a_chat(self):
+        owner, invited = self.person("hint_owner"), self.person("hint_invited")
+        _edge(owner, invited)
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, invited, status="invited", invited_by=owner)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "hint-1", "hello")
+        owner_client, invited_client = _http(owner), _http(invited)
+
+        owner_plan = owner_client.get(f"/api/v1/friends/missions/{project.id}/plan/")
+        self.assertEqual(owner_plan.status_code, 200)
+        self.assertEqual(owner_plan.json()["chat"]["thread_id"], str(thread.id))
+
+        detail = invited_client.get(f"/api/v1/friends/missions/{project.id}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn("chat", detail.json())
+        self.assertNotIn(str(thread.id), detail.content.decode())
+        plan = invited_client.get(f"/api/v1/friends/missions/{project.id}/plan/")
+        self.assertEqual(plan.status_code, 404)
 
     def test_plan_omits_chat_when_switch_empty(self):
         owner, invited = self.person("off_owner"), self.person("off_invited")
