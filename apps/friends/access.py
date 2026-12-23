@@ -1030,8 +1030,9 @@ def claim_project_message_push(seq):
     The caller must hold ``backstop_service_context()``, which skips the
     database read rules, so this function checks everything itself: the live
     project message, the project chat switch on the creator, the one-push
-    claim, then active, unmuted, non-sender project members whose tenant has a
-    live, unmuted thread membership. Returns ``(message, goal, recipients)`` or
+    claim, then active, unarchived, unmuted, non-sender project members whose
+    tenant has a live, unmuted thread membership. Returns ``(message, goal,
+    recipients)`` or
     None when nothing is claimed.
     """
     from .project_flags import project_chat_enabled
@@ -1054,7 +1055,7 @@ def claim_project_message_push(seq):
         return None
     recipients = list(
         mission_memberships(for_delivery=True)
-        .filter(shared_goal=goal, status="active", muted=False)
+        .filter(shared_goal=goal, status="active", muted=False, archived_at__isnull=True)
         .exclude(tenant_id=message.sender_tenant_id)
         .filter(
             tenant_id__in=FriendThreadMembership.objects.filter(
