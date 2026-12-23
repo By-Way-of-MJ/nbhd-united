@@ -32,8 +32,24 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
-from django.db.models.functions import RowNumber
+from django.db.models import (
+    BigIntegerField,
+    Case,
+    Count,
+    Exists,
+    F,
+    IntegerField,
+    Max,
+    OuterRef,
+    Prefetch,
+    Q,
+    QuerySet,
+    Subquery,
+    Value,
+    When,
+    Window,
+)
+from django.db.models.functions import Coalesce, RowNumber
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied as Forbidden
@@ -861,19 +877,56 @@ def _reported_message_public_ids(viewer_id) -> QuerySet:
     return FriendMessage.objects.filter(seq__in=_reported_message_seqs(viewer_id)).values_list("public_id", flat=True)
 
 
+def _visible_message_rows(viewer_id) -> QuerySet[FriendMessage]:
+    """Live messages any thread can show this viewer: reported and blocked gone."""
+    return (
+        FriendMessage.objects.filter(deleted_at__isnull=True)
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
+        .exclude(sender_tenant_id__in=blocked_counterpart_ids(viewer_id, as_subquery=True))
+    )
+
+
 def visible_messages(thread, viewer_tenant) -> QuerySet[FriendMessage]:
     """The ONLY reader's view of a thread's live messages: hides messages the
     viewer reported (reporter-side moderation) and a blocked counterpart's
     messages (history included, both directions, PR10). The viewer argument is
     required — a forgotten viewer is a ``TypeError``, never a leak."""
+    return _visible_message_rows(_tenant_id(viewer_tenant)).filter(thread=thread)
+
+
+def chat_memberships_with_preview(viewer_tenant, kinds) -> list[FriendThreadMembership]:
+    """The viewer's live memberships in ``kinds`` with unread and preview loaded."""
     viewer_id = _tenant_id(viewer_tenant)
-    qs = FriendMessage.objects.filter(thread=thread, deleted_at__isnull=True).exclude(
-        seq__in=_reported_message_seqs(viewer_id)
+    unread_subq = (
+        _visible_message_rows(viewer_id)
+        .filter(thread=OuterRef("thread"), seq__gt=OuterRef("last_read_seq"))
+        .exclude(sender_tenant_id=viewer_id)
+        .values("thread")
+        .annotate(total=Count("pk"))
+        .values("total")
     )
-    blocked = blocked_counterpart_ids(viewer_id)
-    if blocked:
-        qs = qs.exclude(sender_tenant_id__in=blocked)
-    return qs
+    last_seq_subq = (
+        _visible_message_rows(viewer_id).filter(thread=OuterRef("thread")).order_by("-seq").values("seq")[:1]
+    )
+    memberships = list(
+        FriendThreadMembership.objects.filter(
+            tenant_id=viewer_id,
+            left_at__isnull=True,
+            thread__kind__in=kinds,
+        )
+        .select_related("thread", "thread__friendship", "thread__circle")
+        .annotate(
+            unread_total=Coalesce(Subquery(unread_subq, output_field=IntegerField()), Value(0)),
+            last_visible_seq=Subquery(last_seq_subq, output_field=BigIntegerField()),
+        )
+    )
+    last_seqs = [m.last_visible_seq for m in memberships if m.last_visible_seq is not None]
+    last_by_seq = {}
+    if last_seqs:
+        last_by_seq = {message.seq: message for message in FriendMessage.objects.filter(seq__in=last_seqs)}
+    for membership in memberships:
+        membership.last_visible = last_by_seq.get(membership.last_visible_seq)
+    return memberships
 
 
 def visible_message_window(thread, viewer_tenant, size=200) -> dict:

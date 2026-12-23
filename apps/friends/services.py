@@ -1596,15 +1596,20 @@ def _get_or_create_direct_thread(tenant, edge) -> FriendThread:
 
 def list_threads(tenant) -> list[dict]:
     # Old screens would show a project chat with no name.
-    memberships = FriendThreadMembership.objects.filter(
-        tenant=tenant, left_at__isnull=True, thread__kind__in=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
-    ).select_related("thread", "thread__friendship")
+    memberships = access.chat_memberships_with_preview(
+        tenant, kinds=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+    )
+    other_ids = set()
+    for membership in memberships:
+        membership.other_id = access._thread_other_party_id(membership.thread, tenant.id)
+        if membership.other_id:
+            other_ids.add(membership.other_id)
+    profiles = {profile.tenant_id: profile for profile in NeighborProfile.objects.filter(tenant_id__in=other_ids)}
     out: list[dict] = []
     for membership in memberships:
         thread = membership.thread
-        other_id = access._thread_other_party_id(thread, tenant.id)
-        profile = NeighborProfile.objects.filter(tenant_id=other_id).first() if other_id else None
-        last = access.latest_visible_message(thread, tenant.id)
+        profile = profiles.get(membership.other_id)
+        last = membership.last_visible
         out.append(
             {
                 "thread_id": str(thread.id),
@@ -1613,7 +1618,7 @@ def list_threads(tenant) -> list[dict]:
                 "handle": profile.handle if profile else None,
                 "avatar_hue": profile.avatar_hue if profile else 210,
                 "photo_url": access.photo_url(profile),
-                "unread": access.unread_count(thread, membership.last_read_seq, tenant.id),
+                "unread": membership.unread_total,
                 "last_message": (last.text[:80] if last else ""),
                 "last_message_at": last.created_at if last else None,
                 "muted": membership.muted,
