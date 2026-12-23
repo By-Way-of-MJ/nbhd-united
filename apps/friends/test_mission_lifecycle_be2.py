@@ -598,6 +598,7 @@ WRITE_CASES = {
     "note_create": ("post", lambda s: s.base + f"steps/{s.step.id}/notes/", lambda s: {"text": "No"}),
     "rename": ("patch", lambda s: s.base, lambda s: {"version": 1, "title": "No"}),
     "project_finish": ("post", lambda s: s.base + "finish/", lambda s: {"version": 1}),
+    "project_ask_finish": ("post", lambda s: s.base + "ask-finish/", lambda s: {}),
     "legacy_update": ("post", lambda s: s.base + "updates/", lambda s: {"kind": "note", "text": "No"}),
     "legacy_owned_step": ("post", lambda s: s.base + "tasks/", lambda s: {"title": "No"}),
     "join": ("post", lambda s: s.base + "join/", lambda s: {}),
