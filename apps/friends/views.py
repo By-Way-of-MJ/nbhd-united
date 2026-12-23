@@ -23,7 +23,12 @@ from . import access, circles, services
 from .mission_actions import MissionAction as A
 from .models import FriendThread
 from .serializers import InviteCreateSerializer, NeighborProfileSerializer, WaveCreateSerializer
-from .throttling import AdoptDayThrottle, MessageSendHourThrottle, WaveSendDayThrottle
+from .throttling import (
+    AdoptDayThrottle,
+    MessageSendHourThrottle,
+    ProjectMessageSendHourThrottle,
+    WaveSendDayThrottle,
+)
 
 
 class FriendsView(RLSRequestTransactionMixin, APIView):
@@ -443,6 +448,11 @@ class ThreadMessagesView(FriendsView):
         # Throttle SENDS (POST) only — polling the feed (GET) must stay free, or
         # a lively conversation would rate-limit its own readers.
         if self.request.method == "POST":
+            tenant = getattr(getattr(self.request, "user", None), "tenant", None)
+            thread_id = getattr(self, "kwargs", {}).get("thread_id")
+            if tenant is not None and thread_id is not None:
+                if access.live_thread_kind(tenant, thread_id) == FriendThread.Kind.PROJECT:
+                    return [ProjectMessageSendHourThrottle()]
             return [MessageSendHourThrottle()]
         return []
 

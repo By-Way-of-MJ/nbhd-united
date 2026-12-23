@@ -6,6 +6,7 @@ import importlib
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.core.cache import cache
 from django.db import connection, migrations
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -1206,6 +1207,73 @@ class ProjectChatTokenAuthTests(_Base):
         self.assertEqual(threads.status_code, 200)
         opened = client.post("/api/v1/friends/threads/", {"friendship_id": str(edge.id)}, format="json")
         self.assertEqual(opened.status_code, 200)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatThrottleTests(_Base):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def project_thread(self, owner, other):
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        return projects.open_project_chat(owner, project.id)
+
+    def direct_thread(self, owner, friend):
+        edge = _edge(owner, friend)
+        return services.open_thread(owner, str(edge.id))
+
+    def send_http(self, client, thread, client_msg_id, text="hello"):
+        return client.post(
+            f"/api/v1/friends/threads/{thread.id}/messages/",
+            {"client_msg_id": client_msg_id, "text": text},
+            format="json",
+        )
+
+    def test_project_throttle_declares_rate_and_scope(self):
+        from .throttling import ProjectMessageSendHourThrottle
+
+        self.assertEqual(ProjectMessageSendHourThrottle.scope, "friend_project_message_hour")
+        self.assertEqual(ProjectMessageSendHourThrottle.rate, "300/hour")
+
+    def test_project_limit_is_separate_from_direct_and_direct_stops_at_60(self):
+        owner, member_tenant, friend = (
+            self.person("thr_owner"),
+            self.person("thr_member"),
+            self.person("thr_friend"),
+        )
+        project_thread = self.project_thread(owner, member_tenant)
+        direct_thread = self.direct_thread(owner, friend)
+        client = _http(owner)
+
+        for index in range(60):
+            response = self.send_http(client, project_thread, f"thr-project-{index}")
+            self.assertEqual(response.status_code, 201, f"project send {index + 1} should be allowed")
+
+        first_direct = self.send_http(client, direct_thread, "thr-direct-0")
+        self.assertEqual(first_direct.status_code, 201)
+        for index in range(1, 60):
+            response = self.send_http(client, direct_thread, f"thr-direct-{index}")
+            self.assertEqual(response.status_code, 201, f"direct send {index + 1} should be allowed")
+        refused = self.send_http(client, direct_thread, "thr-direct-60")
+        self.assertEqual(refused.status_code, 429)
+        self.assertGreater(int(refused["Retry-After"]), 0)
+
+    def test_project_stops_at_its_own_limit_with_retry_after(self):
+        from .throttling import ProjectMessageSendHourThrottle
+
+        owner, other = self.person("thr_proj_owner"), self.person("thr_proj_other")
+        thread = self.project_thread(owner, other)
+        client = _http(owner)
+        with patch.object(ProjectMessageSendHourThrottle, "rate", "3/hour"):
+            for index in range(3):
+                response = self.send_http(client, thread, f"thr-proj-cap-{index}")
+                self.assertEqual(response.status_code, 201)
+            refused = self.send_http(client, thread, "thr-proj-cap-3")
+            self.assertEqual(refused.status_code, 429)
+            self.assertGreater(int(refused["Retry-After"]), 0)
 
 
 @override_settings(**SETTINGS)
