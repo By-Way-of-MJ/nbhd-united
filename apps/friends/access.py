@@ -838,6 +838,30 @@ def project_chat_has_messages(goal):
     return FriendMessage.objects.filter(thread__shared_goal=goal).exists()
 
 
+def _project_chat_open_q():
+    """A project row's chat is open: another active member or any message."""
+    other_active = Exists(
+        SharedGoalMembership.objects.filter(
+            shared_goal_id=OuterRef("shared_goal_id"),
+            status="active",
+        ).exclude(tenant_id=OuterRef("tenant_id"))
+    )
+    has_messages = Exists(FriendMessage.objects.filter(thread__shared_goal_id=OuterRef("shared_goal_id")))
+    return Q(other_active) | Q(has_messages)
+
+
+def projects_with_open_chat(memberships):
+    """Keep project memberships whose project chat is open, in one query for many projects."""
+    return memberships.filter(_project_chat_open_q())
+
+
+def project_chat_is_open(goal, *, active_members):
+    """One project's chat rule: more than one active member or any message."""
+    if active_members > 1:
+        return True
+    return projects_with_open_chat(mission_memberships().filter(shared_goal=goal, status="active")).exists()
+
+
 def project_chat_state(goal, viewer):
     """The viewer's live project chat state. Reads only; never opens or syncs."""
     viewer_id = _tenant_id(viewer)

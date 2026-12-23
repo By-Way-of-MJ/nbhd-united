@@ -1652,7 +1652,9 @@ def list_people_chats(tenant, *, include_projects) -> list[dict]:
     if include_projects:
         projects = [
             membership
-            for membership in access.my_active_project_memberships(tenant, include_finished=True)
+            for membership in access.projects_with_open_chat(
+                access.my_active_project_memberships(tenant, include_finished=True)
+            )
             if project_chat_enabled(membership.shared_goal)
         ]
 

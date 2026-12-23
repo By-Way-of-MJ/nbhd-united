@@ -348,7 +348,8 @@ class PeopleChatsTest(TestCase):
 
     def test_an_unopened_project_chat_is_listed_and_the_read_writes_nothing(self):
         me = self.person("unopenedme")
-        goal = self.project(me, title="Unopened Project")
+        other = self.person("unopenedother")
+        goal = self.project(me, other, title="Unopened Project")
         threads_before = FriendThread.objects.count()
         memberships_before = FriendThreadMembership.objects.count()
 
@@ -389,16 +390,18 @@ class PeopleChatsTest(TestCase):
 
     def test_deleted_project_is_not_listed(self):
         me = self.person("deletedme")
+        other = self.person("deletedother")
         deleted = self.project(me, title="Deleted Project")
         SharedGoal.objects.filter(pk=deleted.pk).update(status=SharedGoal.Status.ABANDONED)
-        live = self.project(me, title="Live Project")
+        live = self.project(me, other, title="Live Project")
 
         mission_ids = [row["mission_id"] for row in self.people(me)]
         self.assertEqual(mission_ids, [str(live.id)])
 
     def test_switched_off_chat_is_not_listed(self):
         me = self.person("switchedoffme")
-        project = self.project(me, title="Switched Off Project")
+        other = self.person("switchedoffother")
+        project = self.project(me, other, title="Switched Off Project")
 
         mission_ids = [row["mission_id"] for row in self.people(me)]
         self.assertEqual(mission_ids, [str(project.id)])
@@ -472,6 +475,47 @@ class PeopleChatsTest(TestCase):
         self.assertIn("project", {row["kind"] for row in app_people})
         self.assertIn(str(goal.id), {row["mission_id"] for row in app_people})
 
+    def plan_has_chat(self, tenant, goal):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(tenant.user).access_token}")
+        response = client.get(f"/api/v1/friends/missions/{goal.id}/plan/")
+        self.assertEqual(response.status_code, 200)
+        return "chat" in response.json()
+
+    def row_present(self, tenant, goal):
+        return any(row["mission_id"] == str(goal.id) for row in self.people(tenant))
+
+    def test_alone_project_has_neither_plan_chat_nor_row(self):
+        owner = self.person("aloneme")
+        goal = self.project(owner, title="Alone Project")
+        self.assertFalse(self.plan_has_chat(owner, goal))
+        self.assertFalse(self.row_present(owner, goal))
+
+    def test_alone_project_with_invited_person_has_neither_plan_chat_nor_row(self):
+        owner = self.person("aloneinvitedme")
+        invited = self.person("aloneinvitedother")
+        goal = self.project(owner, title="Alone Invited Project")
+        self.add_member(goal, invited, status="invited", invited_by=owner)
+        self.assertFalse(self.plan_has_chat(owner, goal))
+        self.assertFalse(self.row_present(owner, goal))
+
+    def test_two_active_members_have_both_plan_chat_and_row(self):
+        owner = self.person("twome")
+        other = self.person("twoother")
+        goal = self.project(owner, other, title="Two Project")
+        self.assertTrue(self.plan_has_chat(owner, goal))
+        self.assertTrue(self.row_present(owner, goal))
+
+    def test_project_with_message_stays_after_other_member_leaves(self):
+        owner = self.person("historyme")
+        other = self.person("historyother")
+        goal = self.project(owner, other, title="History Project")
+        thread = project_services.open_project_chat(owner, goal.id)
+        _send(thread, owner, "history-message", "hello")
+        services.leave_mission(other, goal.id)
+        self.assertTrue(self.plan_has_chat(owner, goal))
+        self.assertTrue(self.row_present(owner, goal))
+
     def test_unfriending_removes_the_direct_chat(self):
         me = self.person("unfriendme")
         friend = self.person("unfriendfriend")
@@ -526,7 +570,8 @@ class PeopleChatsTest(TestCase):
         _edge_b, thread_b = self.direct(me, second)
         message_b = _send(thread_b, second, "order-b", "b")
         _edge_c, thread_c = self.direct(me, third)
-        goal = self.project(me, title="Order Project")
+        project_member = self.person("orderprojectmember")
+        goal = self.project(me, project_member, title="Order Project")
 
         FriendThread.objects.filter(pk=thread_a.pk).update(created_at=base)
         FriendThread.objects.filter(pk=thread_b.pk).update(created_at=base)

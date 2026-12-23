@@ -126,7 +126,7 @@ def get_plan_and_chat(tenant, mission_id):
     chat = None
     if project_chat_enabled(grant.goal):
         active_members = sum(member["status"] == "active" for member in plan["members"])
-        if active_members > 1 or access.project_chat_has_messages(grant.goal):
+        if access.project_chat_is_open(grant.goal, active_members=active_members):
             chat = public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
     return plan, chat
 
