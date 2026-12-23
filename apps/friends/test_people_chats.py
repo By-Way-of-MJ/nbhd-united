@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+from rest_framework.test import APIClient
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from . import access, circles, project_services, services
 from .models import (
@@ -12,10 +17,51 @@ from .models import (
     FriendMessage,
     Friendship,
     FriendThread,
+    FriendThreadMembership,
     SharedGoal,
     SharedGoalMembership,
 )
 from .test_pr6 import _profile, _tenant
+
+SETTINGS = {
+    "PROJECTS_V2_TENANT_IDS": "*",
+    "PROJECT_CHAT_TENANT_IDS": "*",
+    "NBHD_DISABLE_BACKGROUND_THREADS": True,
+}
+
+PEOPLE_CHAT_FIELDS = {
+    "thread_id",
+    "kind",
+    "title",
+    "friendship_id",
+    "handle",
+    "avatar_hue",
+    "photo_url",
+    "mission_id",
+    "circle_id",
+    "last_message",
+    "last_author",
+    "last_mine",
+    "last_message_at",
+    "created_at",
+    "unread",
+    "muted",
+    "archived",
+}
+
+OLD_CHAT_FIELDS = {
+    "thread_id",
+    "friendship_id",
+    "display_name",
+    "handle",
+    "avatar_hue",
+    "photo_url",
+    "unread",
+    "last_message",
+    "last_message_at",
+    "muted",
+    "agent_absorb_enabled",
+}
 
 
 def _accepted(a, b) -> Friendship:
@@ -174,3 +220,308 @@ class VisibilityInListTest(TestCase):
         self.assertEqual(row["last_message"], "")
         self.assertIsNone(row["last_message_at"])
         self.assertEqual(row["unread"], 0)
+
+
+@override_settings(**SETTINGS)
+class PeopleChatsTest(TestCase):
+    def person(self, name):
+        tenant = _tenant(f"people_{name}")
+        _profile(tenant, name)
+        return tenant
+
+    def get(self, tenant, query=""):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(tenant.user).access_token}")
+        return client.get(f"/api/v1/friends/threads/{query}")
+
+    def people_from(self, response):
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertIsInstance(body, dict)
+        self.assertIn("people", body)
+        return body["people"]
+
+    def people(self, tenant):
+        return self.people_from(self.get(tenant, "?people=1"))
+
+    def direct(self, a, b):
+        edge = _accepted(a, b)
+        thread = services.open_thread(a, str(edge.id))
+        return edge, thread
+
+    def circle(self, owner, member=None, *, name="Circle", hue=210):
+        circle = circles.create_circle(owner, owner.user, name=name, hue=hue)
+        if member is not None:
+            circles.join_circle(member, member.user, circle.invite_code)
+        thread = FriendThread.objects.get(circle=circle, kind=FriendThread.Kind.CIRCLE)
+        return circle, thread
+
+    def add_member(self, goal, person, **fields):
+        values = dict(shared_goal=goal, tenant=person, user=person.user, role="member", status="active")
+        values.update(fields)
+        return SharedGoalMembership.objects.create(**values)
+
+    def project(self, owner, *members, title="Garden"):
+        goal = SharedGoal.objects.create(title=title, created_by=owner)
+        SharedGoalMembership.objects.create(
+            shared_goal=goal, tenant=owner, user=owner.user, role="owner", status="active"
+        )
+        for person in members:
+            self.add_member(goal, person)
+        return goal
+
+    def test_the_answer_has_exactly_these_keys(self):
+        me = self.person("keysme")
+        friend = self.person("keysfriend")
+        edge, direct = self.direct(me, friend)
+        _send(direct, friend, "keys-direct", "hello direct")
+        circle, circle_thread = self.circle(me, friend, name="Keys Circle", hue=77)
+        _send(circle_thread, me, "keys-circle", "hello circle")
+        goal = self.project(me, friend, title="Keys Project")
+        project_thread = project_services.open_project_chat(me, goal.id)
+        _send(project_thread, friend, "keys-project", "hello project")
+
+        response = self.get(me, "?people=1")
+        self.assertEqual(response.status_code, 200)
+        answer = response.json()
+        self.assertIsInstance(answer, dict)
+        self.assertEqual(set(answer), {"people"})
+        people = answer["people"]
+        self.assertEqual(len(people), 3)
+        for row in people:
+            self.assertEqual(set(row), PEOPLE_CHAT_FIELDS)
+
+        rows = {row["kind"]: row for row in people}
+        expected = {
+            "direct": {
+                "kind": "direct",
+                "title": "Keysfriend",
+                "mission_id": None,
+                "circle_id": None,
+                "friendship_id": str(edge.id),
+                "last_author": "Keysfriend",
+                "last_mine": False,
+            },
+            "circle": {
+                "kind": "circle",
+                "title": "Keys Circle",
+                "mission_id": None,
+                "circle_id": str(circle.id),
+                "friendship_id": None,
+                "last_author": "Keysme",
+                "last_mine": True,
+            },
+            "project": {
+                "kind": "project",
+                "title": "Keys Project",
+                "mission_id": str(goal.id),
+                "circle_id": None,
+                "friendship_id": None,
+                "last_author": "Keysfriend",
+                "last_mine": False,
+            },
+        }
+        for kind, values in expected.items():
+            for field, value in values.items():
+                self.assertEqual(rows[kind][field], value, f"{kind}.{field}")
+
+    def test_the_old_list_is_untouched_by_the_new_one(self):
+        me = self.person("oldme")
+        friend = self.person("oldfriend")
+        _edge, direct = self.direct(me, friend)
+        _send(direct, friend, "old-1", "hello")
+        goal = self.project(me, title="Old Project")
+        project_thread = project_services.open_project_chat(me, goal.id)
+
+        for query in ("", "?people=0", "?people=true"):
+            with self.subTest(query=query):
+                response = self.get(me, query)
+                self.assertEqual(response.status_code, 200)
+                rows = response.json()
+                self.assertIsInstance(rows, list)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(set(rows[0]), OLD_CHAT_FIELDS)
+                self.assertNotIn("mission_id", rows[0])
+                self.assertNotIn(str(project_thread.id), {row["thread_id"] for row in rows})
+
+    def test_an_unopened_project_chat_is_listed_and_the_read_writes_nothing(self):
+        me = self.person("unopenedme")
+        goal = self.project(me, title="Unopened Project")
+        threads_before = FriendThread.objects.count()
+        memberships_before = FriendThreadMembership.objects.count()
+
+        people = self.people(me)
+
+        self.assertEqual(FriendThread.objects.count(), threads_before)
+        self.assertEqual(FriendThreadMembership.objects.count(), memberships_before)
+        row = next(row for row in people if row["mission_id"] == str(goal.id))
+        self.assertEqual(row["kind"], "project")
+        self.assertIsNone(row["thread_id"])
+        self.assertEqual(row["last_message"], "")
+        self.assertIsNone(row["last_author"])
+        self.assertIs(row["last_mine"], False)
+        self.assertIsNone(row["last_message_at"])
+        self.assertEqual(row["unread"], 0)
+        self.assertIs(row["muted"], False)
+        self.assertIs(row["archived"], False)
+
+    def test_invited_left_and_removed_people_do_not_see_the_project(self):
+        owner = self.person("invowner")
+        invited = self.person("invited")
+        leaver = self.person("leaver")
+        removed = self.person("removed")
+        goal = self.project(owner, title="Membership Project")
+        self.add_member(goal, invited, status="invited", invited_by=owner)
+        self.add_member(goal, leaver)
+        removed_membership = self.add_member(goal, removed)
+        thread = project_services.open_project_chat(owner, goal.id)
+        _send(thread, owner, "member-1", "hello")
+
+        services.leave_mission(leaver, goal.id)
+        goal.refresh_from_db()
+        project_services.change_member(owner, owner.user, goal.id, removed_membership.id, {"version": goal.version})
+
+        for person in (invited, leaver, removed):
+            with self.subTest(person=person.user.username):
+                self.assertEqual(self.people(person), [])
+
+    def test_deleted_project_and_switched_off_chat_are_not_listed(self):
+        me = self.person("deletedme")
+        deleted = self.project(me, title="Deleted Project")
+        project_services.delete_project(me, deleted.id)
+        switched_off = self.project(me, title="Switched Off Project")
+        self.assertIsNotNone(switched_off.id)
+
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""):
+            self.assertEqual(self.people(me), [])
+
+    def test_blocking_removes_the_direct_chat_and_keeps_the_circle_and_project(self):
+        me = self.person("blockme")
+        blocked = self.person("blocked")
+        edge, direct = self.direct(me, blocked)
+        _send(direct, blocked, "block-direct", "direct old")
+        _circle, circle_thread = self.circle(me, blocked, name="Block Circle", hue=55)
+        _send(circle_thread, me, "block-circle-normal", "normal circle")
+        _send(circle_thread, blocked, "block-circle-newest", "BLOCKED_CIRCLE_NEWEST")
+        goal = self.project(me, blocked, title="Block Project")
+        project_thread = project_services.open_project_chat(me, goal.id)
+        _send(project_thread, me, "block-project-normal", "normal project")
+        _send(project_thread, blocked, "block-project-newest", "BLOCKED_PROJECT_NEWEST")
+
+        services.respond_to_wave(me, edge.id, "block")
+
+        me_people = self.people(me)
+        by_kind = {row["kind"]: row for row in me_people}
+        self.assertNotIn("direct", by_kind)
+        self.assertEqual(by_kind["circle"]["title"], "Block Circle")
+        self.assertEqual(by_kind["project"]["title"], "Block Project")
+        self.assertEqual(by_kind["circle"]["last_message"], "normal circle")
+        self.assertEqual(by_kind["circle"]["last_author"], "Blockme")
+        self.assertIs(by_kind["circle"]["last_mine"], True)
+        self.assertEqual(by_kind["circle"]["unread"], 0)
+        self.assertEqual(by_kind["project"]["last_message"], "normal project")
+        self.assertEqual(by_kind["project"]["last_author"], "Blockme")
+        self.assertIs(by_kind["project"]["last_mine"], True)
+        self.assertEqual(by_kind["project"]["unread"], 0)
+        self.assertNotIn("BLOCKED_CIRCLE_NEWEST", str(me_people))
+        self.assertNotIn("BLOCKED_PROJECT_NEWEST", str(me_people))
+
+        for viewer in (me, blocked):
+            with self.subTest(viewer=viewer.user.username):
+                kinds = {row["kind"] for row in self.people(viewer)}
+                self.assertNotIn("direct", kinds)
+                self.assertIn("circle", kinds)
+                self.assertIn("project", kinds)
+
+    def test_unfriending_removes_the_direct_chat(self):
+        me = self.person("unfriendme")
+        friend = self.person("unfriendfriend")
+        edge, direct = self.direct(me, friend)
+        _send(direct, friend, "unfriend-1", "hello")
+
+        services.unfriend(me, edge.id)
+
+        for viewer in (me, friend):
+            with self.subTest(viewer=viewer.user.username):
+                self.assertEqual(self.people(viewer), [])
+
+    def test_muted_project_or_muted_chat_reads_as_muted(self):
+        me = self.person("muteme")
+        other = self.person("muteother")
+        goal = self.project(me, other, title="Mute Project")
+        thread = project_services.open_project_chat(me, goal.id)
+
+        def muted():
+            row = next(row for row in self.people(me) if row["mission_id"] == str(goal.id))
+            return row["muted"]
+
+        project_services.set_muted(me, goal.id, True)
+        self.assertIs(muted(), True)
+        project_services.set_muted(me, goal.id, False)
+        self.assertIs(muted(), False)
+        services.patch_thread_membership(me, str(thread.id), muted=True)
+        self.assertIs(muted(), True)
+        services.patch_thread_membership(me, str(thread.id), muted=False)
+        self.assertIs(muted(), False)
+
+    def test_an_archived_project_stays_listed_and_says_so(self):
+        me = self.person("archiveme")
+        other = self.person("archiveother")
+        goal = self.project(me, other, title="Archived Project")
+
+        project_services.set_archived(me, goal.id, True)
+
+        my_row = next(row for row in self.people(me) if row["mission_id"] == str(goal.id))
+        self.assertIs(my_row["archived"], True)
+        other_row = next(row for row in self.people(other) if row["mission_id"] == str(goal.id))
+        self.assertIs(other_row["archived"], False)
+
+    def test_newest_first_with_empty_chats_by_creation(self):
+        me = self.person("orderme")
+        first = self.person("orderfirst")
+        second = self.person("ordersecond")
+        third = self.person("orderthird")
+        base = timezone.now() - timedelta(days=1)
+        _edge_a, thread_a = self.direct(me, first)
+        message_a = _send(thread_a, first, "order-a", "a")
+        _edge_b, thread_b = self.direct(me, second)
+        message_b = _send(thread_b, second, "order-b", "b")
+        _edge_c, thread_c = self.direct(me, third)
+        goal = self.project(me, title="Order Project")
+
+        FriendThread.objects.filter(pk=thread_a.pk).update(created_at=base)
+        FriendThread.objects.filter(pk=thread_b.pk).update(created_at=base)
+        FriendThread.objects.filter(pk=thread_c.pk).update(created_at=base + timedelta(hours=3))
+        FriendMessage.objects.filter(pk=message_a.pk).update(created_at=base + timedelta(hours=1))
+        FriendMessage.objects.filter(pk=message_b.pk).update(created_at=base + timedelta(hours=4))
+        SharedGoal.objects.filter(pk=goal.pk).update(created_at=base + timedelta(hours=2))
+
+        titles = [row["title"] for row in self.people(me)]
+        self.assertEqual(titles, ["Ordersecond", "Orderthird", "Order Project", "Orderfirst"])
+
+    def test_people_list_queries_do_not_grow_with_chats(self):
+        me = self.person("countme")
+        friends = [self.person(f"countfriend{index}") for index in range(3)]
+
+        def add_chat(index):
+            _edge, direct = self.direct(me, friends[index])
+            _send(direct, friends[index], f"count-direct-{index}", f"direct {index}")
+            _circle, circle_thread = self.circle(me, name=f"Count Circle {index}", hue=index)
+            _send(circle_thread, me, f"count-circle-{index}", f"circle {index}")
+            goal = self.project(me, title=f"Count Project {index}")
+            project_thread = project_services.open_project_chat(me, goal.id)
+            _send(project_thread, me, f"count-project-{index}", f"project {index}")
+
+        add_chat(0)
+        with CaptureQueriesContext(connection) as small:
+            small_response = self.get(me, "?people=1")
+        self.assertEqual(len(self.people_from(small_response)), 3)
+
+        add_chat(1)
+        add_chat(2)
+        with CaptureQueriesContext(connection) as large:
+            large_response = self.get(me, "?people=1")
+        self.assertEqual(len(self.people_from(large_response)), 9)
+
+        self.assertEqual(len(small), len(large))
+        self.assertEqual(len(large), 10)
