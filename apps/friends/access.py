@@ -72,6 +72,9 @@ from .public_contracts import ASSIGNMENT_FIELDS, EDGE_FIELDS, MILESTONE_COLUMNS,
 
 logger = logging.getLogger(__name__)
 
+# Allowlist: a new thread kind stays private from the assistant until added here on purpose.
+ASSISTANT_THREAD_KINDS = (FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+
 
 def _tenant_id(value):
     """Accept either a ``Tenant`` instance or a raw id and return the id."""
@@ -909,6 +912,19 @@ def _thread_other_party_id(thread, viewer_id):
     return edge.addressee_id if edge.requester_id == viewer_id else edge.requester_id
 
 
+def _assistant_chat_memberships(viewer_id):
+    """Thread memberships the assistant may read. Filter thread kinds with a
+    ``thread_id__in`` subquery, never a ``thread__kind`` join: a join makes Django
+    move all conditions of the UPDATE into a subquery, so two concurrent claims
+    can both win."""
+    return FriendThreadMembership.objects.filter(
+        tenant_id=viewer_id,
+        left_at__isnull=True,
+        agent_absorb_enabled=True,
+        thread_id__in=FriendThread.objects.filter(kind__in=ASSISTANT_THREAD_KINDS).values("id"),
+    )
+
+
 def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
     """Read-only (no cursor advance) — [{thread_id, from_handle, count}] for
     absorb-enabled threads with un-absorbed messages from the OTHER party. Feeds
@@ -916,9 +932,7 @@ def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
     viewer_id = _tenant_id(viewer_tenant)
     blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: skip blocked counterparts + self
     out: list[dict] = []
-    memberships = FriendThreadMembership.objects.filter(
-        tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
-    ).select_related("thread", "thread__friendship")
+    memberships = _assistant_chat_memberships(viewer_id).select_related("thread", "thread__friendship")
     for membership in memberships:
         count = (
             FriendMessage.objects.filter(
@@ -948,9 +962,7 @@ def absorb_pending_chat(viewer_tenant) -> list[dict]:
     viewer_id = _tenant_id(viewer_tenant)
     blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: never absorb a blocked counterpart
     result: list[dict] = []
-    memberships = FriendThreadMembership.objects.filter(
-        tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
-    ).select_related("thread", "thread__friendship")
+    memberships = _assistant_chat_memberships(viewer_id).select_related("thread", "thread__friendship")
     for membership in memberships:
         messages = list(
             FriendMessage.objects.filter(
@@ -991,13 +1003,11 @@ def claim_absorbed_chat(viewer_tenant, entry) -> list[FriendMessage]:
     )
     if not messages:
         return []
-    claimed = FriendThreadMembership.objects.filter(
-        id=entry["membership_id"],
-        tenant_id=viewer_id,
-        left_at__isnull=True,
-        agent_absorb_enabled=True,
-        last_absorbed_seq=entry["last_absorbed_seq"],
-    ).update(last_absorbed_seq=entry["messages"][-1].seq)
+    claimed = (
+        _assistant_chat_memberships(viewer_id)
+        .filter(id=entry["membership_id"], last_absorbed_seq=entry["last_absorbed_seq"])
+        .update(last_absorbed_seq=entry["messages"][-1].seq)
+    )
     return messages if claimed else []
 
 
