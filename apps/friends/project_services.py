@@ -147,6 +147,23 @@ def finish_project(tenant, user, mission_id, data, *, reopen=False):
     }
 
 
+@transaction.atomic
+def ask_to_finish(tenant, user, mission_id):
+    """Ask the owners to mark an all-done project finished. One per member per
+    project per day; it never finishes the project. The activity row is what a
+    future project chat can show."""
+    goal = access.authorize_mission(tenant, A.ASK_FINISH, {"mission_id": mission_id}).goal
+    statuses = list(access.project_steps(goal).values_list("status", flat=True))
+    if not statuses or any(status not in {"done", "skipped"} for status in statuses) or "done" not in statuses:
+        raise ValidationError("You can ask once every step is done.")
+    if access.recent_finish_asks(goal, tenant.id).exists():
+        return
+    services._append_update(goal, tenant, user, access.FINISH_ASKED)
+    from .project_notifications import notify_finish_ask
+
+    notify_finish_ask(goal, tenant)
+
+
 MAX_PROJECT_PEOPLE = 12
 
 

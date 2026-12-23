@@ -136,6 +136,7 @@ MATRIX = (
     Route("remove", "POST", M + "members/{membership_id}/remove/", OWNERS, VERSION),
     Route("cancel", "POST", M + "members/{membership_id}/cancel-invite/", OWNERS, VERSION),
     Route("finish", "POST", M + "finish/", OWNERS, VERSION),
+    Route("ask-finish", "POST", M + "ask-finish/", ("member",)),
     Route("reopen-project", "POST", M + "reopen/", OWNERS, VERSION),
     Route("delete", "POST", M + "delete/", OWNERS),
     Route("chat-open", "POST", M + "chat/", ACTIVE),
@@ -769,6 +770,10 @@ class MissionAccessMatrixTests(TestCase):
                 status="in_review" if name == "confirm" else "done",
                 completed_by=self.people["target"],
                 completed_at=NOW,
+            )
+        if name == "ask-finish":
+            db.SharedGoalStep.objects.filter(shared_goal=self.project).update(
+                status="done", completed_by=self.people["target"], completed_at=NOW
             )
         if variant.startswith("wrong-"):
             key = variant.removeprefix("wrong-")

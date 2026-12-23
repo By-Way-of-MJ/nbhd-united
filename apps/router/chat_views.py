@@ -21,6 +21,7 @@ here — pointing them at the shared main thread is a follow-up PR.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import timedelta
 
@@ -45,6 +46,7 @@ from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
 from apps.router.chat_gates import ios_paywall_refuses
 from apps.router.conversation_capture import scrub_chat_thread_title
+from apps.router.crisis_resources import crisis_help_id
 from apps.router.inbound_media import (
     MAX_APP_ATTACHMENTS_BYTES,
     MULTI_ATTACHMENT_LIMITS,
@@ -610,6 +612,9 @@ def enqueue_tenant_turn(
     ingress_origin: str = "ios",
     idempotency_prechecked: bool = False,
     tenant_fresh: bool = False,
+    region: object = None,
+    language: object = None,
+    safety_crisis: bool = False,
 ):
     """Create a PENDING ``AppChatMessage`` and enqueue a Tier-3 OpenClaw turn.
 
@@ -823,7 +828,24 @@ def enqueue_tenant_turn(
             "confirmed": redaction.confirmed,
             "reason": redaction.reason,
         },
+        # Top-level receipt for the drain's inbound moderation gate. Missing or
+        # false means "redaction not confirmed" and the checker must skip the
+        # text rather than risk sending raw values to the moderation API.
+        "redaction_confirmed": bool(redaction.confirmed),
     }
+
+    from apps.router.crisis_resources import clean_region
+
+    clean = clean_region(region)
+    if clean:
+        payload["region"] = clean
+    lang = str(language or "").strip()[:16]
+    if lang and re.fullmatch(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*", lang):
+        payload["language"] = lang
+
+    if safety_crisis:
+        payload["safety_crisis"] = True
+
     if has_image:
         # Force a singleton batch: a coalesced batch (cold-start burst) rebuilds
         # content from row.user_text, which carries no [Photo attached] marker —
@@ -1171,6 +1193,8 @@ class ChatMessageView(APIView):
             idempotency_prechecked=True,
             # request.user.tenant was loaded by auth in this request.
             tenant_fresh=True,
+            region=request.data.get("region"),
+            language=request.data.get("language"),
         )
         http = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return Response(_serialize_message(turn), status=http)
@@ -1403,6 +1427,11 @@ class ChatMessageDetailView(APIView):
         )
         payload = _serialize_message(turn)
         payload["last_write_at"] = last_write_at.isoformat() if last_write_at else None
+        # Crisis help is its own message, so a client waiting on this turn would
+        # not see it until its next feed read. This tells it to read the feed now.
+        payload["crisis_help_posted"] = AppChatMessage.objects.filter(
+            tenant=tenant, client_msg_id=crisis_help_id(client_msg_id)
+        ).exists()
         return _no_store(Response(payload))
 
 
@@ -1754,6 +1783,9 @@ class ChatProgressEventView(APIView):
         # NEITHER (preserves the empty-phase 400 for the phase-narration path).
         partial_text, partial_seq = _parse_partial(request.data)
         has_partial = partial_text is not None and partial_seq is not None
+        if has_partial and getattr(settings, "CHAT_SAFETY_ENFORCE", False):
+            # partial text has no safety check; never store it while blocking is on
+            has_partial = False
         if has_partial:
             from apps.pii.egress import redact_known_values
 
