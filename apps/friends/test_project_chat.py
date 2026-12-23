@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.db import connection
+from django.db import connection, migrations
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -730,3 +731,13 @@ class ProjectChatRlsSyncTests(_AppUserRoleMixin, _Base):
 
         row = FriendThreadMembership.objects.get(thread=thread, tenant=invited)
         self.assertEqual(row.last_read_seq, second.seq)
+
+
+class ProjectChatMigrationTests(TestCase):
+    def test_project_chat_migration_has_lock_timeout_first_and_stays_atomic(self):
+        migration = importlib.import_module("apps.friends.migrations.0027_project_chat").Migration
+        self.assertIsNot(migration.atomic, False)
+        first = migration.operations[0]
+        self.assertIsInstance(first, migrations.RunSQL)
+        self.assertEqual(first.sql, "SET LOCAL lock_timeout = '5s';")
+        self.assertEqual(first.reverse_sql, migrations.RunSQL.noop)
