@@ -56,13 +56,15 @@ def build_thread_page(viewer_tenant, thread, *, cursor, limit) -> tuple[list[dic
     profiles = {
         p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in={m.sender_tenant_id for m in messages})
     }
-    items = [
-        {
+    items = []
+    for m in messages:
+        mine = m.sender_tenant_id == viewer_id
+        item = {
             "public_id": str(m.public_id),
             "seq": m.seq,
             "text": m.text,  # raw human text — verbatim human↔human (design §4.6)
             "kind": m.kind,
-            "mine": m.sender_tenant_id == viewer_id,
+            "mine": mine,
             "author": {
                 "handle": profiles[m.sender_tenant_id].handle if m.sender_tenant_id in profiles else None,
                 "display_name": profiles[m.sender_tenant_id].display_name
@@ -73,7 +75,8 @@ def build_thread_page(viewer_tenant, thread, *, cursor, limit) -> tuple[list[dic
             },
             "created_at": m.created_at.isoformat(),
         }
-        for m in messages
-    ]
+        if mine:
+            item["client_msg_id"] = m.client_msg_id
+        items.append(item)
     next_cursor = encode_cursor(messages[-1].seq) if messages else cursor
     return items, next_cursor

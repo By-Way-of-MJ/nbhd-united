@@ -1292,20 +1292,32 @@ class ProjectChatFeedTests(_Base):
     def test_a_feed_item_says_kind(self):
         owner, other, friend = self.person("fa_owner"), self.person("fa_other"), self.person("fa_friend")
         _project, thread = self.project_thread(owner, other)
-        self.send(other, thread, "fa-1", "hello")
+        self.send(other, thread, "fa-project-other", "hello")
+        self.send(owner, thread, "fa-project-own", "mine")
         edge = _edge(owner, friend)
         direct = services.open_thread(owner, str(edge.id))
-        self.send(owner, direct, "fa-direct", "hi")
+        self.send(friend, direct, "fa-direct-other", "hi")
+        self.send(owner, direct, "fa-direct-own", "hey")
+        circle = circles.create_circle(owner, owner.user, name="Feed circle")
+        circles.join_circle(friend, friend.user, circle.invite_code)
+        circle_thread = FriendThread.objects.get(circle=circle, kind=FriendThread.Kind.CIRCLE)
+        self.send(friend, circle_thread, "fa-circle-other", "circle hi")
+        self.send(owner, circle_thread, "fa-circle-own", "circle hey")
         expected_keys = {"public_id", "seq", "text", "kind", "mine", "author", "created_at"}
 
-        for label, viewer, chat in (("project", owner, thread), ("direct", owner, direct)):
+        for label, chat in (("project", thread), ("direct", direct), ("circle", circle_thread)):
             with self.subTest(kind=label):
-                body = self.feed(viewer, chat).json()
+                body = self.feed(owner, chat).json()
                 self.assertIn("messages", body)
-                item = body["messages"][0]
-                self.assertIn("kind", item)
-                self.assertEqual(set(item), expected_keys)
-                self.assertEqual(item["kind"], "text")
+                own = next(item for item in body["messages"] if item["mine"])
+                theirs = next(item for item in body["messages"] if not item["mine"])
+                self.assertIn("kind", own)
+                self.assertEqual(set(own), expected_keys | {"client_msg_id"})
+                self.assertEqual(own["client_msg_id"], f"fa-{label}-own")
+                self.assertEqual(own["kind"], "text")
+                self.assertEqual(set(theirs), expected_keys)
+                self.assertNotIn("client_msg_id", theirs)
+                self.assertEqual(theirs["kind"], "text")
 
     def test_c_window_since_end_lists_live_ids(self):
         owner, other = self.person("fc_owner"), self.person("fc_other")
