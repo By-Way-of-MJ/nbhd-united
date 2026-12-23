@@ -400,6 +400,56 @@ class ProjectChatPushTests(_Base):
         _claimed_message, _claimed_goal, recipients = claimed
         self.assertEqual([membership.tenant_id for membership in recipients], [other.id])
 
+    def test_archived_member_gets_no_push_and_the_others_do(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("arc")
+        project_services.set_archived(target, goal.id, True)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.send(owner, thread, "arc-1", "Hello")
+        self.assertEqual(self.push.call_count, 1)
+        self.assertEqual(self.push.call_args.args[0].pk, other.user_id)
+
+    def test_unarchiving_brings_the_push_back(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("unarc")
+        project_services.set_archived(target, goal.id, True)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.send(owner, thread, "unarc-1", "While archived")
+        self.push.reset_mock()
+        project_services.set_archived(target, goal.id, False)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.send(owner, thread, "unarc-2", "Back again")
+        self.assertEqual(self.push.call_count, 2)
+        self.assertCountEqual(
+            [call.args[0].pk for call in self.push.call_args_list],
+            [target.user_id, other.user_id],
+        )
+
+    def test_unarchiving_keeps_a_muted_chat_quiet(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("unmute")
+        muted = services.patch_thread_membership(target, str(thread.id), muted=True)
+        self.assertTrue(muted["muted"])
+        project_services.set_archived(target, goal.id, True)
+        project_services.set_archived(target, goal.id, False)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.send(owner, thread, "unmute-1", "Hello")
+        self.assertEqual(self.push.call_count, 1)
+        self.assertEqual(self.push.call_args.args[0].pk, other.user_id)
+        self.assertTrue(FriendThreadMembership.objects.get(thread=thread, tenant=target).muted)
+
+    def test_archiving_does_not_write_a_mute(self):
+        owner, target, other, goal, thread, target_membership = self._members_and_chat("nomute")
+        project_services.set_archived(target, goal.id, True)
+        target_membership.refresh_from_db()
+        self.assertFalse(target_membership.muted)
+        self.assertFalse(FriendThreadMembership.objects.get(thread=thread, tenant=target).muted)
+
+    def test_archived_member_still_gets_the_message_in_the_feed(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("feedarc")
+        project_services.set_archived(target, goal.id, True)
+        with self.captureOnCommitCallbacks(execute=True):
+            _message, created = self.send(owner, thread, "feedarc-1", "Hello")
+        self.assertTrue(created)
+        self.assertIn("Hello", self.texts(target, thread))
+
 
 @override_settings(**SETTINGS)
 class ProjectChatPushRlsTests(_AppUserRoleMixin, _Base):
