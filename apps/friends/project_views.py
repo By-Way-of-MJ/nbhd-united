@@ -44,8 +44,7 @@ class ProjectView(FriendsView):
 class PlanView(ProjectView):
     def get(self, request, mission_id):
         tenant = self.get_tenant(request)
-        plan = projects.get_plan(tenant, mission_id)
-        chat = projects.plan_chat(tenant, mission_id)
+        plan, chat = projects.get_plan_and_chat(tenant, mission_id)
         # Keep chat out of get_plan: the assistant also reads that plan.
         if chat is not None:
             plan["chat"] = chat
@@ -99,6 +98,15 @@ class ProjectLifecycleView(ProjectView):
                 self.get_tenant(request), request.user, mission_id, self.data(request), reopen=action == "reopen"
             )
         )
+
+
+class AskFinishView(ProjectView):
+    """POST: an active member asks the owners to mark an all-done project finished."""
+
+    def post(self, request, mission_id):
+        self.data(request)
+        projects.ask_to_finish(self.get_tenant(request), request.user, mission_id)
+        return Response({"mission_id": str(mission_id), "finish_asked": True})
 
 
 class ProjectDeleteView(ProjectView):

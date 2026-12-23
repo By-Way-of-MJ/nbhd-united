@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import importlib
 from unittest.mock import patch
 from uuid import uuid4
 
-from django.db import connection
+from django.core.cache import cache
+from django.db import connection, migrations
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
+from django.urls import URLPattern
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from apps.tenants.models import User
+from apps.tenants.pat_models import PersonalAccessToken, generate_pat
 
 from . import access, circles, project_services, services
 from . import project_services as projects
@@ -445,12 +449,59 @@ class ProjectChatPlanTests(_Base):
         plan = invited_client.get(f"/api/v1/friends/missions/{project.id}/plan/")
         self.assertEqual(plan.status_code, 404)
 
+    def test_plan_omits_chat_for_one_active_member_without_messages(self):
+        owner = self.person("alone_owner")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertNotIn("chat", body)
+
+    def test_plan_omits_chat_for_one_active_member_and_invited_person(self):
+        owner, invited = self.person("solo_owner"), self.person("solo_invited")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, invited, status="invited", invited_by=owner)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertNotIn("chat", body)
+
+    def test_plan_includes_chat_for_two_active_members(self):
+        owner, other = self.person("pair_owner"), self.person("pair_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertIn("chat", body)
+
+    def test_plan_keeps_chat_after_other_member_leaves_with_message_history(self):
+        owner, other = self.person("hist_owner"), self.person("hist_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        thread = projects.open_project_chat(owner, project.id)
+        self.send(owner, thread, "hist-1", "hello")
+        services.leave_mission(other, project.id)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertEqual(body["chat"]["thread_id"], str(thread.id))
+
+    def test_plan_keeps_chat_for_deleted_message_history(self):
+        owner, other = self.person("del_owner"), self.person("del_other")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        thread = projects.open_project_chat(owner, project.id)
+        message, _ = self.send(owner, thread, "del-1", "hello")
+        FriendMessage.objects.filter(pk=message.pk).update(deleted_at=timezone.now())
+        services.leave_mission(other, project.id)
+        body = _http(owner).get(f"/api/v1/friends/missions/{project.id}/plan/").json()
+        self.assertEqual(body["chat"]["thread_id"], str(thread.id))
+
     def test_plan_omits_chat_when_switch_empty(self):
-        owner, invited = self.person("off_owner"), self.person("off_invited")
+        owner, invited, active = self.person("off_owner"), self.person("off_invited"), self.person("off_active")
         _edge(owner, invited)
         project = project_of(owner)
         member(project, owner, role="owner")
         member(project, invited, status="invited", invited_by=owner)
+        member(project, active)
         owner_client = _http(owner)
         plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
 
@@ -478,6 +529,40 @@ class ProjectChatPlanTests(_Base):
         member(project, owner, role="owner")
         plan = project_services.get_plan(owner, project.id)
         self.assertNotIn("chat", plan)
+
+    def test_plan_chat_queries_add_nothing_while_switched_off(self):
+        owner, other = self.person("queries_owner"), self.person("queries_member")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        client = _http(owner)
+        plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
+
+        with CaptureQueriesContext(connection) as setup_queries:
+            setup = client.options(plan_url)
+        self.assertEqual(setup.status_code, 200)
+        with CaptureQueriesContext(connection) as service_queries:
+            project_services.get_plan(owner, project.id)
+
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""), CaptureQueriesContext(connection) as off_queries:
+            off = client.get(plan_url)
+        self.assertEqual(off.status_code, 200)
+        self.assertNotIn("chat", off.json())
+
+        expected = setup_queries.captured_queries + service_queries.captured_queries
+        self.assertEqual(len(off_queries.captured_queries), len(expected))
+        for table in ("friend_threads", "friend_thread_memberships", "shared_goal_memberships", "tenants_tenant"):
+            with self.subTest(table=table):
+                self.assertEqual(
+                    sum(f'"{table}"' in query["sql"] for query in off_queries.captured_queries),
+                    sum(f'"{table}"' in query["sql"] for query in expected),
+                )
+
+        with CaptureQueriesContext(connection) as on_queries:
+            on = client.get(plan_url)
+        self.assertEqual(on.status_code, 200)
+        self.assertIn("chat", on.json())
+        self.assertEqual(len(on_queries.captured_queries), 14)
 
     def test_join_while_switch_empty_reads_existing_messages(self):
         owner, joiner = self.person("f_owner"), self.person("f_joiner")
@@ -906,7 +991,7 @@ class ProjectChatModerationTests(_Base):
         self.assertEqual(self.texts(friend, thread), [])
         self.assertEqual(ContentReport.objects.filter(reporter_tenant=friend).count(), 2)
 
-    def test_circle_report_former_member_allowed_stranger_refused(self):
+    def test_circle_report_former_member_allowed_only_without_database_row_rule_stranger_refused(self):
         owner, former, stranger = self.person("k_owner"), self.person("k_former"), self.person("k_stranger")
         _edge(owner, former)
         circle = circles.create_circle(owner, owner.user, name="Garden circle")
@@ -915,7 +1000,7 @@ class ProjectChatModerationTests(_Base):
         message, _ = self.send(owner, thread, "k-1", "Circle text")
         circles.leave_circle(former, circle.id)
 
-        # This proves the app check only; the database rule for people who left is stricter.
+        # This proves the app check only; it holds only without the database row rule for people who left.
         stranger_response = self.report(_http(stranger), message.public_id)
         self.assertEqual(stranger_response.status_code, 404)
         self.assertEqual(ContentReport.objects.filter(friend_message=message).count(), 0)
@@ -966,6 +1051,232 @@ class ProjectChatModerationTests(_Base):
 
 
 @override_settings(**SETTINGS)
+class ProjectChatTokenAuthTests(_Base):
+    ROUTE_TABLE = {
+        "friends-threads": {"thread_scoped": False, "methods": ("GET", "POST")},
+        "friends-thread-messages": {"thread_scoped": True, "methods": ("GET", "POST")},
+        "friends-thread-message": {"thread_scoped": True, "methods": ("DELETE",)},
+        "friends-thread-read": {"thread_scoped": True, "methods": ("POST",)},
+        "friends-thread-membership": {"thread_scoped": True, "methods": ("PATCH",)},
+        "friends-report": {"thread_scoped": True, "methods": ("POST",)},
+    }
+
+    def pat_client(self, tenant):
+        raw, prefix, hashed = generate_pat()
+        PersonalAccessToken.objects.create(
+            user=tenant.user,
+            name="chat test token",
+            token_prefix=prefix,
+            token_hash=hashed,
+        )
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw}")
+        return client
+
+    def project_thread(self, owner, other):
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        thread = projects.open_project_chat(owner, project.id)
+        return project, thread
+
+    def direct_thread(self, owner, edge):
+        return services.open_thread(owner, str(edge.id))
+
+    def circle_thread(self, owner, member_tenant):
+        _edge(owner, member_tenant)
+        circle = circles.create_circle(owner, owner.user, name="Token circle")
+        circles.join_circle(member_tenant, member_tenant.user, circle.invite_code)
+        return FriendThread.objects.get(circle=circle, kind=FriendThread.Kind.CIRCLE)
+
+    def test_route_table_covers_every_thread_and_report_route(self):
+        from . import urls as friends_urls
+
+        found = {
+            pattern.name
+            for pattern in friends_urls.urlpatterns
+            if isinstance(pattern, URLPattern)
+            and (str(pattern.pattern).startswith("threads/") or str(pattern.pattern) == "report/")
+        }
+        self.assertEqual(
+            found - set(self.ROUTE_TABLE),
+            set(),
+            f"Add these routes to ROUTE_TABLE: {sorted(found - set(self.ROUTE_TABLE))}",
+        )
+        self.assertEqual(found, set(self.ROUTE_TABLE))
+
+    def test_pat_is_refused_on_every_project_thread_route_and_report(self):
+        owner, other = self.person("pat_proj_owner"), self.person("pat_proj_other")
+        _project, thread = self.project_thread(owner, other)
+        message, _ = self.send(other, thread, "pat-project-base", "Project text")
+        client = self.pat_client(owner)
+        message_url = f"/api/v1/friends/threads/{thread.id}/messages/{message.public_id}/"
+        report_payload = {
+            "target_kind": "friend_message",
+            "target_id": str(message.public_id),
+            "reason": "spam",
+        }
+        calls = (
+            ("get", f"/api/v1/friends/threads/{thread.id}/messages/", None),
+            (
+                "post",
+                f"/api/v1/friends/threads/{thread.id}/messages/",
+                {"client_msg_id": "pat-project-send", "text": "nope"},
+            ),
+            ("delete", message_url, None),
+            ("post", f"/api/v1/friends/threads/{thread.id}/read/", {}),
+            ("patch", f"/api/v1/friends/threads/{thread.id}/membership/", {"muted": True}),
+            ("post", "/api/v1/friends/report/", report_payload),
+        )
+        models = (FriendThread, FriendThreadMembership, FriendMessage, ContentReport)
+        before = _rows(*models)
+
+        for method, url, payload in calls:
+            with self.subTest(method=method, url=url):
+                fake_url = url.replace(str(thread.id), str(uuid4())).replace(str(message.public_id), str(uuid4()))
+                fake_payload = payload
+                if url == "/api/v1/friends/report/":
+                    fake_payload = {**payload, "target_id": str(uuid4())}
+                if method == "get":
+                    real = client.get(url)
+                    fake = client.get(fake_url)
+                else:
+                    real = getattr(client, method)(url, payload, format="json")
+                    fake = getattr(client, method)(fake_url, fake_payload, format="json")
+                self.assertEqual(real.status_code, 404)
+                self.assertEqual(fake.status_code, 404)
+                self.assertEqual(real.json(), fake.json())
+
+        self.assertEqual(_rows(*models), before)
+        row = FriendMessage.objects.get(pk=message.pk)
+        self.assertIsNone(row.deleted_at)
+        self.assertEqual(row.text, "Project text")
+        self.assertEqual(self.texts(owner, thread), ["Project text"])
+        allowed = _http(owner).get(f"/api/v1/friends/threads/{thread.id}/messages/")
+        self.assertEqual(allowed.status_code, 200)
+
+    def test_pat_still_works_on_direct_and_circle_thread_routes(self):
+        owner = self.person("pat_kind_owner")
+        friend = self.person("pat_kind_friend")
+        member_tenant = self.person("pat_kind_member")
+        edge = _edge(owner, friend)
+        cases = (
+            ("direct", self.direct_thread(owner, edge), friend),
+            ("circle", self.circle_thread(owner, member_tenant), member_tenant),
+        )
+        client = self.pat_client(owner)
+
+        for label, thread, sender in cases:
+            with self.subTest(kind=label):
+                message, _ = self.send(sender, thread, f"pat-{label}-base", "Before")
+                base = f"/api/v1/friends/threads/{thread.id}"
+                got = client.get(f"{base}/messages/")
+                self.assertEqual(got.status_code, 200)
+                self.assertIn(str(message.public_id), [item["public_id"] for item in got.json()["messages"]])
+
+                sent = client.post(
+                    f"{base}/messages/",
+                    {"client_msg_id": f"pat-{label}-send", "text": "Token send"},
+                    format="json",
+                )
+                self.assertEqual(sent.status_code, 201)
+                self.assertEqual(
+                    client.post(f"{base}/read/", {}, format="json").status_code,
+                    200,
+                )
+                self.assertEqual(
+                    client.patch(f"{base}/membership/", {"muted": True}, format="json").status_code,
+                    200,
+                )
+                deleted = client.delete(f"{base}/messages/{message.public_id}/")
+                self.assertEqual(deleted.status_code, 404)
+                self.assertEqual(deleted.json(), {"detail": "No such message."})
+                reported = client.post(
+                    "/api/v1/friends/report/",
+                    {
+                        "target_kind": "friend_message",
+                        "target_id": str(message.public_id),
+                        "reason": "spam",
+                    },
+                    format="json",
+                )
+                self.assertEqual(reported.status_code, 200)
+                self.assertTrue(reported.json()["hidden"])
+
+        threads = client.get("/api/v1/friends/threads/")
+        self.assertEqual(threads.status_code, 200)
+        opened = client.post("/api/v1/friends/threads/", {"friendship_id": str(edge.id)}, format="json")
+        self.assertEqual(opened.status_code, 200)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatThrottleTests(_Base):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def project_thread(self, owner, other):
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        return projects.open_project_chat(owner, project.id)
+
+    def direct_thread(self, owner, friend):
+        edge = _edge(owner, friend)
+        return services.open_thread(owner, str(edge.id))
+
+    def send_http(self, client, thread, client_msg_id, text="hello"):
+        return client.post(
+            f"/api/v1/friends/threads/{thread.id}/messages/",
+            {"client_msg_id": client_msg_id, "text": text},
+            format="json",
+        )
+
+    def test_project_throttle_declares_rate_and_scope(self):
+        from .throttling import ProjectMessageSendHourThrottle
+
+        self.assertEqual(ProjectMessageSendHourThrottle.scope, "friend_project_message_hour")
+        self.assertEqual(ProjectMessageSendHourThrottle.rate, "300/hour")
+
+    def test_project_limit_is_separate_from_direct_and_direct_stops_at_60(self):
+        owner, member_tenant, friend = (
+            self.person("thr_owner"),
+            self.person("thr_member"),
+            self.person("thr_friend"),
+        )
+        project_thread = self.project_thread(owner, member_tenant)
+        direct_thread = self.direct_thread(owner, friend)
+        client = _http(owner)
+
+        for index in range(60):
+            response = self.send_http(client, project_thread, f"thr-project-{index}")
+            self.assertEqual(response.status_code, 201, f"project send {index + 1} should be allowed")
+
+        first_direct = self.send_http(client, direct_thread, "thr-direct-0")
+        self.assertEqual(first_direct.status_code, 201)
+        for index in range(1, 60):
+            response = self.send_http(client, direct_thread, f"thr-direct-{index}")
+            self.assertEqual(response.status_code, 201, f"direct send {index + 1} should be allowed")
+        refused = self.send_http(client, direct_thread, "thr-direct-60")
+        self.assertEqual(refused.status_code, 429)
+        self.assertGreater(int(refused["Retry-After"]), 0)
+
+    def test_project_stops_at_its_own_limit_with_retry_after(self):
+        from .throttling import ProjectMessageSendHourThrottle
+
+        owner, other = self.person("thr_proj_owner"), self.person("thr_proj_other")
+        thread = self.project_thread(owner, other)
+        client = _http(owner)
+        with patch.object(ProjectMessageSendHourThrottle, "rate", "3/hour"):
+            for index in range(3):
+                response = self.send_http(client, thread, f"thr-proj-cap-{index}")
+                self.assertEqual(response.status_code, 201)
+            refused = self.send_http(client, thread, "thr-proj-cap-3")
+            self.assertEqual(refused.status_code, 429)
+            self.assertGreater(int(refused["Retry-After"]), 0)
+
+
+@override_settings(**SETTINGS)
 class ProjectChatFeedTests(_Base):
     def project_thread(self, owner, *people, title="Garden"):
         project = project_of(owner, title)
@@ -981,20 +1292,32 @@ class ProjectChatFeedTests(_Base):
     def test_a_feed_item_says_kind(self):
         owner, other, friend = self.person("fa_owner"), self.person("fa_other"), self.person("fa_friend")
         _project, thread = self.project_thread(owner, other)
-        self.send(other, thread, "fa-1", "hello")
+        self.send(other, thread, "fa-project-other", "hello")
+        self.send(owner, thread, "fa-project-own", "mine")
         edge = _edge(owner, friend)
         direct = services.open_thread(owner, str(edge.id))
-        self.send(owner, direct, "fa-direct", "hi")
+        self.send(friend, direct, "fa-direct-other", "hi")
+        self.send(owner, direct, "fa-direct-own", "hey")
+        circle = circles.create_circle(owner, owner.user, name="Feed circle")
+        circles.join_circle(friend, friend.user, circle.invite_code)
+        circle_thread = FriendThread.objects.get(circle=circle, kind=FriendThread.Kind.CIRCLE)
+        self.send(friend, circle_thread, "fa-circle-other", "circle hi")
+        self.send(owner, circle_thread, "fa-circle-own", "circle hey")
         expected_keys = {"public_id", "seq", "text", "kind", "mine", "author", "created_at"}
 
-        for label, viewer, chat in (("project", owner, thread), ("direct", owner, direct)):
+        for label, chat in (("project", thread), ("direct", direct), ("circle", circle_thread)):
             with self.subTest(kind=label):
-                body = self.feed(viewer, chat).json()
+                body = self.feed(owner, chat).json()
                 self.assertIn("messages", body)
-                item = body["messages"][0]
-                self.assertIn("kind", item)
-                self.assertEqual(set(item), expected_keys)
-                self.assertEqual(item["kind"], "text")
+                own = next(item for item in body["messages"] if item["mine"])
+                theirs = next(item for item in body["messages"] if not item["mine"])
+                self.assertIn("kind", own)
+                self.assertEqual(set(own), expected_keys | {"client_msg_id"})
+                self.assertEqual(own["client_msg_id"], f"fa-{label}-own")
+                self.assertEqual(own["kind"], "text")
+                self.assertEqual(set(theirs), expected_keys)
+                self.assertNotIn("client_msg_id", theirs)
+                self.assertEqual(theirs["kind"], "text")
 
     def test_c_window_since_end_lists_live_ids(self):
         owner, other = self.person("fc_owner"), self.person("fc_other")
@@ -1144,3 +1467,13 @@ class ProjectChatFeedTests(_Base):
             format="json",
         )
         self.assertEqual(direct_response.status_code, 201)
+
+
+class ProjectChatMigrationTests(TestCase):
+    def test_project_chat_migration_has_lock_timeout_first_and_stays_atomic(self):
+        migration = importlib.import_module("apps.friends.migrations.0027_project_chat").Migration
+        self.assertIsNot(migration.atomic, False)
+        first = migration.operations[0]
+        self.assertIsInstance(first, migrations.RunSQL)
+        self.assertEqual(first.sql, "SET LOCAL lock_timeout = '5s';")
+        self.assertEqual(first.reverse_sql, migrations.RunSQL.noop)

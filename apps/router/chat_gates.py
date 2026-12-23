@@ -17,11 +17,11 @@ from apps.billing.entitlement import lapsed_unpaid
 logger = logging.getLogger(__name__)
 
 
-def _tenant_allowed(tenant, setting: str) -> bool:
+def _tenant_id_allowed(tenant_id, setting: str) -> bool:
     raw = str(getattr(settings, setting, "") or "")
     tokens = {part.strip() for part in raw.split(",") if part.strip()}
     try:
-        tenant_id = UUID(str(tenant.id)) if tenant is not None else None
+        tenant_id = UUID(str(tenant_id)) if tenant_id is not None else None
     except (AttributeError, ValueError):
         return False
     if tenant_id is None:
@@ -35,6 +35,14 @@ def _tenant_allowed(tenant, setting: str) -> bool:
         except ValueError:
             continue
     return tenant_id in allowed
+
+
+def _tenant_allowed(tenant, setting: str) -> bool:
+    try:
+        tenant_id = tenant.id if tenant is not None else None
+    except (AttributeError, ValueError):
+        return False
+    return _tenant_id_allowed(tenant_id, setting)
 
 
 def chat_shape_enabled(tenant) -> bool:
