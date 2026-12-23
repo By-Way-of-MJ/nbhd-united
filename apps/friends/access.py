@@ -785,6 +785,38 @@ def assert_participant(viewer_tenant, thread_id, action=A.CHAT) -> FriendThread:
     return thread
 
 
+def live_thread_kind(tenant, thread_id):
+    """Kind of a thread the caller is a live member of, else None."""
+    try:
+        return (
+            FriendThreadMembership.objects.filter(
+                thread_id=thread_id,
+                tenant_id=_tenant_id(tenant),
+                left_at__isnull=True,
+            )
+            .values_list("thread__kind", flat=True)
+            .first()
+        )
+    except (ValueError, ValidationError):
+        return None
+
+
+def live_message_thread_kind(tenant, public_id):
+    """Kind of the thread holding a message the caller is a live member of, else None."""
+    try:
+        return (
+            FriendThreadMembership.objects.filter(
+                tenant_id=_tenant_id(tenant),
+                left_at__isnull=True,
+                thread__messages__public_id=public_id,
+            )
+            .values_list("thread__kind", flat=True)
+            .first()
+        )
+    except (ValueError, ValidationError):
+        return None
+
+
 def project_chat_has_messages(goal):
     """Whether the project thread has any message row, including deleted ones."""
     return FriendMessage.objects.filter(thread__shared_goal=goal).exists()

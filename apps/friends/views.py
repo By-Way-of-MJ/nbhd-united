@@ -16,10 +16,12 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.tenants.authentication import JWTAuthenticationWithRLS
 from apps.tenants.rls import RLSRequestTransactionMixin
 
 from . import access, circles, services
 from .mission_actions import MissionAction as A
+from .models import FriendThread
 from .serializers import InviteCreateSerializer, NeighborProfileSerializer, WaveCreateSerializer
 from .throttling import AdoptDayThrottle, MessageSendHourThrottle, WaveSendDayThrottle
 
@@ -36,6 +38,21 @@ class FriendsView(RLSRequestTransactionMixin, APIView):
         if not tenant.neighborhood_enabled:
             raise PermissionDenied("The Neighborhood is not enabled for this account.")
         return tenant
+
+    def is_app_login(self, request) -> bool:
+        return isinstance(request.successful_authenticator, JWTAuthenticationWithRLS)
+
+    def refuse_non_app_on_project_thread(self, request, *, thread_id=None, message_id=None):
+        if self.is_app_login(request):
+            return
+        tenant = getattr(getattr(request, "user", None), "tenant", None)
+        if tenant is None:
+            return
+        if message_id is not None:
+            if access.live_message_thread_kind(tenant, message_id) == FriendThread.Kind.PROJECT:
+                raise NotFound("No such message.")
+        elif thread_id is not None and access.live_thread_kind(tenant, thread_id) == FriendThread.Kind.PROJECT:
+            raise NotFound("No such thread.")
 
 
 class NeighborhoodView(FriendsView):
@@ -431,6 +448,7 @@ class ThreadMessagesView(FriendsView):
 
     def get(self, request, thread_id):
         tenant = self.get_tenant(request)
+        self.refuse_non_app_on_project_thread(request, thread_id=thread_id)
         return Response(
             services.get_thread_messages(
                 tenant,
@@ -443,6 +461,7 @@ class ThreadMessagesView(FriendsView):
 
     def post(self, request, thread_id):
         tenant = self.get_tenant(request)
+        self.refuse_non_app_on_project_thread(request, thread_id=thread_id)
         message, created = services.send_friend_message(
             tenant, request.user, thread_id, request.data.get("client_msg_id", ""), request.data.get("text", "")
         )
@@ -457,6 +476,7 @@ class ThreadMessageView(FriendsView):
 
     def delete(self, request, thread_id, public_id):
         tenant = self.get_tenant(request)
+        self.refuse_non_app_on_project_thread(request, thread_id=thread_id)
         services.delete_friend_message(tenant, thread_id, public_id)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -466,6 +486,7 @@ class ThreadReadView(FriendsView):
 
     def post(self, request, thread_id):
         tenant = self.get_tenant(request)
+        self.refuse_non_app_on_project_thread(request, thread_id=thread_id)
         return Response(services.mark_thread_read(tenant, thread_id))
 
 
@@ -474,6 +495,7 @@ class ThreadMembershipView(FriendsView):
 
     def patch(self, request, thread_id):
         tenant = self.get_tenant(request)
+        self.refuse_non_app_on_project_thread(request, thread_id=thread_id)
         return Response(
             services.patch_thread_membership(
                 tenant,
@@ -731,11 +753,14 @@ class ReportView(FriendsView):
 
     def post(self, request):
         tenant = self.get_tenant(request)
+        target_kind = request.data.get("target_kind", "")
+        if target_kind == "friend_message":
+            self.refuse_non_app_on_project_thread(request, message_id=request.data.get("target_id", ""))
         return Response(
             circles.report_content(
                 tenant,
                 request.user,
-                target_kind=request.data.get("target_kind", ""),
+                target_kind=target_kind,
                 target_id=request.data.get("target_id", ""),
                 reason=request.data.get("reason", ""),
                 detail=request.data.get("detail", ""),
