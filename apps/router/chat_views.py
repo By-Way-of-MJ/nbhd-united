@@ -46,6 +46,7 @@ from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
 from apps.router.chat_gates import ios_paywall_refuses
 from apps.router.conversation_capture import scrub_chat_thread_title
+from apps.router.crisis_resources import crisis_help_id
 from apps.router.inbound_media import (
     MAX_APP_ATTACHMENTS_BYTES,
     MULTI_ATTACHMENT_LIMITS,
@@ -1426,6 +1427,11 @@ class ChatMessageDetailView(APIView):
         )
         payload = _serialize_message(turn)
         payload["last_write_at"] = last_write_at.isoformat() if last_write_at else None
+        # Crisis help is its own message, so a client waiting on this turn would
+        # not see it until its next feed read. This tells it to read the feed now.
+        payload["crisis_help_posted"] = AppChatMessage.objects.filter(
+            tenant=tenant, client_msg_id=crisis_help_id(client_msg_id)
+        ).exists()
         return _no_store(Response(payload))
 
 

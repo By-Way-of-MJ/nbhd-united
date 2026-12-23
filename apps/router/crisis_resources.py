@@ -193,6 +193,11 @@ def crisis_block_for(tenant, rows) -> str:
     return crisis_block(country=country, add_global=add_global, language=lang)
 
 
+def crisis_help_id(client_msg_id: str) -> str:
+    """The ``client_msg_id`` of the help message posted for a user's message."""
+    return f"crisis-help-{client_msg_id}"
+
+
 def post_crisis_help(tenant, rows) -> str | None:
     """Persist the crisis help as its own assistant-only app message.
 
@@ -216,7 +221,7 @@ def post_crisis_help(tenant, rows) -> str | None:
     source_id = (crisis_row.payload or {}).get("client_msg_id")
     if not source_id:
         return None
-    help_id = f"crisis-help-{source_id}"
+    help_id = crisis_help_id(source_id)
     thread_id = rows[0].channel_user_id
 
     # Encryption may reach the key broker on a cold cache; compute the sidecar

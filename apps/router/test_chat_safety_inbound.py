@@ -256,6 +256,56 @@ class InboundModerationTest(TestCase):
         self.assertEqual(help_row.reply_text, crisis_block(country="JP", add_global=False, language="ja"))
         self.assertEqual(turn.reply_text, "hello")
 
+    def _poll(self, client_msg_id):
+        return self.client.get(f"/api/v1/chat/messages/{client_msg_id}/").json()
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_poll_says_help_is_there_while_the_reply_is_still_pending(self, create, mock_post, _push):
+        create.return_value = _guard(["none"], crisis=True)
+        polls = []
+
+        def _post(*_args, **_kwargs):
+            polls.append(self._poll("crisis-poll"))
+            return _ok_chat_response("hello")
+
+        mock_post.side_effect = _post
+        self._turn("crisis-poll", "i want to die")
+        self.assertIs(self._poll("crisis-poll").get("crisis_help_posted"), False)
+
+        self._drain()
+
+        self.assertEqual([(p["status"], p.get("crisis_help_posted")) for p in polls], [("pending", True)])
+        after = self._poll("crisis-poll")
+        self.assertEqual((after["status"], after.get("crisis_help_posted")), ("ready", True))
+
+    @patch(PUSH)
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch(CHAT_COMPLETION)
+    def test_poll_of_a_plain_message_says_no_help(self, create, mock_post, _push):
+        create.return_value = _guard(["none"])
+        mock_post.return_value = _ok_chat_response("hello")
+        self._turn("plain-poll")
+        self._drain()
+        self.assertIs(self._poll("plain-poll").get("crisis_help_posted"), False)
+
+    def test_poll_never_counts_another_tenants_help(self):
+        other_user = _make_user()
+        other = _make_tenant(other_user)
+        thread = ChatThread.objects.create(tenant=other, user=other_user, title="Other", is_main=True)
+        AppChatMessage.objects.create(
+            tenant=other,
+            user=other_user,
+            thread=thread,
+            client_msg_id="crisis-help-shared-id",
+            user_text="",
+            reply_text="help",
+            status=AppChatMessage.Status.READY,
+        )
+        self._turn("shared-id")
+        self.assertIs(self._poll("shared-id").get("crisis_help_posted"), False)
+
     @patch(PUSH)
     @patch("apps.router.pending_queue.httpx.post")
     @patch(CHAT_COMPLETION)
