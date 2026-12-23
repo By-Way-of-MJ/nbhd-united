@@ -1046,3 +1046,27 @@ class ChatStepsPublicationReplayTest(TestCase):
         self.assertEqual(msg.status, AppChatMessage.Status.READY)
         self.assertEqual(msg.reply_text, "new answer")
         self.assertEqual(msg.steps, [{"kind": "search", "ok": True}])
+
+    def test_z4_gate_off_does_not_write_replay_marker_and_still_delivers(self):
+        row = self.row("plan my week")
+        self._hold_publication(row)
+        self.post.return_value = _ok_chat_response("the finished reply")
+        before = dict(row.payload)
+
+        with override_settings(CHAT_STEPS_TENANT_IDS=""):
+            first = self.drain()
+            self.assertEqual(first["skipped_in_flight"], 1)
+            row.refresh_from_db()
+            self.assertIsNone(row.delivery_in_flight_until)
+            after = dict(row.payload)
+            self.assertNotIn("steps_replay", after)
+            for key in ("safety_crisis", "safety_verdict"):
+                after.pop(key, None)
+            self.assertEqual(after, before)
+
+            self._release_publication(row)
+            second = self.drain()
+            self.assertEqual(second["delivered"], 1)
+            msg = self.app(row)
+            self.assertEqual(msg.status, AppChatMessage.Status.READY)
+            self.assertEqual(msg.reply_text, "the finished reply")
