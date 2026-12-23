@@ -12,6 +12,7 @@ from . import project_notifications as pushes
 # branches and the two cron nudges. step_answer has an additional answer gate.
 ATTENTION_KINDS = (
     "project_invite",
+    "project_message",
     "step_ask",
     "step_changed",
     "step_cancelled",

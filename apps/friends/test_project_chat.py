@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
 from uuid import uuid4
 
 from django.db import connection
@@ -275,31 +274,6 @@ class ProjectChatTests(_Base):
         row.refresh_from_db()
         self.assertTrue(row.muted)
         self.assertFalse(row.agent_absorb_enabled)
-
-    def test_project_message_sends_no_push_and_direct_message_still_does(self):
-        owner, friend = self.person("push_owner"), self.person("push_friend")
-        edge = _edge(owner, friend)
-        project = project_of(owner)
-        member(project, owner, role="owner")
-        member(project, friend)
-        thread = projects.open_project_chat(owner, project.id)
-        direct = services.open_thread(owner, str(edge.id))
-
-        with (
-            patch("apps.common.apns.apns_configured", return_value=True),
-            patch("apps.router.push_views._push_to_user_devices") as push,
-        ):
-            with self.captureOnCommitCallbacks(execute=True):
-                project_message, _ = self.send(owner, thread, "push-p", "Hello project")
-            push.assert_not_called()
-            project_message.refresh_from_db()
-            self.assertIsNone(project_message.notified_at)
-
-            with self.captureOnCommitCallbacks(execute=True):
-                direct_message, _ = self.send(owner, direct, "push-d", "Hello friend")
-            push.assert_called_once()
-            direct_message.refresh_from_db()
-            self.assertIsNotNone(direct_message.notified_at)
 
     def test_assistant_never_absorbs_a_project_chat(self):
         owner, person = self.person("abs_owner"), self.person("abs_member")

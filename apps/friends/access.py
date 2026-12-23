@@ -1013,11 +1013,60 @@ def create_friend_message(thread, sender_tenant, sender_user, client_msg_id, tex
 
 
 def claim_message_notified(message) -> bool:
-    """Atomic one-push claim: only the first delivery to reach the row returns
-    True (``notified_at__isnull`` makes a re-drain a no-op)."""
+    """Atomic one-push claim: only the first delivery to reach a live row
+    returns True (``notified_at__isnull`` makes a re-drain a no-op). A deleted
+    message can never be claimed."""
     return (
-        FriendMessage.objects.filter(seq=message.seq, notified_at__isnull=True).update(notified_at=timezone.now()) == 1
+        FriendMessage.objects.filter(seq=message.seq, deleted_at__isnull=True, notified_at__isnull=True).update(
+            notified_at=timezone.now()
+        )
+        == 1
     )
+
+
+def claim_project_message_push(seq):
+    """Claim a project chat message for pushing and return its recipients.
+
+    The caller must hold ``backstop_service_context()``, which skips the
+    database read rules, so this function checks everything itself: the live
+    project message, the project chat switch on the creator, the one-push
+    claim, then active, unmuted, non-sender project members whose tenant has a
+    live, unmuted thread membership. Returns ``(message, goal, recipients)`` or
+    None when nothing is claimed.
+    """
+    from .project_flags import project_chat_enabled
+
+    message = (
+        FriendMessage.objects.filter(
+            seq=seq,
+            deleted_at__isnull=True,
+            thread__kind=FriendThread.Kind.PROJECT,
+        )
+        .select_related("thread__shared_goal__created_by")
+        .first()
+    )
+    if message is None:
+        return None
+    goal = message.thread.shared_goal
+    if not project_chat_enabled(goal):
+        return None
+    if not claim_message_notified(message):
+        return None
+    recipients = list(
+        mission_memberships(for_delivery=True)
+        .filter(shared_goal=goal, status="active", muted=False)
+        .exclude(tenant_id=message.sender_tenant_id)
+        .filter(
+            tenant_id__in=FriendThreadMembership.objects.filter(
+                thread_id=message.thread_id,
+                left_at__isnull=True,
+                muted=False,
+            ).values("tenant_id")
+        )
+        .select_related("user", "tenant")
+        .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
+    )
+    return message, goal, recipients
 
 
 def unread_count(thread, last_read_seq: int, viewer_tenant_id) -> int:

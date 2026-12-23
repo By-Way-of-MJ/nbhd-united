@@ -200,6 +200,13 @@ the project (`step_answer` with a step, else `milestone_reached`).
 caller gets no pushes from this project. Only the caller's own plan membership
 carries it.
 
+**Chat pushes.** A new project chat message pushes the other active project
+members who are in that chat, once each. The push says only `New message from
+<name> in “<project>”` — never the message text. A newer message replaces the
+older one on the lock screen. Muting the project or muting the chat silences it.
+The project chat switch, membership, mutes, blocks and deletion are all read
+again at the moment of sending.
+
 **Archive.** `PATCH missions/<id>/membership/` also accepts `archived` (boolean):
 the caller puts the project away for themselves. It never changes the project, its
 status, other members, pushes or permissions. Only the caller's own plan membership

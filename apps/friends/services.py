@@ -1651,8 +1651,11 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     message, created = access.create_friend_message(thread, tenant, user, client_msg_id.strip(), text)
     if created:
         FriendThread.objects.filter(id=thread.id).update(last_message_at=timezone.now())
-        # Project messages get their own push later.
-        if thread.kind != FriendThread.Kind.PROJECT:
+        if thread.kind == FriendThread.Kind.PROJECT:
+            from .project_notifications import notify_project_message
+
+            notify_project_message(message)
+        else:
             _notify_friend_message(message)
     return message, created
 
