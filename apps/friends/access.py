@@ -961,8 +961,10 @@ def delete_own_project_message(tenant, thread, public_id):
 def reportable_message(tenant, public_id) -> FriendMessage:
     """The message if the reporter is or was in its chat, else NotFound.
 
-    Project chats need active participation; direct and circle chats need any
-    thread membership row, even after leaving.
+    Project chats need active participation; direct and circle chats check any
+    thread membership row, even after leaving. In production the live database
+    row rule for messages stops a former circle member from reaching the row,
+    so the membership-row allowance holds only where that rule is absent.
     """
     try:
         message = (

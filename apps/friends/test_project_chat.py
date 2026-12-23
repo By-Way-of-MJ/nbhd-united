@@ -991,7 +991,7 @@ class ProjectChatModerationTests(_Base):
         self.assertEqual(self.texts(friend, thread), [])
         self.assertEqual(ContentReport.objects.filter(reporter_tenant=friend).count(), 2)
 
-    def test_circle_report_former_member_allowed_stranger_refused(self):
+    def test_circle_report_former_member_allowed_only_without_database_row_rule_stranger_refused(self):
         owner, former, stranger = self.person("k_owner"), self.person("k_former"), self.person("k_stranger")
         _edge(owner, former)
         circle = circles.create_circle(owner, owner.user, name="Garden circle")
@@ -1000,7 +1000,7 @@ class ProjectChatModerationTests(_Base):
         message, _ = self.send(owner, thread, "k-1", "Circle text")
         circles.leave_circle(former, circle.id)
 
-        # This proves the app check only; the database rule for people who left is stricter.
+        # This proves the app check only; it holds only without the database row rule for people who left.
         stranger_response = self.report(_http(stranger), message.public_id)
         self.assertEqual(stranger_response.status_code, 404)
         self.assertEqual(ContentReport.objects.filter(friend_message=message).count(), 0)
