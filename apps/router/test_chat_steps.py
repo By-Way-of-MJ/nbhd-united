@@ -8,6 +8,7 @@ and exposes labels to gated tenants on the detail and feed seams.
 from __future__ import annotations
 
 import secrets
+from datetime import timedelta
 from unittest.mock import patch
 
 from django.db import connection
@@ -81,6 +82,20 @@ class ChatStepsTest(TestCase):
             format="json",
             HTTP_X_NBHD_INTERNAL_KEY="test-key",
             HTTP_X_NBHD_TENANT_ID=str(tenant.id),
+        )
+
+    def _queue(self, client_msg_id, *, leased=True):
+        return PendingMessage.objects.create(
+            tenant=self.tenant,
+            channel=PendingMessage.Channel.IOS,
+            channel_user_id=str(self.thread.id),
+            payload={
+                "message_text": f"question {client_msg_id}",
+                "client_msg_id": client_msg_id,
+            },
+            user_text=f"question {client_msg_id}",
+            delivery_status=PendingMessage.Status.PENDING,
+            delivery_in_flight_until=(timezone.now() + timedelta(seconds=120) if leased else None),
         )
 
     def _detail(self, client_msg_id="p1"):
@@ -177,7 +192,7 @@ class ChatStepsTest(TestCase):
         cases = (
             ("string", "journal"),
             ("list", ["journal", True]),
-            ("unknown kind", {"kind": "weather", "ok": True}),
+            ("unknown kind", {"kind": "nonsense", "ok": True}),
             ("missing ok", {"kind": "journal"}),
             ("ok string", {"kind": "journal", "ok": "true"}),
             ("ok int", {"kind": "journal", "ok": 1}),
@@ -264,7 +279,7 @@ class ChatStepsTest(TestCase):
             resp = self._post(
                 {
                     "client_msg_id": "p1",
-                    "phase": "thinking",
+                    "phase": "tool",
                     "step": {"kind": "journal", "ok": True},
                 }
             )
@@ -417,6 +432,19 @@ class ChatStepsTest(TestCase):
                 "insights",
                 "search",
                 "other",
+                "journal_saved",
+                "finance_saved",
+                "fitness_saved",
+                "tasks_saved",
+                "schedule_saved",
+                "calendar_saved",
+                "insights_saved",
+                "mail",
+                "weather",
+                "places",
+                "meals",
+                "projects",
+                "projects_saved",
             },
         )
         for kind, labels in chat_steps.STEP_LABELS.items():
@@ -440,6 +468,89 @@ class ChatStepsTest(TestCase):
         self.assertEqual(len(on), 0)
         self.assertEqual(payload_on.get("steps"), [])
         self.assertEqual(payload_off.get("steps"), [])
+
+    def test_o_step_without_client_msg_id_lands_only_on_leased_message(self):
+        first = self._pending("first")
+        second = self._pending("second")
+        self._queue("first")
+        self._queue("second", leased=False)
+        with override_settings(KEEP_CHATTING_TENANT_IDS=""), self._gate_on():
+            resp = self._post(
+                {
+                    "session_key": f"agent:main:openai-user:thread:{self.thread.id}",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.data["updated"])
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.steps, [{"kind": "journal", "ok": True}])
+        self.assertEqual(second.steps, [])
+
+    def test_p_step_lands_only_on_newest_when_two_messages_are_leased(self):
+        older = self._pending("older")
+        newer = self._pending("newer")
+        base_time = timezone.now()
+        AppChatMessage.objects.filter(pk=older.pk).update(created_at=base_time - timedelta(minutes=5))
+        AppChatMessage.objects.filter(pk=newer.pk).update(created_at=base_time - timedelta(minutes=1))
+        self._queue("older")
+        self._queue("newer")
+        with override_settings(KEEP_CHATTING_TENANT_IDS=""), self._gate_on():
+            resp = self._post(
+                {
+                    "session_key": f"agent:main:openai-user:thread:{self.thread.id}",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.data["updated"])
+        older.refresh_from_db()
+        newer.refresh_from_db()
+        self.assertEqual(older.steps, [])
+        self.assertEqual(newer.steps, [{"kind": "journal", "ok": True}])
+
+    def test_q_no_client_msg_id_and_no_session_key_updates_phase_without_steps(self):
+        first = self._pending("first")
+        second = self._pending("second")
+        self._queue("first")
+        self._queue("second", leased=False)
+        with override_settings(KEEP_CHATTING_TENANT_IDS=""), self._gate_on():
+            resp = self._post(
+                {
+                    "phase": "tool",
+                    "detail": "working",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.data["updated"])
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual(first.phase, "tool")
+        self.assertEqual(second.phase, "tool")
+        self.assertEqual(first.steps, [])
+        self.assertEqual(second.steps, [])
+
+    def test_r_step_with_non_tool_phase_updates_phase_without_step(self):
+        turn = self._pending()
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "thinking",
+                    "detail": "thinking",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(resp.data["updated"])
+        turn.refresh_from_db()
+        self.assertEqual(turn.phase, "thinking")
+        self.assertEqual(turn.phase_detail, "thinking")
+        self.assertEqual(turn.steps, [])
 
 
 @override_settings(NBHD_INTERNAL_API_KEY="test-key", NBHD_DISABLE_BACKGROUND_THREADS=True)
@@ -519,8 +630,19 @@ class ChatStepsRetryResetTest(TestCase):
             self._url(),
             {
                 "client_msg_id": "retry-steps",
-                "phase": "thinking",
+                "phase": "tool",
                 "step": {"kind": "journal", "ok": True},
+            },
+            format="json",
+            HTTP_X_NBHD_INTERNAL_KEY="test-key",
+            HTTP_X_NBHD_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        resp = self.client.post(
+            self._url(),
+            {
+                "client_msg_id": "retry-steps",
+                "phase": "thinking",
             },
             format="json",
             HTTP_X_NBHD_INTERNAL_KEY="test-key",
