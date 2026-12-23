@@ -95,6 +95,15 @@ class ProjectLifecycleView(ProjectView):
         )
 
 
+class AskFinishView(ProjectView):
+    """POST: an active member asks the owners to mark an all-done project finished."""
+
+    def post(self, request, mission_id):
+        self.data(request)
+        projects.ask_to_finish(self.get_tenant(request), request.user, mission_id)
+        return Response({"mission_id": str(mission_id), "finish_asked": True})
+
+
 class ProjectDeleteView(ProjectView):
     """POST: an owner deletes the project for everyone."""
 

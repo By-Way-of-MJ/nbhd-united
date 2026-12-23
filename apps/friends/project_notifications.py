@@ -48,6 +48,7 @@ _ATTENTION_PUSH_TYPES = {
     "step_unblocked",
     "step_needs_look",
     "step_question",
+    "finish_ask",
 }
 
 
@@ -542,6 +543,22 @@ def notify_step_question(goal, step, actor_tenant) -> None:
             body=body,
             mission_id=goal.id,
             step_id=step.id,
+            actor_tenant_id=actor_tenant.id,
+        )
+
+    _dispatch(fn)
+
+
+def notify_finish_ask(goal, actor_tenant) -> None:
+    """Tell the project's owners that a member asked them to mark it finished."""
+
+    def fn():
+        body = f"{_name(actor_tenant.id)} asked you to mark “{_short(goal.title)}” finished"
+        _deliver(
+            [m for m in _others(goal, actor_tenant) if m.role == "owner"],
+            ptype="finish_ask",
+            body=body,
+            mission_id=goal.id,
             actor_tenant_id=actor_tenant.id,
         )
 
