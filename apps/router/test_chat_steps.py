@@ -1,0 +1,552 @@
+"""Ordered completed progress steps on app chat replies.
+
+The container posts optional ``step`` objects to ProgressEventView; the server
+validates them, keeps a bounded ordered list on the in-flight AppChatMessage,
+and exposes labels to gated tenants on the detail and feed seams.
+"""
+
+from __future__ import annotations
+
+import secrets
+from unittest.mock import patch
+
+from django.db import connection
+from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.crypto.nolog import RedactedStr
+from apps.router.models import AppChatMessage, ChatThread, PendingMessage
+from apps.router.pending_queue import (
+    drain_pending_messages_for_tenant_task,
+    retry_dropped_app_turn_task,
+)
+from apps.tenants.models import Tenant, User
+from apps.tenants.test_utils import seed_internal_key
+
+
+def _make_user() -> User:
+    return User.objects.create_user(
+        username=f"steps_{secrets.token_hex(4)}",
+        email=f"{secrets.token_hex(4)}@example.com",
+        preferred_channel="telegram",
+    )
+
+
+def _make_tenant(user: User) -> Tenant:
+    return Tenant.objects.create(
+        user=user,
+        status=Tenant.Status.ACTIVE,
+        container_fqdn="oc-steps.example.com",
+    )
+
+
+@override_settings(NBHD_INTERNAL_API_KEY="test-key")
+class ChatStepsTest(TestCase):
+    def setUp(self):
+        self.user = _make_user()
+        self.tenant = _make_tenant(self.user)
+        seed_internal_key(self.tenant)
+        self.thread = ChatThread.objects.create(tenant=self.tenant, user=self.user, is_main=True, title="Main")
+        self.client = APIClient()
+        self.poll = APIClient()
+        self.poll.force_authenticate(user=self.user)
+
+    def _gate_on(self):
+        return override_settings(CHAT_STEPS_TENANT_IDS=str(self.tenant.id))
+
+    def _gate_off(self):
+        return override_settings(CHAT_STEPS_TENANT_IDS="")
+
+    def _url(self, tenant=None):
+        return f"/api/v1/internal/runtime/{(tenant or self.tenant).id}/chat/progress/"
+
+    def _pending(self, client_msg_id="p1", *, tenant=None, user=None, thread=None) -> AppChatMessage:
+        tenant = tenant or self.tenant
+        return AppChatMessage.objects.create(
+            tenant=tenant,
+            user=user or self.user,
+            thread=thread or self.thread,
+            client_msg_id=client_msg_id,
+            user_text="hi",
+            status=AppChatMessage.Status.PENDING,
+        )
+
+    def _post(self, body, *, tenant=None):
+        tenant = tenant or self.tenant
+        return self.client.post(
+            self._url(tenant),
+            body,
+            format="json",
+            HTTP_X_NBHD_INTERNAL_KEY="test-key",
+            HTTP_X_NBHD_TENANT_ID=str(tenant.id),
+        )
+
+    def _detail(self, client_msg_id="p1"):
+        return self.poll.get(f"/api/v1/chat/messages/{client_msg_id}/")
+
+    def _feed(self):
+        return self.poll.get("/api/v1/chat/messages/", {"limit": 50})
+
+    def _chat_steps(self):
+        try:
+            from apps.router import chat_steps
+        except ImportError as exc:
+            self.fail(f"apps.router.chat_steps is missing: {exc}")
+        return chat_steps
+
+    def test_a_two_posts_round_trip_in_order(self):
+        self._pending()
+        with self._gate_on():
+            first = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "detail": "checking journal",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            second = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "detail": "searching",
+                    "step": {"kind": "search", "ok": False},
+                }
+            )
+            self.assertEqual(first.status_code, 200, first.content)
+            self.assertEqual(second.status_code, 200, second.content)
+            detail = self._detail()
+        self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual(
+            detail.data.get("steps"),
+            [
+                {"kind": "journal", "label": "Checked your journal", "ok": True},
+                {"kind": "search", "label": "Couldn't search", "ok": False},
+            ],
+        )
+
+    def test_b_gate_off_stores_nothing_and_phase_still_updates(self):
+        turn = self._pending()
+        with self._gate_off():
+            for step in ({"kind": "journal", "ok": True}, {"kind": "search", "ok": False}):
+                resp = self._post(
+                    {
+                        "client_msg_id": "p1",
+                        "phase": "tool",
+                        "detail": "working",
+                        "step": step,
+                    }
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertTrue(resp.data["updated"])
+            detail = self._detail()
+        self.assertEqual(detail.data.get("steps"), [])
+        self.assertEqual(detail.data["phase"], "tool")
+        turn.refresh_from_db()
+        self.assertEqual(getattr(turn, "steps", None), [])
+        self.assertEqual(turn.phase, "tool")
+
+    def test_c_stored_steps_hidden_when_gate_turns_off_afterwards(self):
+        turn = self._pending()
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            self.assertEqual(resp.status_code, 200, resp.content)
+        turn.status = AppChatMessage.Status.READY
+        turn.reply_text = "done"
+        turn.replied_at = timezone.now()
+        turn.save(update_fields=["status", "reply_text", "replied_at"])
+        with self._gate_off():
+            detail = self._detail()
+            feed = self._feed()
+        self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual(detail.data.get("steps"), [])
+        self.assertEqual(feed.status_code, 200, feed.content)
+        assistant = [row for row in feed.data["messages"] if row["role"] == "assistant"]
+        self.assertEqual(len(assistant), 1)
+        self.assertNotIn("steps", assistant[0])
+
+    def test_d_invalid_steps_are_ignored(self):
+        cases = (
+            ("string", "journal"),
+            ("list", ["journal", True]),
+            ("unknown kind", {"kind": "weather", "ok": True}),
+            ("missing ok", {"kind": "journal"}),
+            ("ok string", {"kind": "journal", "ok": "true"}),
+            ("ok int", {"kind": "journal", "ok": 1}),
+        )
+        with self._gate_on():
+            for index, (name, raw_step) in enumerate(cases):
+                with self.subTest(name=name):
+                    client_msg_id = f"bad-{index}"
+                    turn = self._pending(client_msg_id)
+                    resp = self._post(
+                        {
+                            "client_msg_id": client_msg_id,
+                            "phase": "tool",
+                            "detail": "working",
+                            "step": raw_step,
+                        }
+                    )
+                    self.assertEqual(resp.status_code, 200, resp.content)
+                    self.assertTrue(resp.data["updated"])
+                    detail = self._detail(client_msg_id)
+                    self.assertEqual(detail.data.get("steps"), [])
+                    self.assertEqual(detail.data["phase"], "tool")
+                    turn.refresh_from_db()
+                    self.assertEqual(getattr(turn, "steps", None), [])
+                    self.assertEqual(turn.phase, "tool")
+
+    def test_e_extra_keys_in_step_are_dropped_never_stored_or_echoed(self):
+        turn = self._pending()
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "step": {
+                        "kind": "journal",
+                        "ok": True,
+                        "tool": "nbhd_journal_search",
+                        "text": "secret",
+                    },
+                }
+            )
+            self.assertEqual(resp.status_code, 200, resp.content)
+            detail = self._detail()
+        self.assertEqual(
+            detail.data.get("steps"),
+            [{"kind": "journal", "label": "Checked your journal", "ok": True}],
+        )
+        self.assertNotIn(b"nbhd_journal_search", detail.content)
+        self.assertNotIn(b"secret", detail.content)
+        turn.refresh_from_db()
+        self.assertEqual(getattr(turn, "steps", None), [{"kind": "journal", "ok": True}])
+
+    def test_f_thirty_one_posts_keep_first_thirty(self):
+        self._pending()
+        expected = []
+        with self._gate_on():
+            for index in range(31):
+                if index % 2 == 0:
+                    step = {"kind": "journal", "ok": True}
+                    label = "Checked your journal"
+                else:
+                    step = {"kind": "search", "ok": True}
+                    label = "Searched"
+                resp = self._post(
+                    {
+                        "client_msg_id": "p1",
+                        "phase": "tool",
+                        "detail": f"step {index}",
+                        "step": step,
+                    }
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+                if index < 30:
+                    expected.append({**step, "label": label})
+            detail = self._detail()
+        self.assertEqual(detail.data.get("steps"), expected)
+
+    def test_g_ready_turn_is_not_changed_by_late_step_post(self):
+        turn = self._pending()
+        turn.status = AppChatMessage.Status.READY
+        turn.reply_text = "done"
+        turn.save(update_fields=["status", "reply_text"])
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "thinking",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            detail = self._detail()
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertFalse(resp.data["updated"])
+        self.assertEqual(detail.data.get("steps"), [])
+        self.assertEqual(detail.data["phase"], "")
+        turn.refresh_from_db()
+        self.assertEqual(getattr(turn, "steps", None), [])
+        self.assertEqual(turn.phase, "")
+
+    def test_h_moderation_blocked_row_hides_stored_steps_everywhere(self):
+        turn = self._pending()
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            self.assertEqual(resp.status_code, 200, resp.content)
+            turn.moderation_blocked = True
+            turn.status = AppChatMessage.Status.READY
+            turn.reply_text = "I can't help with that one."
+            turn.replied_at = timezone.now()
+            turn.save(update_fields=["moderation_blocked", "status", "reply_text", "replied_at"])
+            detail = self._detail()
+            feed = self._feed()
+        self.assertEqual(detail.data.get("steps"), [])
+        turn.refresh_from_db()
+        self.assertTrue(getattr(turn, "steps", None))
+        self.assertEqual(feed.status_code, 200, feed.content)
+        assistant = [row for row in feed.data["messages"] if row["role"] == "assistant"]
+        self.assertEqual(len(assistant), 1)
+        self.assertNotIn("steps", assistant[0])
+
+    def test_i_feed_carries_steps_on_assistant_row_only(self):
+        turn = self._pending()
+        with self._gate_on():
+            for step in ({"kind": "journal", "ok": True}, {"kind": "search", "ok": False}):
+                resp = self._post(
+                    {
+                        "client_msg_id": "p1",
+                        "phase": "tool",
+                        "step": step,
+                    }
+                )
+                self.assertEqual(resp.status_code, 200, resp.content)
+            turn.status = AppChatMessage.Status.READY
+            turn.reply_text = "hello"
+            turn.replied_at = timezone.now()
+            turn.save(update_fields=["status", "reply_text", "replied_at"])
+            feed = self._feed()
+        self.assertEqual(feed.status_code, 200, feed.content)
+        user_rows = [row for row in feed.data["messages"] if row["role"] == "user"]
+        assistant_rows = [row for row in feed.data["messages"] if row["role"] == "assistant"]
+        self.assertEqual(len(user_rows), 1)
+        self.assertEqual(len(assistant_rows), 1)
+        self.assertEqual(
+            assistant_rows[0].get("steps"),
+            [
+                {"kind": "journal", "label": "Checked your journal", "ok": True},
+                {"kind": "search", "label": "Couldn't search", "ok": False},
+            ],
+        )
+        self.assertNotIn("steps", user_rows[0])
+
+    def test_i_feed_steps_alone_never_emit_an_assistant_row(self):
+        turn = self._pending()
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            self.assertEqual(resp.status_code, 200, resp.content)
+            turn.status = AppChatMessage.Status.READY
+            turn.reply_text = ""
+            turn.replied_at = timezone.now()
+            turn.save(update_fields=["status", "reply_text", "replied_at"])
+            feed = self._feed()
+        self.assertEqual(feed.status_code, 200, feed.content)
+        self.assertFalse(
+            any(
+                row["id"] == f"app:{turn.id}:1" or (row["role"] == "assistant" and row.get("client_msg_id") == "p1")
+                for row in feed.data["messages"]
+            )
+        )
+        turn.refresh_from_db()
+        self.assertTrue(getattr(turn, "steps", None))
+
+    def test_j_another_tenants_row_is_not_changed(self):
+        self._pending("p1")
+        other_user = _make_user()
+        other_tenant = _make_tenant(other_user)
+        other_thread = ChatThread.objects.create(tenant=other_tenant, user=other_user, is_main=True, title="Other")
+        other_turn = self._pending("p1", tenant=other_tenant, user=other_user, thread=other_thread)
+        with self._gate_on():
+            resp = self._post(
+                {
+                    "client_msg_id": "p1",
+                    "phase": "tool",
+                    "step": {"kind": "journal", "ok": True},
+                }
+            )
+            self.assertEqual(resp.status_code, 200, resp.content)
+            own_detail = self._detail()
+        self.assertEqual(
+            own_detail.data.get("steps"),
+            [{"kind": "journal", "label": "Checked your journal", "ok": True}],
+        )
+        other_turn.refresh_from_db()
+        self.assertEqual(getattr(other_turn, "steps", None), [])
+        self.assertEqual(other_turn.phase, "")
+        self.assertEqual(other_turn.phase_detail, "")
+
+    def test_k_public_steps_dicts_have_exact_key_set(self):
+        chat_steps = self._chat_steps()
+        turn = self._pending()
+        AppChatMessage.objects.filter(pk=turn.pk).update(
+            steps=[
+                {"kind": "journal", "ok": True, "text": "leak"},
+                "not-a-step",
+                {"kind": "search", "ok": False},
+            ]
+        )
+        turn.refresh_from_db()
+        with self._gate_on():
+            steps = chat_steps.public_steps(turn, tenant=self.tenant)
+        self.assertEqual(len(steps), 2)
+        for step in steps:
+            self.assertEqual(set(step), {"kind", "label", "ok"})
+
+    def test_l_every_kind_has_non_empty_true_and_false_labels(self):
+        chat_steps = self._chat_steps()
+        self.assertEqual(
+            set(chat_steps.STEP_LABELS),
+            {
+                "journal",
+                "finance",
+                "fitness",
+                "tasks",
+                "schedule",
+                "calendar",
+                "contacts",
+                "insights",
+                "search",
+                "other",
+            },
+        )
+        for kind, labels in chat_steps.STEP_LABELS.items():
+            with self.subTest(kind=kind):
+                for key in ("ok", "fail"):
+                    self.assertIsInstance(labels[key], str)
+                    self.assertTrue(labels[key].strip())
+
+    def test_m_rows_without_steps_add_no_queries(self):
+        from apps.router.chat_views import _serialize_message
+
+        turn = self._pending()
+        row = AppChatMessage.objects.get(pk=turn.pk)
+        entity_map = self.tenant.pii_entity_map
+        user_text = RedactedStr("hi")
+        with self._gate_off(), CaptureQueriesContext(connection) as off:
+            payload_off = _serialize_message(row, entity_map=entity_map, user_text=user_text)
+        with self._gate_on(), CaptureQueriesContext(connection) as on:
+            payload_on = _serialize_message(row, entity_map=entity_map, user_text=user_text)
+        self.assertEqual(len(on), len(off))
+        self.assertEqual(len(on), 0)
+        self.assertEqual(payload_on.get("steps"), [])
+        self.assertEqual(payload_off.get("steps"), [])
+
+
+@override_settings(NBHD_INTERNAL_API_KEY="test-key", NBHD_DISABLE_BACKGROUND_THREADS=True)
+class ChatStepsRetryResetTest(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            username=f"steps_retry_{secrets.token_hex(4)}",
+            email=f"{secrets.token_hex(4)}@example.com",
+        )
+        self.tenant = Tenant.objects.create(
+            user=self.user,
+            status=Tenant.Status.ACTIVE,
+            container_fqdn="oc-steps-retry.example.com",
+        )
+        seed_internal_key(self.tenant)
+        self.thread = ChatThread.objects.create(tenant=self.tenant, user=self.user, is_main=True, title="Main")
+        self.client = APIClient()
+        retry_gate = override_settings(RETRY_DROPPED_TENANT_IDS=str(self.tenant.id))
+        retry_gate.enable()
+        self.addCleanup(retry_gate.disable)
+        steps_gate = override_settings(CHAT_STEPS_TENANT_IDS=str(self.tenant.id))
+        steps_gate.enable()
+        self.addCleanup(steps_gate.disable)
+
+    def _url(self):
+        return f"/api/v1/internal/runtime/{self.tenant.id}/chat/progress/"
+
+    def _pair(self, client_msg_id: str) -> tuple[AppChatMessage, PendingMessage]:
+        turn = AppChatMessage.objects.create(
+            tenant=self.tenant,
+            user=self.user,
+            thread=self.thread,
+            client_msg_id=client_msg_id,
+            user_text=f"question {client_msg_id}",
+            status=AppChatMessage.Status.PENDING,
+            phase="thinking",
+        )
+        queue_row = PendingMessage.objects.create(
+            tenant=self.tenant,
+            channel=PendingMessage.Channel.IOS,
+            channel_user_id=str(self.thread.id),
+            payload={
+                "message_text": f"question {client_msg_id}",
+                "user_param": f"thread:{self.thread.id}",
+                "user_timezone": "UTC",
+                "client_msg_id": client_msg_id,
+                "thread_id": str(self.thread.id),
+            },
+            user_text=f"question {client_msg_id}",
+            delivery_attempts=3,
+        )
+        return turn, queue_row
+
+    def _drop(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            return drain_pending_messages_for_tenant_task(
+                str(self.tenant.id),
+                PendingMessage.Channel.IOS,
+                str(self.thread.id),
+            )
+
+    @patch("apps.router.pending_queue._schedule_ios_digest_refresh")
+    @patch("apps.router.push_views.notify_app_reply_ready")
+    @patch("apps.router.push_views.notify_app_reply_error")
+    @patch("apps.router.pending_queue.httpx.post")
+    @patch("apps.cron.publish.publish_task")
+    def test_n_retry_reset_clears_steps(
+        self,
+        publish,
+        post,
+        notify_error,
+        notify_ready,
+        _digest,
+    ):
+        turn, _ = self._pair("retry-steps")
+        resp = self.client.post(
+            self._url(),
+            {
+                "client_msg_id": "retry-steps",
+                "phase": "thinking",
+                "step": {"kind": "journal", "ok": True},
+            },
+            format="json",
+            HTTP_X_NBHD_INTERNAL_KEY="test-key",
+            HTTP_X_NBHD_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+        turn.refresh_from_db()
+        self.assertTrue(getattr(turn, "steps", None))
+
+        result = self._drop()
+        self.assertEqual(result["dropped"], 1)
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.ERROR)
+        self.assertEqual(turn.error, "dropped")
+        self.assertIsNotNone(turn.retried_at)
+        self.assertTrue(getattr(turn, "steps", None))
+
+        with (
+            patch("apps.router.pending_queue._is_tenant_container_live", return_value=True),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            self.assertEqual(retry_dropped_app_turn_task(str(turn.id)), {"retried": 1})
+
+        turn.refresh_from_db()
+        self.assertEqual(turn.status, AppChatMessage.Status.PENDING)
+        self.assertEqual(turn.phase, "")
+        self.assertEqual(turn.phase_detail, "")
+        self.assertEqual(getattr(turn, "steps", None), [])
+        self.assertEqual(turn.partial_text, "")
