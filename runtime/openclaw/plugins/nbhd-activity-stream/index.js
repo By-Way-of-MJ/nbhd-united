@@ -100,6 +100,26 @@ export function stepForEvent(event) {
   const result = asObject(event && event.result);
   const details = asObject(result.details);
   const json = asObject(details.json);
+
+  let kind = TOOL_ID_TO_KIND.get(id) || "other";
+  if (id === "nbhd_finance_calculate_payoff") {
+    const params = asObject(event && event.params);
+    kind = params.save === true ? "finance_saved" : "finance";
+  }
+
+  // "Shall I?" is a question, not a change and not a failure. The 409 form
+  // of the same answer also carries `error: "confirmation_required"`.
+  if (json.status === "confirmation_required" || json.status === "confirm_required") return null;
+
+  // Places search keeps `reason` when it drops the error field on 429/503.
+  if (id === "nbhd_places_search" && json.verified === false && asTrimmedString(json.reason) !== "") {
+    return { kind, ok: false };
+  }
+
+  if (id === "nbhd_weather_briefing" && (json.status === "no_location" || json.status === "unavailable")) {
+    return { kind, ok: false };
+  }
+
   const failed =
     asTrimmedString(event && event.error) !== "" ||
     details.status === "error" ||
@@ -107,12 +127,6 @@ export function stepForEvent(event) {
     Boolean(json.error) ||
     details.ok === false ||
     json.ok === false;
-
-  let kind = TOOL_ID_TO_KIND.get(id) || "other";
-  if (id === "nbhd_finance_calculate_payoff") {
-    const params = asObject(event && event.params);
-    kind = params.save === true ? "finance_saved" : "finance";
-  }
 
   if (failed) return { kind, ok: false };
 
