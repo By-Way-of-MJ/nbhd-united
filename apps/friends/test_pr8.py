@@ -42,6 +42,8 @@ _RLS_OFF_IN_PROD = (
     "friend_circle_memberships",
     "friend_thread_memberships",
     "neighbor_profiles",
+    "friend_threads",
+    "shared_goal_memberships",
 )
 _READABLE_BY_APP_USER = (
     "shared_lessons",
