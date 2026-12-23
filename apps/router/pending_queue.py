@@ -1984,10 +1984,13 @@ def drain_pending_messages_for_tenant_task(
             PendingMessage.objects.filter(pk__in=[r.pk for r in batch], lease_token=batch[0].lease_token).update(
                 delivery_in_flight_until=None
             )
-            for row in batch:
-                fresh = PendingMessage.objects.get(pk=row.pk)
-                row.payload = {**(fresh.payload or {}), "steps_replay": True}
-                save_owned_row(row, update_fields=["payload"])
+            from apps.router.chat_gates import chat_steps_enabled
+
+            if chat_steps_enabled(tenant):
+                for row in batch:
+                    fresh = PendingMessage.objects.get(pk=row.pk)
+                    row.payload = {**(fresh.payload or {}), "steps_replay": True}
+                    save_owned_row(row, update_fields=["payload"])
         _reschedule_drain(tenant, channel, channel_user_id or "", delay_seconds=3)
         return {"delivered": 0, "failed": 0, "dropped": 0, "skipped_in_flight": len(batch)}
     except LeaseLost:
