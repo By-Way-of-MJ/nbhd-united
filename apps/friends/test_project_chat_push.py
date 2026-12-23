@@ -9,7 +9,7 @@ from django.db import connection, transaction
 from django.test import override_settings
 from django.utils import timezone
 
-from . import access, project_services, services
+from . import access, project_notifications, project_services, services
 from .models import FriendThreadMembership, SharedGoal, SharedGoalMembership
 from .test_pr6 import _edge
 from .test_pr8 import _AppUserRoleMixin
@@ -376,6 +376,30 @@ class ProjectChatPushTests(_Base):
             [target.user_id, other.user_id],
         )
 
+    def test_n_claim_message_notified_skips_deleted_and_claims_live_once(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("n")
+        deleted, _ = self.send(owner, thread, "n-deleted", "delete me")
+        services.delete_friend_message(owner, str(thread.id), deleted.public_id)
+        self.assertFalse(access.claim_message_notified(deleted))
+        deleted.refresh_from_db()
+        self.assertIsNone(deleted.notified_at)
+
+        live, _ = self.send(owner, thread, "n-live", "Hello")
+        self.assertTrue(access.claim_message_notified(live))
+        live.refresh_from_db()
+        self.assertIsNotNone(live.notified_at)
+        self.assertFalse(access.claim_message_notified(live))
+
+    def test_o_claim_project_message_push_leaves_out_muted_project_member(self):
+        owner, target, other, goal, thread, target_membership = self._members_and_chat("o")
+        SharedGoalMembership.objects.filter(pk=target_membership.pk).update(muted=True)
+        message, _ = self.send(owner, thread, "o-1", "Hello")
+        with access.backstop_service_context():
+            claimed = access.claim_project_message_push(message.seq)
+        self.assertIsNotNone(claimed)
+        _claimed_message, _claimed_goal, recipients = claimed
+        self.assertEqual([membership.tenant_id for membership in recipients], [other.id])
+
 
 @override_settings(**SETTINGS)
 class ProjectChatPushRlsTests(_AppUserRoleMixin, _Base):
@@ -409,3 +433,24 @@ class ProjectChatPushRlsTests(_AppUserRoleMixin, _Base):
             self.assertEqual(claimed_message.seq, message.seq)
             self.assertEqual(claimed_goal.id, goal.id)
             self.assertEqual([membership.tenant_id for membership in recipients], [target.id])
+
+    def test_o_project_message_push_runs_as_restricted_role(self):
+        owner = self.person("orlsowner")
+        target = self.person("orlstarget")
+        goal = project_of(owner, "Garden")
+        member(goal, owner, role="owner")
+        member(goal, target)
+        thread = project_services.open_project_chat(owner, goal.id)
+        message, _ = access.create_friend_message(thread, owner, owner.user, "o-1", "Hello")
+
+        with (
+            patch("apps.common.apns.apns_configured", return_value=True),
+            patch("apps.router.push_views._push_to_user_devices", return_value={}) as push,
+            self._push_role(),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            project_notifications.notify_project_message(message)
+
+        push.assert_called_once()
+        self.assertEqual(push.call_args.args[0].pk, target.user_id)
+        self.assertEqual(push.call_args.kwargs["body"], "New message from Orlsowner in “Garden”")
