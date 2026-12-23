@@ -106,6 +106,10 @@ STEP_LABELS = {
         "ok": "Updated your projects",
         "fail": "Couldn't update your projects",
     },
+    "projects_draft": {
+        "ok": "Drafted a project change",
+        "fail": "Couldn't draft a project change",
+    },
 }
 
 
@@ -134,6 +138,24 @@ def append_step(qs, step) -> int:
             row.save(update_fields=["steps"])
             changed += 1
     return changed
+
+
+def clear_steps(tenant, client_msg_ids) -> int:
+    """Clear in-flight steps on a tenant's pending turns in one UPDATE."""
+    ids = [client_id for client_id in client_msg_ids if client_id]
+    if not ids:
+        return 0
+    from apps.router.models import AppChatMessage
+
+    return (
+        AppChatMessage.objects.filter(
+            tenant=tenant,
+            status=AppChatMessage.Status.PENDING,
+            client_msg_id__in=ids,
+        )
+        .exclude(steps=[])
+        .update(steps=[])
+    )
 
 
 def public_steps(msg, *, tenant) -> list:

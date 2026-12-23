@@ -1021,6 +1021,9 @@ class ChatThreadMessagesView(APIView):
         # Newest N, returned oldest→newest so the app can append in order.
         rows = list(AppChatMessage.objects.filter(thread=thread).order_by("-created_at")[:limit])
         rows.reverse()
+        # Every row belongs to this tenant; cache it so step serialization adds no per-row queries.
+        for m in rows:
+            m.tenant = tenant
         # One map read for the whole page (rehydrating reply_text) — avoids a
         # per-row tenant FK lookup in _serialize_message.
         entity_map = getattr(tenant, "pii_entity_map", None)

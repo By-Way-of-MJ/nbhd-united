@@ -3162,6 +3162,12 @@ def _drain_ios_batch(
             if is_wake_in_progress(tenant.id):
                 _mark_ios_waking(PendingMessage.Channel.IOS, batch)
 
+            from apps.router.chat_gates import chat_steps_enabled
+            from apps.router.chat_steps import clear_steps
+
+            if chat_steps_enabled(tenant):
+                # Every attempt starts with an empty list.
+                clear_steps(tenant, _ios_client_msg_ids(batch))
             post_started = time.monotonic()
             try:
                 resp = httpx.post(url, json=chat_payload, headers=headers, timeout=timeout)
@@ -3395,6 +3401,8 @@ def _store_ios_turn_reply(
                 # The "View in Journal" deep-link rides the same representative row,
                 # for the same reason. null when the reply carried no marker.
                 journal_link=journal_link or None,
+                # A replaced reply must not show the model attempt's steps beside it.
+                **({"steps": []} if safety.blocks_outbound() else {}),
             )
             if getattr(batch[0], "lane", "main") == PendingMessage.Lane.SIDE:
                 from apps.router.side_lane import queue_handoff
@@ -3412,6 +3420,7 @@ def _store_ios_turn_reply(
                     status=AppChatMessage.Status.READY,
                     replied_at=now,
                     partial_text="",
+                    steps=[],
                 )
         from apps.router.reply_shape import log_reply_shape
 
