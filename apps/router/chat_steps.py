@@ -54,6 +54,58 @@ STEP_LABELS = {
         "ok": "Did a step",
         "fail": "A step didn't work",
     },
+    "journal_saved": {
+        "ok": "Updated your journal",
+        "fail": "Couldn't update your journal",
+    },
+    "finance_saved": {
+        "ok": "Updated your finances",
+        "fail": "Couldn't update your finances",
+    },
+    "fitness_saved": {
+        "ok": "Updated your fitness log",
+        "fail": "Couldn't update your fitness log",
+    },
+    "tasks_saved": {
+        "ok": "Updated your tasks and goals",
+        "fail": "Couldn't update your tasks and goals",
+    },
+    "schedule_saved": {
+        "ok": "Updated your schedule",
+        "fail": "Couldn't update your schedule",
+    },
+    "calendar_saved": {
+        "ok": "Updated your calendar",
+        "fail": "Couldn't update your calendar",
+    },
+    "insights_saved": {
+        "ok": "Updated your insights",
+        "fail": "Couldn't update your insights",
+    },
+    "mail": {
+        "ok": "Checked your email",
+        "fail": "Couldn't check your email",
+    },
+    "weather": {
+        "ok": "Checked the weather",
+        "fail": "Couldn't check the weather",
+    },
+    "places": {
+        "ok": "Looked up places",
+        "fail": "Couldn't look up places",
+    },
+    "meals": {
+        "ok": "Looked at your meals",
+        "fail": "Couldn't look at your meals",
+    },
+    "projects": {
+        "ok": "Checked your projects",
+        "fail": "Couldn't check your projects",
+    },
+    "projects_saved": {
+        "ok": "Updated your projects",
+        "fail": "Couldn't update your projects",
+    },
 }
 
 

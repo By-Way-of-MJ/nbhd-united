@@ -1870,10 +1870,16 @@ class ChatProgressEventView(APIView):
             from apps.router.chat_gates import chat_steps_enabled
             from apps.router.chat_steps import append_step, parse_step
 
-            if chat_steps_enabled(progress_tenant):
+            if phase == "tool" and chat_steps_enabled(progress_tenant):
                 step = parse_step(request.data.get("step"))
                 if step is not None:
-                    updated += append_step(qs, step)
+                    step_rows = progress_rows(
+                        base,
+                        tenant_id,
+                        request.data.get("session_key"),
+                        client_msg_id,
+                    )
+                    updated += append_step(step_rows, step)
         # Partial text is seq-guarded: only apply when this seq is strictly newer
         # than what's stored, so an out-of-order or duplicate post can't rewind
         # the stream. The atomic ``partial_seq__lt`` filter defeats the race
