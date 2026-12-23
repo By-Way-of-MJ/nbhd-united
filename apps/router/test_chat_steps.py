@@ -7,19 +7,21 @@ and exposes labels to gated tenants on the detail and feed seams.
 
 from __future__ import annotations
 
+import json
 import secrets
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import httpx
-from django.db import connection
+from django.db import DatabaseError, connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from apps.crypto.nolog import RedactedStr
-from apps.router.job_changes import mark_suppressed_main
+from apps.router import test_keep_chatting as keep
+from apps.router.job_changes import mark_suppressed_main, save_side_jobs
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.pending_queue import (
     _store_ios_turn_reply,
@@ -900,3 +902,147 @@ class ChatStepsRetryResetTest(TestCase):
         self.assertEqual(turn.status, AppChatMessage.Status.READY)
         self.assertEqual(turn.steps, stored)
         self.assertFalse(any("UPDATE" in query["sql"] and '"steps"' in query["sql"] for query in queries))
+
+
+@override_settings(
+    KEEP_CHATTING_TENANT_IDS="*",
+    NBHD_INTERNAL_API_KEY="test-key",
+    NBHD_DISABLE_BACKGROUND_THREADS=True,
+)
+class ChatStepsPublicationReplayTest(TestCase):
+    def setUp(self):
+        keep.KeepChattingTests.setUp(self)
+        seed_internal_key(self.tenant)
+        self.enterContext(override_settings(CHAT_STEPS_TENANT_IDS=str(self.tenant.id)))
+        self.enterContext(patch("apps.router.pending_queue.httpx.get", return_value=MagicMock(status_code=200)))
+        self.client = APIClient()
+
+    row = keep.KeepChattingTests.row
+    drain = keep.KeepChattingTests.drain
+    app = keep.KeepChattingTests.app
+
+    def _post_step(self, client_msg_id: str, *, kind: str = "journal"):
+        resp = self.client.post(
+            f"/api/v1/internal/runtime/{self.tenant.id}/chat/progress/",
+            {
+                "client_msg_id": client_msg_id,
+                "phase": "tool",
+                "step": {"kind": kind, "ok": True},
+            },
+            format="json",
+            HTTP_X_NBHD_INTERNAL_KEY="test-key",
+            HTTP_X_NBHD_TENANT_ID=str(self.tenant.id),
+        )
+        self.assertEqual(resp.status_code, 200, resp.content)
+
+    def _hold_publication(self, row):
+        self.thread.side_jobs = {
+            str(row.id): {
+                "main_ids": [row.payload["client_msg_id"]],
+                "side_ids": [],
+                "kind": "none",
+                "finished": False,
+                "helpers": [],
+                "checking_until": timezone.now().timestamp() + 60,
+            }
+        }
+        self.thread.save(update_fields=["side_jobs"])
+
+    def _release_publication(self, row):
+        self.thread.refresh_from_db()
+        self.thread.side_jobs[str(row.id)].pop("checking_until")
+        save_side_jobs(self.thread)
+
+    def test_z1_step_reset_failure_does_not_stop_the_turn(self):
+        row = self.row("hello")
+        self.post.return_value = _ok_chat_response("the answer")
+        with patch(
+            "apps.router.chat_steps.clear_steps",
+            side_effect=DatabaseError("db down"),
+        ) as clear:
+            result = self.drain()
+        self.assertEqual(result["delivered"], 1)
+        clear.assert_called_once()
+        msg = self.app(row)
+        self.assertEqual(msg.status, AppChatMessage.Status.READY)
+        self.assertEqual(msg.reply_text, "the answer")
+
+    def test_z2_replay_keeps_stored_steps_and_clears_the_marker(self):
+        row = self.row("plan my week")
+        self._hold_publication(row)
+
+        def post_first(url, **kwargs):
+            self._post_step(row.payload["client_msg_id"], kind="journal")
+            return _ok_chat_response("the finished reply")
+
+        self.post.side_effect = post_first
+        first = self.drain()
+        self.assertEqual(first["skipped_in_flight"], 1)
+        row.refresh_from_db()
+        self.assertEqual(row.delivery_attempts, 0)
+        self.assertIsNone(row.delivery_in_flight_until)
+        self.assertTrue(row.payload.get("steps_replay"))
+        msg = self.app(row)
+        self.assertEqual(msg.status, AppChatMessage.Status.PENDING)
+        self.assertEqual(msg.steps, [{"kind": "journal", "ok": True}])
+
+        self._release_publication(row)
+        seen = {}
+
+        def post_replay(url, **kwargs):
+            fresh = PendingMessage.objects.get(pk=row.pk)
+            seen["has_marker"] = "steps_replay" in fresh.payload
+            seen["body"] = json.dumps(kwargs["json"])
+            return _ok_chat_response("the finished reply")
+
+        self.post.side_effect = post_replay
+        second = self.drain()
+        self.assertEqual(second["delivered"], 1)
+        self.assertFalse(seen["has_marker"], "marker must be removed before the POST")
+        self.assertNotIn("steps_replay", seen["body"])
+        self.assertFalse(PendingMessage.objects.filter(tenant=self.tenant, payload__has_key="steps_replay").exists())
+        msg.refresh_from_db()
+        self.assertEqual(msg.status, AppChatMessage.Status.READY)
+        self.assertEqual(msg.reply_text, "the finished reply")
+        self.assertEqual(msg.steps, [{"kind": "journal", "ok": True}])
+
+    def test_z3_after_replay_ordinary_retry_clears_old_steps(self):
+        row = self.row("plan my week")
+        self._hold_publication(row)
+
+        def post_first(url, **kwargs):
+            self._post_step(row.payload["client_msg_id"], kind="journal")
+            return _ok_chat_response("the finished reply")
+
+        self.post.side_effect = post_first
+        self.assertEqual(self.drain()["skipped_in_flight"], 1)
+        row.refresh_from_db()
+        self.assertTrue(row.payload.get("steps_replay"))
+        self.assertEqual(self.app(row).steps, [{"kind": "journal", "ok": True}])
+
+        self._release_publication(row)
+        request = httpx.Request("POST", f"https://{self.tenant.container_fqdn}/v1/chat/completions")
+        self.post.side_effect = httpx.ReadTimeout("turn timed out", request=request)
+        with self.assertRaises(RuntimeError):
+            self.drain()
+        row.refresh_from_db()
+        self.assertNotIn("steps_replay", row.payload)
+        self.assertEqual(self.app(row).steps, [{"kind": "journal", "ok": True}])
+
+        with self.assertRaises(RuntimeError):
+            self.drain()
+        row.refresh_from_db()
+        self.assertEqual(row.delivery_attempts, 2)
+        self.assertEqual(self.app(row).steps, [])
+
+        def post_new(url, **kwargs):
+            self._post_step(row.payload["client_msg_id"], kind="search")
+            return _ok_chat_response("new answer")
+
+        self.post.side_effect = post_new
+        result = self.drain()
+        self.assertEqual(result["delivered"], 1)
+        msg = self.app(row)
+        self.assertEqual(msg.status, AppChatMessage.Status.READY)
+        self.assertEqual(msg.reply_text, "new answer")
+        self.assertEqual(msg.steps, [{"kind": "search", "ok": True}])

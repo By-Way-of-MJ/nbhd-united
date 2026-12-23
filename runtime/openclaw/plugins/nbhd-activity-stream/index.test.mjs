@@ -310,10 +310,14 @@ function fetchStepResponse(log, status, body) {
   };
 }
 
-async function loadRealPluginTools(registerFn, toolContext = { messageChannel: "ios" }) {
+async function loadRealPluginTools(
+  registerFn,
+  toolContext = { messageChannel: "ios" },
+  pluginConfig = {},
+) {
   const tools = new Map();
   const api = {
-    pluginConfig: { apiBaseUrl: "https://runtime.step-shapes.test" },
+    pluginConfig: { apiBaseUrl: "https://runtime.step-shapes.test", ...pluginConfig },
     registerTool(definition) {
       const resolved = typeof definition === "function" ? definition(toolContext) : definition;
       if (resolved && typeof resolved.name === "string") tools.set(resolved.name, resolved);
@@ -605,4 +609,173 @@ test("payoff tool is finance_saved only when params.save is true", () => {
     plugin.stepForEvent({ toolName: "nbhd_finance_calculate_payoff" }),
     { kind: "finance", ok: true },
   );
+});
+
+// --- No step for a question, no false success ---
+
+import registerSettingsTools from "../nbhd-settings-tools/index.js";
+
+test("real fuel delete: 200 confirmation_required and 409 confirmation_required with error -> null; real deletion -> ok", async (t) => {
+  useStepRuntimeEnv(t);
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+  const tools = await loadRealPluginTools(registerFuelTools);
+  const tool = tools.get("nbhd_fuel_delete_workout");
+  assert.ok(tool, "nbhd_fuel_delete_workout must be registered");
+  const calls = [];
+  const confirmation = {
+    status: "confirmation_required",
+    preview: { id: "w-1", activity: "Arms", date: "2099-01-01" },
+    confirm_token: "tok-1",
+    confirm_token_expires_in_seconds: 300,
+    guidance: "Show this preview and ask the user.",
+  };
+
+  globalThis.fetch = fetchStepResponse(calls, 200, confirmation);
+  const asked = await runToolQuietly(tool, "fuel-ask", { workout_id: "w-1" });
+  assert.equal(calls.length, 1, "confirmation preview must reach fetch");
+  assert.equal(
+    plugin.stepForEvent({ toolName: "nbhd_fuel_delete_workout", result: asked }),
+    null,
+  );
+
+  globalThis.fetch = fetchStepResponse(calls, 409, {
+    ...confirmation,
+    error: "confirmation_required",
+    reason: "mismatch",
+  });
+  const rejected = await runToolQuietly(tool, "fuel-409", {
+    workout_id: "w-1",
+    confirm_token: "tok-1",
+  });
+  assert.equal(calls.length, 2, "409 confirmation_required must reach fetch");
+  assert.equal(
+    plugin.stepForEvent({ toolName: "nbhd_fuel_delete_workout", result: rejected }),
+    null,
+  );
+
+  globalThis.fetch = fetchStepResponse(calls, 200, {
+    deleted: true,
+    id: "w-1",
+    activity: "Arms",
+    date: "2099-01-01",
+  });
+  const deleted = await runToolQuietly(tool, "fuel-deleted", {
+    workout_id: "w-1",
+    confirm_token: "tok-1",
+  });
+  assert.equal(calls.length, 3, "real deletion must reach fetch");
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_fuel_delete_workout", result: deleted }),
+    { kind: "fitness_saved", ok: true },
+  );
+});
+
+test("task delete and meal plan confirmation shapes -> null", () => {
+  const taskPreview = {
+    status: "confirmation_required",
+    task: { id: "t-1", title: "Buy milk", status: "open" },
+    subtask_count: 2,
+    pending_action_count: 1,
+    hint: "Show this and ask the user.",
+  };
+  const mealPlan = {
+    week_start: "2099-01-05",
+    plan: {},
+    web_link: "",
+    guidance: "Ask the user to confirm.",
+  };
+  for (const status of ["confirmation_required", "confirm_required"]) {
+    assert.equal(
+      plugin.stepForEvent({
+        toolName: "nbhd_task_delete",
+        result: { details: { json: { ...taskPreview, status } } },
+      }),
+      null,
+      `nbhd_task_delete ${status}`,
+    );
+    assert.equal(
+      plugin.stepForEvent({
+        toolName: "nbhd_task_delete",
+        result: { details: { json: { ...taskPreview, status, error: "confirmation_required" } } },
+      }),
+      null,
+      `nbhd_task_delete ${status} with error`,
+    );
+    assert.equal(
+      plugin.stepForEvent({
+        toolName: "nbhd_generate_meal_plan",
+        result: { details: { json: { ...mealPlan, status } } },
+      }),
+      null,
+      `nbhd_generate_meal_plan ${status}`,
+    );
+  }
+});
+
+test("real settings places search: verified false with reason is failure, verified true is ok", async (t) => {
+  useStepRuntimeEnv(t);
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+  const tools = await loadRealPluginTools(
+    registerSettingsTools,
+    { messageChannel: "ios" },
+    { tourGuideEnabled: true },
+  );
+  const tool = tools.get("nbhd_places_search");
+  assert.ok(tool, "nbhd_places_search must be registered when tourGuideEnabled");
+  const calls = [];
+
+  globalThis.fetch = fetchStepResponse(calls, 503, {
+    verified: false,
+    reason: "places_search_unavailable",
+  });
+  const degraded = await runToolQuietly(tool, "places-503", { query: "coffee" });
+  assert.equal(calls.length, 1, "degraded places search must reach fetch");
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_places_search", result: degraded }),
+    { kind: "places", ok: false },
+  );
+
+  globalThis.fetch = fetchStepResponse(calls, 200, {
+    verified: true,
+    fresh: true,
+    source: "apple_maps",
+    results: [],
+  });
+  const verified = await runToolQuietly(tool, "places-200", { query: "coffee" });
+  assert.equal(calls.length, 2, "verified places search must reach fetch");
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_places_search", result: verified }),
+    { kind: "places", ok: true },
+  );
+
+  assert.deepEqual(
+    plugin.stepForEvent({
+      toolName: "nbhd_places_search",
+      result: { details: { json: { verified: false } } },
+    }),
+    { kind: "places", ok: true },
+  );
+});
+
+test("weather briefing status ok is a step, no_location and unavailable are failures", () => {
+  for (const [status, expected] of [
+    ["ok", { kind: "weather", ok: true }],
+    ["no_location", { kind: "weather", ok: false }],
+    ["unavailable", { kind: "weather", ok: false }],
+  ]) {
+    assert.deepEqual(
+      plugin.stepForEvent({
+        toolName: "nbhd_weather_briefing",
+        result: { details: { json: { status, message_line: "weather line" } } },
+      }),
+      expected,
+      status,
+    );
+  }
 });
