@@ -31,6 +31,9 @@ class MissionAction(StrEnum):
     FINISH = "finish"
     REOPEN_PROJECT = "reopen-project"
     DELETE = "delete"
+    CHAT_OPEN = "chat-open"
+    CHAT = "chat"
+    CHAT_SEND = "chat-send"
     PROMOTE = "promote"
     RELEASE = "release"
     LINKED = "linked"
@@ -170,8 +173,11 @@ MIXED_ACTIONS = {
     A.NBHD_SEND_TO_USER,
 }
 
-PROJECT_READS = {A.DETAIL, A.PLAN, A.NOTES, A.PHOTO}
+CHAT_ACTIONS = {A.CHAT_OPEN, A.CHAT, A.CHAT_SEND}
+
+PROJECT_READS = {A.DETAIL, A.PLAN, A.NOTES, A.PHOTO, A.CHAT}
 FINISHED_ACTIONS = PROJECT_READS | {
+    A.CHAT_OPEN,
     A.SETTINGS,
     A.LINK,
     A.DELETE,

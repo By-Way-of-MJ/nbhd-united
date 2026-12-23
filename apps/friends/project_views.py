@@ -103,6 +103,12 @@ class ProjectDeleteView(ProjectView):
         return Response({"mission_id": str(mission_id), "status": "abandoned"})
 
 
+class ProjectChatView(ProjectView):
+    def post(self, request, mission_id):
+        thread = projects.open_project_chat(self.get_tenant(request), mission_id)
+        return Response({"thread_id": str(thread.id)})
+
+
 class StepBackView(ProjectView):
     """POST: let go of some or all of my open steps, staying in the project."""
 

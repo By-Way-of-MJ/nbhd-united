@@ -41,7 +41,15 @@ from rest_framework.exceptions import ValidationError as BadRequest
 
 from apps.tenants.models import Tenant
 
-from .mission_actions import FINISHED_ACTIONS, MIXED_ACTIONS, OWNER_ACTIONS, PROJECT_READS, STEP_ACTIONS, TASK_ACTIONS
+from .mission_actions import (
+    CHAT_ACTIONS,
+    FINISHED_ACTIONS,
+    MIXED_ACTIONS,
+    OWNER_ACTIONS,
+    PROJECT_READS,
+    STEP_ACTIONS,
+    TASK_ACTIONS,
+)
 from .mission_actions import MissionAction as A
 from .models import (
     CircleMembership,
@@ -750,13 +758,15 @@ def inbound_shared_grants(viewer_tenant, since=None):
 # ── Friend chat data layer (FriendMessage confined here; §2.7/§6) ────────────
 
 
-def assert_participant(viewer_tenant, thread_id) -> FriendThread:
+def assert_participant(viewer_tenant, thread_id, action=A.CHAT) -> FriendThread:
     """Return the FriendThread the viewer is an ACTIVE member of, or raise
     DRF ``NotFound`` (404 — no-reveal, like the PR1 wave IDOR path). A swapped
     ``thread_id`` resolves a real row but fails the membership check and 404s
     without confirming the thread exists. Reads gate on MEMBERSHIP (not edge
     status), so a blocked/revoked neighbor can still read the history — only
-    SENDS freeze (see services.send_friend_message)."""
+    SENDS freeze (see services.send_friend_message). A project thread also
+    requires active membership of its project and the project-chat flag. A
+    finished project still allows reads but refuses sends."""
     from rest_framework.exceptions import NotFound
 
     viewer_id = _tenant_id(viewer_tenant)
@@ -767,6 +777,57 @@ def assert_participant(viewer_tenant, thread_id) -> FriendThread:
     is_member = FriendThreadMembership.objects.filter(thread=thread, tenant_id=viewer_id, left_at__isnull=True).exists()
     if not is_member:
         raise NotFound("No such thread.")
+    if thread.kind == FriendThread.Kind.PROJECT:
+        try:
+            authorize_mission(viewer_tenant, action, {"mission_id": thread.shared_goal_id})
+        except NotFound as exc:
+            raise NotFound("No such thread.") from exc
+    return thread
+
+
+def sync_project_chat(goal):
+    """Match the project thread's members to the project's active members.
+
+    The caller holds the project lock. Returns the thread, or None if it has
+    not been opened yet.
+    """
+    thread = FriendThread.objects.filter(shared_goal=goal).first()
+    if thread is None:
+        return None
+    active = list(mission_memberships().filter(shared_goal=goal, status="active").select_related("user"))
+    active_ids = {member.tenant_id for member in active}
+    rows = {row.tenant_id: row for row in FriendThreadMembership.objects.filter(thread=thread)}
+    FriendThreadMembership.objects.filter(thread=thread, left_at__isnull=True).exclude(tenant_id__in=active_ids).update(
+        left_at=timezone.now()
+    )
+    to_add = [
+        (member, rows.get(member.tenant_id))
+        for member in active
+        if (member.tenant_id not in rows or rows[member.tenant_id].left_at is not None)
+    ]
+    if to_add:
+        # A new member cannot see friend_messages under FORCE RLS until their row exists, so read the cursor as service.
+        with backstop_service_context():
+            latest = latest_seq(thread)
+        for member, row in to_add:
+            if row is None:
+                FriendThreadMembership.objects.create(
+                    thread=thread,
+                    tenant_id=member.tenant_id,
+                    user=member.user,
+                    agent_absorb_enabled=False,
+                    last_read_seq=latest,
+                    last_absorbed_seq=latest,
+                )
+            else:
+                row.left_at = None
+                row.user = member.user
+                row.agent_absorb_enabled = False
+                row.last_read_seq = latest
+                row.last_absorbed_seq = latest
+                row.save(
+                    update_fields=["left_at", "user", "agent_absorb_enabled", "last_read_seq", "last_absorbed_seq"]
+                )
     return thread
 
 
@@ -1930,6 +1991,11 @@ def authorize_mission(actor: Tenant, action: A, scope: dict):
         mission_id = Subquery(target.values("shared_goal_id")[:1])
     missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such mission."
     grant = _project_grant(actor, action, mission_id, lock=lock, missing=missing)
+    if action in CHAT_ACTIONS:
+        from .project_flags import project_chat_enabled
+
+        if not project_chat_enabled(grant.goal):
+            raise NotFound("No such mission.")
     if action == A.NBHD_PROJECT_PROPOSE_CHANGE:
         for change in scope.get("changes", ()):
             bind_project_change(actor, grant.goal, change)

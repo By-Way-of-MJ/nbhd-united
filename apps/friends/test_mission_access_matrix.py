@@ -138,6 +138,15 @@ MATRIX = (
     Route("finish", "POST", M + "finish/", OWNERS, VERSION),
     Route("reopen-project", "POST", M + "reopen/", OWNERS, VERSION),
     Route("delete", "POST", M + "delete/", OWNERS),
+    Route("chat-open", "POST", M + "chat/", ACTIVE),
+    Route("chat", "GET", F + "threads/{thread_id}/messages/", ACTIVE, visible=ACTIVE, marker="chat_message_id"),
+    Route(
+        "chat-send",
+        "POST",
+        F + "threads/{thread_id}/messages/",
+        ACTIVE,
+        {"client_msg_id": "matrix-chat", "text": "Hello"},
+    ),
     Route("promote", "POST", M + "owners/", OWNERS, {"membership_id": "{membership_id}", "role": "owner"}),
     Route("release", "POST", M + "step-back/", ACTIVE, {"steps": [{"step_id": "{step_id}"}]}),
     Route("linked", "GET", F + "projects/linked/", ROLES, visible=ACTIVE),
@@ -256,12 +265,12 @@ ROUTES = {r.name: r for r in MATRIX}
 # so a new URL (even an alias or an unrecognizable name) cannot pass silently.
 NON_MISSION = {
     "GET": """network/ blocked/ profile/ shares/preview/ shares/pending/ absorbed/ threads/
-        threads/{thread_id}/messages/ circles/ circles/{circle_id}/ wormholes/ sky/
+        circles/ circles/{circle_id}/ wormholes/ sky/
         {friendship_id}/galaxy/ invites/{token}/""",
     "POST": """consent/ profile/photo/ waves/ waves/{friendship_id}/accept/ waves/{friendship_id}/decline/
         waves/{friendship_id}/block/ shares/{pending_share_id}/approve/ shares/{pending_share_id}/reject/
         shares/{shared_lesson_id}/adopt/ absorbed/purge-group/ absorbed/{absorbed_item_id}/purge/
-        threads/ threads/{thread_id}/messages/ threads/{thread_id}/read/ circles/ circles/join/
+        threads/ threads/{thread_id}/read/ circles/ circles/join/
         circles/{circle_id}/members/ circles/{circle_id}/leave/ circles/{circle_id}/remove/
         circles/{circle_id}/invite-code/ {friendship_id}/visited/ {friendship_id}/sky/
         {friendship_id}/unblock/ invites/ invites/{token}/claim/""",
@@ -552,6 +561,9 @@ SHARED = (
     db.ContentReport,
     db.PendingProjectAction,
     db.PendingGoalAction,
+    db.FriendThread,
+    db.FriendThreadMembership,
+    db.FriendMessage,
 )
 PRIVATE_ROWS = (
     Task,
@@ -572,6 +584,7 @@ def snapshot(models):
 
 @override_settings(
     PROJECTS_V2_TENANT_IDS="*",
+    PROJECT_CHAT_TENANT_IDS="*",
     STEP_PREP_TENANT_IDS="*",
     NBHD_DISABLE_BACKGROUND_THREADS=True,
     CHAT_SURFACES_TENANT_IDS="*",
@@ -631,6 +644,38 @@ class MissionAccessMatrixTests(TestCase):
         cls.ids["update_id"] = db.SharedGoalUpdate.objects.create(
             shared_goal=cls.project, tenant=owner, user=owner.user, kind="note", text=NOTE
         ).pk
+        cls.chat_thread = db.FriendThread.objects.create(
+            kind=db.FriendThread.Kind.PROJECT, shared_goal=cls.project, created_by=owner
+        )
+        for role in (*ROLES, "target"):
+            person = cls.people[role]
+            db.FriendThreadMembership.objects.create(
+                thread=cls.chat_thread, tenant=person, user=person.user, agent_absorb_enabled=False
+            )
+        chat_message = db.FriendMessage.objects.create(
+            thread=cls.chat_thread,
+            sender_tenant=owner,
+            sender_user=owner.user,
+            client_msg_id="matrix-project-chat",
+            text="Hello project",
+        )
+        cls.ids["chat_message_id"] = chat_message.public_id
+        target = cls.people["target"]
+        cls.foreign_project = db.SharedGoal.objects.create(title="Foreign Orchard", created_by=target)
+        member(cls.foreign_project, target, role="owner")
+        cls.foreign_chat_thread = db.FriendThread.objects.create(
+            kind=db.FriendThread.Kind.PROJECT, shared_goal=cls.foreign_project, created_by=target
+        )
+        db.FriendThreadMembership.objects.create(
+            thread=cls.foreign_chat_thread, tenant=target, user=target.user, agent_absorb_enabled=False
+        )
+        db.FriendMessage.objects.create(
+            thread=cls.foreign_chat_thread,
+            sender_tenant=target,
+            sender_user=target.user,
+            client_msg_id="matrix-foreign-chat",
+            text="Foreign chat",
+        )
         cls.private = {}
         for role in (*ROLES, "target"):
             tenant = cls.people[role]
@@ -675,6 +720,8 @@ class MissionAccessMatrixTests(TestCase):
         source = "target" if foreign else role
         person = self.people[role]
         ids = {**self.ids, **self.private[source], "tenant_id": person.pk, "edge": self.edges[role]}
+        if name in ("chat", "chat-send"):
+            ids["thread_id"] = self.foreign_chat_thread.pk if foreign else self.chat_thread.pk
         # Never-members have no pending row of their own. Try a real foreign ID.
         for key in ("proposal_id", "action_id"):
             ids.setdefault(key, self.private["target"][key])

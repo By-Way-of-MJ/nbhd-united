@@ -1594,9 +1594,10 @@ def _get_or_create_direct_thread(tenant, edge) -> FriendThread:
 
 
 def list_threads(tenant) -> list[dict]:
-    memberships = FriendThreadMembership.objects.filter(tenant=tenant, left_at__isnull=True).select_related(
-        "thread", "thread__friendship"
-    )
+    # Old screens would show a project chat with no name.
+    memberships = FriendThreadMembership.objects.filter(
+        tenant=tenant, left_at__isnull=True, thread__kind__in=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+    ).select_related("thread", "thread__friendship")
     out: list[dict] = []
     for membership in memberships:
         thread = membership.thread
@@ -1633,7 +1634,7 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     target is naturally store-only + notify (no container to touch) — we do NOT
     reject it (design §10); assert_can_write's raise-on-SUSPENDED guards
     container writes, which chat never does, so we gate on are_neighbors."""
-    thread = access.assert_participant(tenant, thread_id)  # PermissionDenied if not a member
+    thread = access.assert_participant(tenant, thread_id, A.CHAT_SEND)
     text = (text or "").strip()
     if not text:
         raise ValidationError("Message text is required.")
@@ -1647,7 +1648,9 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     message, created = access.create_friend_message(thread, tenant, user, client_msg_id.strip(), text)
     if created:
         FriendThread.objects.filter(id=thread.id).update(last_message_at=timezone.now())
-        _notify_friend_message(message)
+        # Project messages get their own push later.
+        if thread.kind != FriendThread.Kind.PROJECT:
+            _notify_friend_message(message)
     return message, created
 
 
@@ -1669,6 +1672,8 @@ def mark_thread_read(tenant, thread_id) -> dict:
 
 def patch_thread_membership(tenant, thread_id, *, muted=None, agent_absorb_enabled=None) -> dict:
     thread = access.assert_participant(tenant, thread_id)
+    if thread.kind == FriendThread.Kind.PROJECT and agent_absorb_enabled:
+        raise ValidationError("Your assistant doesn't read project chats.")
     fields = {}
     if muted is not None:
         fields["muted"] = bool(muted)
@@ -2043,6 +2048,7 @@ def join_mission(tenant, user, mission_id, commitment="") -> dict:
         if commitment:
             membership.commitment = clean_text(commitment, limit=200)
         membership.save(update_fields=["status", "left_at", "commitment", "archived_at"])
+        access.sync_project_chat(mission)
         _append_update(mission, tenant, user, SharedGoalUpdate.Kind.JOINED, text="joined")
     return {"mission_id": str(mission.id), "status": "active"}
 
@@ -2075,6 +2081,7 @@ def leave_mission(tenant, mission_id) -> dict:
     membership.status = "left"
     membership.left_at = timezone.now()
     membership.save(update_fields=["status", "left_at"])
+    access.sync_project_chat(mission)
     _append_update(mission, tenant, None, "member_left", payload={"membership_id": str(membership.id)})
     project_notifications.notify_member_left(
         mission, tenant, released_count=len(released), heir_membership_id=heir.id if heir else None
