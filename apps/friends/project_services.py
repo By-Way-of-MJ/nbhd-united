@@ -94,10 +94,9 @@ def _check_step_version(step, data):
         raise Conflict({"detail": Conflict.default_detail, "version": step.version})
 
 
-def get_plan(tenant, mission_id):
+def _plan_for_grant(tenant, grant):
     from apps.common.tenant_tz import tenant_tz
 
-    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
     goal, member = grant.goal, grant.member
     plan = plan_projection.build_plan(
         access.project_snapshot(goal, viewer=tenant), today=timezone.now().astimezone(tenant_tz(tenant)).date()
@@ -114,12 +113,20 @@ def get_plan(tenant, mission_id):
     return plan
 
 
-def plan_chat(tenant, mission_id):
-    try:
-        grant = access.authorize_mission(tenant, A.CHAT, {"mission_id": mission_id})
-    except NotFound:
-        return None
-    return public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
+def get_plan(tenant, mission_id):
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    return _plan_for_grant(tenant, grant)
+
+
+def get_plan_and_chat(tenant, mission_id):
+    from .project_flags import project_chat_enabled
+
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    plan = _plan_for_grant(tenant, grant)
+    chat = None
+    if project_chat_enabled(grant.goal):
+        chat = public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
+    return plan, chat
 
 
 @transaction.atomic

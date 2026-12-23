@@ -478,6 +478,40 @@ class ProjectChatPlanTests(_Base):
         plan = project_services.get_plan(owner, project.id)
         self.assertNotIn("chat", plan)
 
+    def test_plan_chat_queries_add_nothing_while_switched_off(self):
+        owner, other = self.person("queries_owner"), self.person("queries_member")
+        project = project_of(owner)
+        member(project, owner, role="owner")
+        member(project, other)
+        client = _http(owner)
+        plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
+
+        with CaptureQueriesContext(connection) as setup_queries:
+            setup = client.options(plan_url)
+        self.assertEqual(setup.status_code, 200)
+        with CaptureQueriesContext(connection) as service_queries:
+            project_services.get_plan(owner, project.id)
+
+        with override_settings(PROJECT_CHAT_TENANT_IDS=""), CaptureQueriesContext(connection) as off_queries:
+            off = client.get(plan_url)
+        self.assertEqual(off.status_code, 200)
+        self.assertNotIn("chat", off.json())
+
+        expected = setup_queries.captured_queries + service_queries.captured_queries
+        self.assertEqual(len(off_queries.captured_queries), len(expected))
+        for table in ("friend_threads", "friend_thread_memberships", "shared_goal_memberships", "tenants_tenant"):
+            with self.subTest(table=table):
+                self.assertEqual(
+                    sum(f'"{table}"' in query["sql"] for query in off_queries.captured_queries),
+                    sum(f'"{table}"' in query["sql"] for query in expected),
+                )
+
+        with CaptureQueriesContext(connection) as on_queries:
+            on = client.get(plan_url)
+        self.assertEqual(on.status_code, 200)
+        self.assertIn("chat", on.json())
+        self.assertEqual(len(on_queries.captured_queries), 14)
+
     def test_join_while_switch_empty_reads_existing_messages(self):
         owner, joiner = self.person("f_owner"), self.person("f_joiner")
         _edge(owner, joiner)
