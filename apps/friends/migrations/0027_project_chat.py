@@ -11,6 +11,8 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        # Give up after 5s instead of blocking chat behind a busy table.
+        migrations.RunSQL("SET LOCAL lock_timeout = '5s';", migrations.RunSQL.noop),
         migrations.AddField(
             model_name="friendmessage",
             name="kind",

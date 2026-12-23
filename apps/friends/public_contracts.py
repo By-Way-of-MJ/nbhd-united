@@ -78,7 +78,7 @@ _MEMBER_FIELDS = (
     "hue",
     "photo_url",
 )
-_SELF_FIELDS = ("muted", "archived", "linked_goal_id", "linked_goal_title")
+_SELF_FIELDS = ("muted", "archived", "finish_asked", "linked_goal_id", "linked_goal_title")
 _STEP_FIELDS = STEP_COLUMNS + (
     "can_edit",
     "can_delete",

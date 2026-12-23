@@ -88,6 +88,15 @@ class ChatMessageSendHourThrottle(_UserScopedThrottle):
     rate = "300/hour"
 
 
+class AssistantReportHourThrottle(_UserScopedThrottle):
+    """Bounds how many assistant-message reports one person can file per hour.
+    A report is a low-volume, deliberate action; this only stops a runaway or
+    abusive client from flooding the operator alert path."""
+
+    scope = "assistant_report_hour"
+    rate = "30/hour"
+
+
 class ChatPrewarmThrottle(_UserScopedThrottle):
     """Opening Chat fires a best-effort wake. Each call can cost a container
     cold start, so cap per-user opens well above human tap rate while the

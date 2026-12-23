@@ -19,6 +19,7 @@ uses the existing comma-list helper (empty denies all; exact `*` enables all).
 | POST | `missions/<id>/steps/<step_id>/second-look/` | Active member; `{"on": bool}` (rules below) |
 | POST | `missions/<id>/steps/<step_id>/confirm/` | Active member who did not do the step |
 | POST | `missions/<id>/steps/<step_id>/question/` | Active member; optional `note` (200) |
+| POST | `missions/<id>/ask-finish/` | Active member when every step is done or skipped (at least one done); owners get 403 |
 | POST | `missions/<id>/steps/<step_id>/keep/` | Active, accepted step owner |
 | POST | `missions/<id>/step-back/` | Active member; `{"all": true}` or `{"steps": [{"step_id", "note"?}]}` |
 | POST | `missions/<id>/owners/` | Project owner; `membership_id`, `role`: owner or member |
@@ -30,9 +31,9 @@ uses the existing comma-list helper (empty denies all; exact `*` enables all).
 The plan contains member identity (`id`, `handle`, `display_name`, `hue`, role,
 status), `my_membership_id`, `my_role`, ordered milestones and
 steps, assignment states/counters, and dependency edges. Private Task fields and
-IDs are excluded. Only the caller's membership includes `muted` and `archived`; they
-are absent from other members, including their identity in step owners. No journal
-rows are read by the projection.
+IDs are excluded. Only the caller's membership includes `muted`, `archived` and
+`finish_asked`; they are absent from other members, including their identity in step
+owners. No journal rows are read by the projection.
 
 Step PATCH and DELETE require active membership and at least one of:
 
@@ -186,6 +187,12 @@ is `in_review`. It never confirms itself. Clients that predate
 `step_questioned` update and pushes the step's owners — or the project's owners
 when nobody holds it any more — that someone asked (never the note). One per member, per step, per day. It never reopens the step.
 
+**Asking an owner to finish.** `ask-finish/` on a project whose every step is
+`done` or `skipped` (at least one `done`) records a `finish_asked` update and
+pushes the project's owners that a member asked them to finish it. It never
+finishes the project. One per member, per project, per day; a repeat is a quiet
+success. Owners cannot ask (403), and a finished project returns 409.
+
 **Needs someone.** Each plan step carries `attention`: `needs_look` (in review),
 `open_again` (no owner, someone released it), `unowned_due` (no owner, due within
 two days or past), `overdue` (owned, three or more days past due, and no owner
@@ -203,12 +210,14 @@ carries it.
 **Chat pushes.** A new project chat message pushes the other active project
 members who are in that chat, once each. The push says only `New message from
 <name> in “<project>”` — never the message text. A newer message replaces the
-older one on the lock screen. Muting the project or muting the chat silences it.
+older one on the lock screen. Muting the project, muting the chat or archiving the
+project silences it.
 The project chat switch, membership, mutes, blocks and deletion are all read
 again at the moment of sending.
 
 **Archive.** `PATCH missions/<id>/membership/` also accepts `archived` (boolean):
 the caller puts the project away for themselves. It never changes the project, its
-status, other members, pushes or permissions. Only the caller's own plan membership
-carries `archived` (a boolean), and the PATCH returns it only when the request
-included it.
+status, other members or permissions. It quiets the project's chat for the caller
+only: every other alert from the project still arrives. Only the caller's own plan membership
+carries `archived` and `finish_asked` (booleans); the PATCH returns `archived` only
+when the request included it.

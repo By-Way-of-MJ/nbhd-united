@@ -1,5 +1,6 @@
-# Re-apply the public-schema RLS lockdown after friends 0027 added the project
-# chat thread link and message kind (docs/agents/workflow.md pre-push item 4).
+# Re-apply the public-schema RLS lockdown after router 0043
+# ``appchatmessage_moderation_blocked`` and 0044 ``assistantreplyreport``
+# (docs/agents/workflow.md pre-push item 4).
 
 from importlib import import_module
 
@@ -8,7 +9,7 @@ from django.db import migrations
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("friends", "0027_project_chat"),
+        ("router", "0044_assistantreplyreport"),
         ("tenants", "0196_relock_after_project_archive"),
     ]
 

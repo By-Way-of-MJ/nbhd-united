@@ -166,6 +166,7 @@ urlpatterns += [
         {"action": "cancel-invite"},
     ),
     path("missions/<uuid:mission_id>/finish/", project_views.ProjectLifecycleView.as_view(), {"action": "finish"}),
+    path("missions/<uuid:mission_id>/ask-finish/", project_views.AskFinishView.as_view()),
     path("missions/<uuid:mission_id>/reopen/", project_views.ProjectLifecycleView.as_view(), {"action": "reopen"}),
     path("missions/<uuid:mission_id>/delete/", project_views.ProjectDeleteView.as_view()),
     path("missions/<uuid:mission_id>/step-back/", project_views.StepBackView.as_view()),

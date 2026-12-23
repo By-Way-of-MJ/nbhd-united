@@ -563,3 +563,6 @@ class ProjectChatRuleTablesTests(TestCase):
         for table in self.RULE_TABLES:
             with self.subTest(table=table):
                 self.assertEqual(self._policy_rows(table), [])
+
+    def test_project_chat_policy_exists_after_migrations(self):
+        self.assertIn(("friends_friend_messages_project_sel",), self._policy_rows("friend_messages"))
