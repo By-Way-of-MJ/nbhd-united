@@ -94,10 +94,9 @@ def _check_step_version(step, data):
         raise Conflict({"detail": Conflict.default_detail, "version": step.version})
 
 
-def get_plan(tenant, mission_id):
+def _plan_for_grant(tenant, grant):
     from apps.common.tenant_tz import tenant_tz
 
-    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
     goal, member = grant.goal, grant.member
     plan = plan_projection.build_plan(
         access.project_snapshot(goal, viewer=tenant), today=timezone.now().astimezone(tenant_tz(tenant)).date()
@@ -114,12 +113,22 @@ def get_plan(tenant, mission_id):
     return plan
 
 
-def plan_chat(tenant, mission_id):
-    try:
-        grant = access.authorize_mission(tenant, A.CHAT, {"mission_id": mission_id})
-    except NotFound:
-        return None
-    return public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
+def get_plan(tenant, mission_id):
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    return _plan_for_grant(tenant, grant)
+
+
+def get_plan_and_chat(tenant, mission_id):
+    from .project_flags import project_chat_enabled
+
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    plan = _plan_for_grant(tenant, grant)
+    chat = None
+    if project_chat_enabled(grant.goal):
+        active_members = sum(member["status"] == "active" for member in plan["members"])
+        if active_members > 1 or access.project_chat_has_messages(grant.goal):
+            chat = public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
+    return plan, chat
 
 
 @transaction.atomic
@@ -145,6 +154,23 @@ def finish_project(tenant, user, mission_id, data, *, reopen=False):
         "finished_at": goal.achieved_at,
         "version": goal.version,
     }
+
+
+@transaction.atomic
+def ask_to_finish(tenant, user, mission_id):
+    """Ask the owners to mark an all-done project finished. One per member per
+    project per day; it never finishes the project. The activity row is what a
+    future project chat can show."""
+    goal = access.authorize_mission(tenant, A.ASK_FINISH, {"mission_id": mission_id}).goal
+    statuses = list(access.project_steps(goal).values_list("status", flat=True))
+    if not statuses or any(status not in {"done", "skipped"} for status in statuses) or "done" not in statuses:
+        raise ValidationError("You can ask once every step is done.")
+    if access.recent_finish_asks(goal, tenant.id).exists():
+        return
+    services._append_update(goal, tenant, user, access.FINISH_ASKED)
+    from .project_notifications import notify_finish_ask
+
+    notify_finish_ask(goal, tenant)
 
 
 MAX_PROJECT_PEOPLE = 12
