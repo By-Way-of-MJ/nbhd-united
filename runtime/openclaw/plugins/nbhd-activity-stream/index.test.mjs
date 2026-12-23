@@ -266,3 +266,343 @@ test("before_tool_call still posts a body with no step key", async (t) => {
     session_key: "session-before",
   });
 });
+
+// --- Honest steps: real failure shapes, guards, moved kinds ---
+
+import registerFuelTools from "../nbhd-fuel-tools/index.js";
+import registerDatebookTools from "../nbhd-datebook-tools/index.js";
+
+function useStepRuntimeEnv(t) {
+  const prev = {
+    base: process.env.NBHD_API_BASE_URL,
+    tenant: process.env.NBHD_TENANT_ID,
+    key: process.env.NBHD_INTERNAL_API_KEY,
+  };
+  process.env.NBHD_API_BASE_URL = "https://runtime.step-shapes.test";
+  process.env.NBHD_TENANT_ID = "tenant-step-shapes";
+  process.env.NBHD_INTERNAL_API_KEY = "internal-key-step-shapes";
+  t.after(() => {
+    if (prev.base === undefined) delete process.env.NBHD_API_BASE_URL;
+    else process.env.NBHD_API_BASE_URL = prev.base;
+    if (prev.tenant === undefined) delete process.env.NBHD_TENANT_ID;
+    else process.env.NBHD_TENANT_ID = prev.tenant;
+    if (prev.key === undefined) delete process.env.NBHD_INTERNAL_API_KEY;
+    else process.env.NBHD_INTERNAL_API_KEY = prev.key;
+  });
+}
+
+function fetchStepResponse(log, status, body) {
+  const text = JSON.stringify(body);
+  return async (url, init) => {
+    log.push({ url: String(url), init });
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      statusText: status >= 200 && status < 300 ? "OK" : "Error",
+      headers: { get: () => null },
+      async text() {
+        return text;
+      },
+      async json() {
+        return JSON.parse(text);
+      },
+    };
+  };
+}
+
+async function loadRealPluginTools(registerFn, toolContext = { messageChannel: "ios" }) {
+  const tools = new Map();
+  const api = {
+    pluginConfig: { apiBaseUrl: "https://runtime.step-shapes.test" },
+    registerTool(definition) {
+      const resolved = typeof definition === "function" ? definition(toolContext) : definition;
+      if (resolved && typeof resolved.name === "string") tools.set(resolved.name, resolved);
+    },
+    on() {},
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+  };
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    await registerFn(api);
+  } finally {
+    console.log = originalLog;
+  }
+  return tools;
+}
+
+async function runToolQuietly(tool, callId, params) {
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    return await tool.execute(callId, params);
+  } finally {
+    console.log = originalLog;
+  }
+}
+
+test("real fuel plugin failure payload is a failed fitness_saved step and success is ok", async (t) => {
+  useStepRuntimeEnv(t);
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+  const tools = await loadRealPluginTools(registerFuelTools);
+  const tool = tools.get("nbhd_fuel_log_workout");
+  assert.ok(tool, "nbhd_fuel_log_workout must be registered");
+  const calls = [];
+
+  globalThis.fetch = fetchStepResponse(calls, 400, {
+    error: "validation_failed",
+    detail: "workout is invalid",
+  });
+  const failed = await runToolQuietly(tool, "fuel-failed", { activity: "Arms" });
+  assert.equal(calls.length, 1, "failed fuel save must reach fetch");
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_fuel_log_workout", result: failed }),
+    { kind: "fitness_saved", ok: false },
+  );
+
+  globalThis.fetch = fetchStepResponse(calls, 200, { ok: true, workout: { id: "w-1" } });
+  const saved = await runToolQuietly(tool, "fuel-saved", { activity: "Arms" });
+  assert.equal(calls.length, 2, "successful fuel save must reach fetch");
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_fuel_log_workout", result: saved }),
+    { kind: "fitness_saved", ok: true },
+  );
+});
+
+test("real datebook plugin create states map to pending null, executed ok, denied failed", async (t) => {
+  useStepRuntimeEnv(t);
+  const prevFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+  });
+  const tools = await loadRealPluginTools(registerDatebookTools, { messageChannel: "ios" });
+  const tool = tools.get("nbhd_datebook_add_event");
+  assert.ok(tool, "nbhd_datebook_add_event must be registered");
+  const calls = [];
+  const item = (title) => ({
+    title,
+    time: { kind: "all_day", start_date: "2099-01-01", end_date_exclusive: "2099-01-02" },
+  });
+
+  for (const [state, status, expected] of [
+    ["approval_pending", 202, null],
+    ["executed", 200, { kind: "calendar_saved", ok: true }],
+    ["denied", 200, { kind: "calendar_saved", ok: false }],
+  ]) {
+    globalThis.fetch = fetchStepResponse(calls, status, {
+      state,
+      approval_surface: "app",
+      command_id: `cmd-${state}`,
+    });
+    const before = calls.length;
+    const result = await runToolQuietly(tool, `datebook-${state}`, {
+      items: [item(`Plan ${state}`)],
+      direct_user_originated: true,
+    });
+    assert.equal(calls.length, before + 1, `datebook ${state} must reach fetch`);
+    assert.deepEqual(
+      plugin.stepForEvent({ toolName: "nbhd_datebook_add_event", result }),
+      expected,
+      state,
+    );
+  }
+});
+
+const CALENDAR_SAVED_STATES = [
+  ["executed", { kind: "calendar_saved", ok: true }],
+  ["failed", { kind: "calendar_saved", ok: false }],
+  ["denied", { kind: "calendar_saved", ok: false }],
+  ["cancelled", { kind: "calendar_saved", ok: false }],
+  ["expired", { kind: "calendar_saved", ok: false }],
+  ["command_expired", { kind: "calendar_saved", ok: false }],
+  ["stale_review", { kind: "calendar_saved", ok: false }],
+  ["undeliverable", { kind: "calendar_saved", ok: false }],
+  ["daily_command_cap", { kind: "calendar_saved", ok: false }],
+  ["datebook_disabled", { kind: "calendar_saved", ok: false }],
+  ["scope_not_enabled", { kind: "calendar_saved", ok: false }],
+  ["approval_pending", null],
+  ["some_unknown_state", null],
+];
+
+for (const [state, expected] of CALENDAR_SAVED_STATES) {
+  test(`calendar_saved details.state=${state} -> ${JSON.stringify(expected)}`, () => {
+    assert.deepEqual(
+      plugin.stepForEvent({
+        toolName: "nbhd_datebook_add_event",
+        result: { details: { state } },
+      }),
+      expected,
+    );
+  });
+}
+
+test("calendar_saved with no details.state -> null", () => {
+  assert.equal(
+    plugin.stepForEvent({ toolName: "nbhd_datebook_add_event", result: { details: {} } }),
+    null,
+  );
+  assert.equal(plugin.stepForEvent({ toolName: "nbhd_datebook_add_event" }), null);
+});
+
+test("rule 1 failure beats a calendar_saved state", () => {
+  assert.deepEqual(
+    plugin.stepForEvent({
+      toolName: "nbhd_datebook_add_event",
+      result: { details: { state: "executed", json: { error: "boom" } } },
+    }),
+    { kind: "calendar_saved", ok: false },
+  );
+});
+
+const SCHEDULE_SAVED_CASES = [
+  ["json.state pending_approval", { details: { json: { state: "pending_approval" } } }, null],
+  [
+    "json.state approval_undeliverable",
+    { details: { json: { state: "approval_undeliverable" } } },
+    null,
+  ],
+  [
+    "json.execution failed",
+    { details: { json: { execution: "failed" } } },
+    { kind: "schedule_saved", ok: false },
+  ],
+  ["json.execution queued", { details: { json: { execution: "queued" } } }, null],
+  [
+    "json.execution executed",
+    { details: { json: { execution: "executed" } } },
+    { kind: "schedule_saved", ok: true },
+  ],
+];
+
+for (const [name, fields, expected] of SCHEDULE_SAVED_CASES) {
+  test(`schedule_saved ${name} -> ${JSON.stringify(expected)}`, () => {
+    assert.deepEqual(
+      plugin.stepForEvent({ toolName: "nbhd_cron_create_pure_reminder", result: fields }),
+      expected,
+    );
+  });
+}
+
+const JOURNAL_FAILURE_SHAPES = [
+  ["event.error is a non-empty string", { error: "boom" }],
+  ["details.status is error", { result: { details: { status: "error" } } }],
+  ["details.error is truthy", { result: { details: { error: "validation_failed" } } }],
+  ["details.json.error is truthy", { result: { details: { json: { error: "validation_failed" } } } }],
+  ["details.ok is false", { result: { details: { ok: false } } }],
+  ["details.json.ok is false", { result: { details: { json: { ok: false } } } }],
+];
+
+for (const [name, fields] of JOURNAL_FAILURE_SHAPES) {
+  test(`nbhd_journal_search failure shape: ${name}`, () => {
+    assert.deepEqual(
+      plugin.stepForEvent({ toolName: "nbhd_journal_search", ...fields }),
+      { kind: "journal", ok: false },
+    );
+  });
+}
+
+const SAFE_DETAIL_CASES = [
+  ["details missing", {}],
+  ["details null", { details: null }],
+  ["details is a string", { details: "oops" }],
+  ["details.json null", { details: { json: null } }],
+  ["details.json is a string", { details: { json: "oops" } }],
+];
+
+for (const [name, result] of SAFE_DETAIL_CASES) {
+  test(`stepForEvent stays safe when ${name}`, () => {
+    assert.deepEqual(
+      plugin.stepForEvent({ toolName: "nbhd_journal_search", result }),
+      { kind: "journal", ok: true },
+    );
+  });
+}
+
+test("after_tool_call suppresses announce: run ids and sends for chatcmpl_ run ids", async (t) => {
+  const calls = [];
+  const { handlers } = withPluginHarness(t, (url, init) => {
+    calls.push({ url: String(url), init });
+    return Promise.resolve({ ok: true });
+  });
+  const announceRunId = REAL_FIXTURE.before_prompt_build.ctx.runId;
+  const chatRunId = REAL_FIXTURE.accepted_spawn.event.runId;
+  assert.ok(announceRunId.startsWith("announce:v1:"), "fixture run id must be an announce run");
+  assert.ok(chatRunId.startsWith("chatcmpl_"), "fixture run id must be a chatcmpl run");
+  const event = {
+    toolName: "nbhd_journal_search",
+    params: { query: "desk" },
+    result: { details: {} },
+  };
+
+  assert.equal(
+    handlers.after_tool_call(event, { runId: announceRunId, sessionKey: "session-announce" }),
+    undefined,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 0, "announce: run must not post a progress step");
+
+  assert.equal(
+    handlers.after_tool_call(event, { runId: chatRunId, sessionKey: "session-chat" }),
+    undefined,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1, "chatcmpl_ run must post exactly one progress step");
+});
+
+test("after_tool_call also reads the run id from the event when ctx has none", async (t) => {
+  const calls = [];
+  const { handlers } = withPluginHarness(t, (url, init) => {
+    calls.push({ url: String(url), init });
+    return Promise.resolve({ ok: true });
+  });
+  const announceRunId = REAL_FIXTURE.before_prompt_build.ctx.runId;
+  const chatRunId = REAL_FIXTURE.accepted_spawn.event.runId;
+  const event = {
+    toolName: "nbhd_journal_search",
+    params: { query: "desk" },
+    result: { details: {} },
+  };
+
+  handlers.after_tool_call({ ...event, runId: announceRunId }, { sessionKey: "s" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 0, "announce: event run id must not post a progress step");
+
+  handlers.after_tool_call({ ...event, runId: chatRunId }, { sessionKey: "s" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 1, "chatcmpl_ event run id must post exactly one progress step");
+});
+
+test("moved kinds: projects_draft, gravity finance, suggest tools silent", () => {
+  for (const id of [
+    "nbhd_project_draft",
+    "nbhd_project_propose_change",
+    "nbhd_propose_mission_task",
+  ]) {
+    assert.deepEqual(plugin.stepForEvent({ toolName: id }), { kind: "projects_draft", ok: true }, id);
+  }
+  assert.deepEqual(plugin.stepForEvent({ toolName: "nbhd_gravity_query" }), {
+    kind: "finance",
+    ok: true,
+  });
+  for (const id of ["nbhd_lesson_suggest", "nbhd_purpose_propose"]) {
+    assert.equal(plugin.stepForEvent({ toolName: id }), null, id);
+  }
+});
+
+test("payoff tool is finance_saved only when params.save is true", () => {
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_finance_calculate_payoff", params: { save: true } }),
+    { kind: "finance_saved", ok: true },
+  );
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_finance_calculate_payoff", params: { save: false } }),
+    { kind: "finance", ok: true },
+  );
+  assert.deepEqual(
+    plugin.stepForEvent({ toolName: "nbhd_finance_calculate_payoff" }),
+    { kind: "finance", ok: true },
+  );
+});
