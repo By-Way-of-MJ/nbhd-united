@@ -1431,11 +1431,22 @@ def mission_memberships(*, for_delivery=False):
 # Internal throttle records use the existing activity clock but are never member activity.
 STEP_PUSH_RECEIPT_KINDS = ("step_changed_push", "step_cancelled_push")
 STEP_CHANGE_PUSH, STEP_CANCEL_PUSH = STEP_PUSH_RECEIPT_KINDS
+# An ordinary activity kind; no schema change needed (`kind` is a free CharField in the database).
+FINISH_ASKED = "finish_asked"
 
 
 def mission_updates_all():
     """Mission activity across all authors, excluding internal push receipts."""
     return SharedGoalUpdate.objects.exclude(kind__in=STEP_PUSH_RECEIPT_KINDS)
+
+
+def recent_finish_asks(goal, tenant_id):
+    return mission_updates_all().filter(
+        shared_goal=goal,
+        tenant_id=tenant_id,
+        kind=FINISH_ASKED,
+        created_at__gte=timezone.now() - timedelta(days=1),
+    )
 
 
 def step_push_receipts():
@@ -1658,6 +1669,8 @@ def _bind_children(actor, action, scope, grant):
     goal, member = grant.goal, grant.member
     if action in OWNER_ACTIONS and not can_edit_project(member.role):
         raise Forbidden(OWNER_ACTIONS[action])
+    if action == A.ASK_FINISH and can_edit_project(member.role):
+        raise Forbidden("You can mark this project finished yourself.")
     if action in {A.CREATE_STEP, A.EDIT_STEP} and scope.get("milestone_id"):
         _item(project_milestones(goal), scope["milestone_id"])
     if action in STEP_ACTIONS:
@@ -2303,12 +2316,13 @@ def project_snapshot(goal, *, viewer):
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
     """
+    viewer_id = _tenant_id(viewer)
     members = list(
         mission_memberships()
         .filter(shared_goal=goal)
-        .values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id")
+        .annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id)))
+        .values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked")
     )
-    viewer_id = _tenant_id(viewer)
     viewer_member = next((m for m in members if m["tenant_id"] == viewer_id and m["status"] == "active"), None)
     if viewer_member is None:
         raise NotFound("No such mission.")
@@ -2350,6 +2364,7 @@ def project_snapshot(goal, *, viewer):
             person.update(
                 muted=member["muted"],
                 archived=member["archived_at"] is not None,
+                finish_asked=bool(member["finish_asked"]),
                 linked_goal_id=member["linked_goal_id"],
                 linked_goal_title=_own_goal_title(viewer, member["linked_goal_id"]),
             )

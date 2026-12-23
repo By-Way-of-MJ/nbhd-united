@@ -18,6 +18,7 @@ ATTENTION_KINDS = (
     "step_unblocked",
     "step_needs_look",
     "step_question",
+    "finish_ask",
     "prep_result",
 )
 QUIET_KINDS = (
