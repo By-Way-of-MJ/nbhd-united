@@ -29,6 +29,7 @@ class MissionAction(StrEnum):
     REMOVE = "remove"
     CANCEL = "cancel"
     FINISH = "finish"
+    ASK_FINISH = "ask-finish"
     REOPEN_PROJECT = "reopen-project"
     DELETE = "delete"
     CHAT_OPEN = "chat-open"

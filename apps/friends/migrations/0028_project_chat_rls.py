@@ -27,10 +27,12 @@ REVERSE_SQL = "DROP POLICY IF EXISTS friends_friend_messages_project_sel ON frie
 class Migration(migrations.Migration):
     dependencies = [
         ("friends", "0027_project_chat"),
-        ("tenants", "0197_relock_after_project_chat"),
+        ("tenants", "0198_relock_after_project_chat"),
     ]
 
     operations = [
+        # Give up after 5s instead of blocking chat behind a busy table.
+        migrations.RunSQL("SET LOCAL lock_timeout = '5s';", migrations.RunSQL.noop),
         migrations.AddConstraint(
             model_name="friendthread",
             constraint=models.CheckConstraint(
