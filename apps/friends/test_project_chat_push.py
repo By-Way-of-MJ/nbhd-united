@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from . import access, project_notifications, project_services, services
 from .models import FriendThreadMembership, SharedGoal, SharedGoalMembership
+from .project_flags import project_chat_enabled
 from .test_pr6 import _edge
 from .test_pr8 import _AppUserRoleMixin
 from .test_project_chat import SETTINGS, _Base, member, project_of
@@ -399,6 +400,24 @@ class ProjectChatPushTests(_Base):
         self.assertIsNotNone(claimed)
         _claimed_message, _claimed_goal, recipients = claimed
         self.assertEqual([membership.tenant_id for membership in recipients], [other.id])
+
+    def test_p_claim_project_message_push_does_not_load_creator(self):
+        owner, target, other, goal, thread, _ = self._members_and_chat("p")
+        message, _ = self.send(owner, thread, "p-1", "Hello")
+        with access.backstop_service_context():
+            claimed = access.claim_project_message_push(message.seq)
+        self.assertIsNotNone(claimed)
+        claimed_message, goal, recipients = claimed
+        self.assertCountEqual(
+            [membership.tenant_id for membership in recipients],
+            [target.id, other.id],
+        )
+        self.assertIn("shared_goal", claimed_message.thread._state.fields_cache)
+        self.assertNotIn("created_by", goal._state.fields_cache)
+        with self.assertNumQueries(0):
+            self.assertEqual(goal.title, "Garden")
+            self.assertIsNotNone(goal.id)
+            self.assertTrue(project_chat_enabled(goal))
 
     def test_archived_member_gets_no_push_and_the_others_do(self):
         owner, target, other, goal, thread, _ = self._members_and_chat("arc")

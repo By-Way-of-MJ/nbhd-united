@@ -1159,7 +1159,7 @@ def claim_project_message_push(seq):
             deleted_at__isnull=True,
             thread__kind=FriendThread.Kind.PROJECT,
         )
-        .select_related("thread__shared_goal__created_by")
+        .select_related("thread__shared_goal")
         .first()
     )
     if message is None:
