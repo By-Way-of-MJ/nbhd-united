@@ -2811,7 +2811,7 @@ def my_active_project_memberships(tenant, *, include_finished=False):
             status="active",
             shared_goal__status__in=["active", "achieved"] if include_finished else ["active"],
         )
-        .select_related("shared_goal", "shared_goal__created_by")
+        .select_related("shared_goal")
     )
 
 
