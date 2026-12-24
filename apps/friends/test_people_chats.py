@@ -23,6 +23,7 @@ from .models import (
     SharedGoal,
     SharedGoalMembership,
 )
+from .project_flags import project_chat_enabled
 from .test_pr6 import _profile, _tenant
 
 SETTINGS = {
@@ -609,3 +610,22 @@ class PeopleChatsTest(TestCase):
 
         self.assertEqual(len(small), len(large))
         self.assertEqual(len(large), 10)
+
+    def test_project_memberships_do_not_load_the_creator(self):
+        me = self.person("joinme")
+        other = self.person("joinother")
+        self.project(me, other, title="Join Project")
+
+        with CaptureQueriesContext(connection) as queries:
+            memberships = list(access.my_active_project_memberships(me))
+
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(len(memberships), 1)
+        membership = memberships[0]
+        self.assertIn("shared_goal", membership._state.fields_cache)
+        goal = membership.shared_goal
+        self.assertIsNotNone(goal)
+        self.assertNotIn("created_by", goal._state.fields_cache)
+        with self.assertNumQueries(0):
+            for membership in memberships:
+                project_chat_enabled(membership.shared_goal)
