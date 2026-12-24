@@ -18,6 +18,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
@@ -1268,8 +1269,14 @@ def _known_name_edge_anchor(edge_char: str) -> str:
     return "" if contains_cjk(edge_char) else r"\b"
 
 
+@lru_cache(maxsize=4096)
 def known_name_pattern(original: str) -> re.Pattern:
-    """Compile the exact conditional-boundary matcher used for substitution."""
+    """Compile the exact conditional-boundary matcher used for substitution.
+
+    Cached because every authored field walks the tenant's whole name list.
+    ``re``'s own cache holds 512 patterns, so a longer list evicted itself and
+    recompiled every name for every field (~30 ms per field at 1,100 names).
+    """
     esc = re.escape(original)
     left = _known_name_edge_anchor(original[:1])
     right = _known_name_edge_anchor(original[-1:])
@@ -1754,15 +1761,16 @@ def redact_user_message_checked(
 
     _reset_neural_detector_outcome()
     try:
-        redacted = _redact_user_message(
-            text,
-            tenant,
-            policy,
-            allow_user_name=allow_user_name,
-            mint=mint,
-            ingress=ingress,
-            **({"background": True} if background else {}),
-        )
+        with _detecting_for(tenant):
+            redacted = _redact_user_message(
+                text,
+                tenant,
+                policy,
+                allow_user_name=allow_user_name,
+                mint=mint,
+                ingress=ingress,
+                **({"background": True} if background else {}),
+            )
     except Exception as exc:
         if mint == MINT_REDACT_ONLY:
             # Detector exceptions may contain the private input; context readers
@@ -2278,6 +2286,20 @@ def _has_adjacent_address_label(ent: dict, model_results: list[dict], max_gap: i
 
 
 _detection_cache = ContextVar("pii_detection_cache", default=None)
+# Tenant whose text is being checked. The shared detector only remembers answers
+# for scoped calls, and never shares them between scopes.
+_detection_scope: ContextVar[str | None] = ContextVar("pii_detection_scope", default=None)
+
+
+@contextmanager
+def _detecting_for(tenant):
+    """Scope detector calls inside the block to one tenant."""
+    tenant_id = getattr(tenant, "pk", None)
+    token = _detection_scope.set(str(tenant_id) if tenant_id else None)
+    try:
+        yield
+    finally:
+        _detection_scope.reset(token)
 
 
 @contextmanager
@@ -2346,8 +2368,8 @@ def _detect_pii(
             else:
                 from apps.pii.shared_client import SharedPiiPipeline
 
-                if background and isinstance(pii_pipeline, SharedPiiPipeline):
-                    model_results = pii_pipeline(detect_text, background=True)
+                if isinstance(pii_pipeline, SharedPiiPipeline):
+                    model_results = pii_pipeline(detect_text, background=background, scope=_detection_scope.get())
                 else:
                     model_results = pii_pipeline(detect_text)
                 if cached is not None:
