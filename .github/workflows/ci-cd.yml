@@ -281,6 +281,7 @@ jobs:
           node --test runtime/openclaw/tool-logger.test.js
           node --test runtime/openclaw/plugins/nbhd-journal-tools/schema.test.mjs
           node --test runtime/openclaw/plugins/nbhd-settings-tools/schema.test.mjs
+          node --test runtime/openclaw/plugins/nbhd-activity-stream/index.test.mjs
           node --test runtime/openclaw/plugins/nbhd-automation-tools/schema.test.mjs
           node --test runtime/openclaw/nbhd-cron-sync.test.mjs
           node --test runtime/openclaw/plugins/nbhd-google-tools/
