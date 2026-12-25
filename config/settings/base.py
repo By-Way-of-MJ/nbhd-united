@@ -169,6 +169,10 @@ _test_db_name = env("DJANGO_TEST_DB_NAME", default=None)
 if _test_db_name:
     DATABASES["default"].setdefault("TEST", {})["NAME"] = _test_db_name
 
+# Send a screen's independent reads in one database round trip (apps/common/db_batch.py).
+# Off = the same reads one at a time: slower, no other difference.
+DB_FETCH_TOGETHER = env.bool("DB_FETCH_TOGETHER", default=True)
+
 # Custom user model
 AUTH_USER_MODEL = "tenants.User"
 
