@@ -962,6 +962,13 @@ class AppChatMessage(models.Model):
         help_text="Monotonic sequence of the latest partial_text write; a stale/duplicate "
         "post (seq <= this) is ignored so out-of-order events can't rewind the stream.",
     )
+    steps = models.JSONField(
+        default=list,
+        db_default=[],
+        blank=True,
+        help_text="Ordered completed progress steps reported for the in-flight turn: "
+        "a bounded list of validated {'kind', 'ok'} entries, oldest first.",
+    )
     notified_at = models.DateTimeField(
         null=True,
         blank=True,
