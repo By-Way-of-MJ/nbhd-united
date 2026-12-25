@@ -53,37 +53,33 @@ def _offer():
     return FreeModelOffer.load()
 
 
-def offer_is_active() -> bool:
-    """True when the free promo is currently the advertised default."""
-    o = _offer()
+def offer_is_active(offer=None) -> bool:
+    """True when the free promo is currently the advertised default.
+
+    Here and below, ``offer`` is the already loaded singleton, for callers that ask
+    several questions about it."""
+    o = offer or _offer()
     return bool(o.enabled and o.is_active and o.model_id)
 
 
-def offer_model_id() -> str:
-    return _offer().model_id
-
-
-def offer_fallback_model_id() -> str:
-    return _offer().fallback_model_id
-
-
-def resolve_default_primary_model(base_primary: str) -> str:
+def resolve_default_primary_model(base_primary: str, offer=None) -> str:
     """Resolve the effective default primary model for a tenant on the rolling
     default. Returns the free-offer model while the promo is live, otherwise
     ``base_primary`` (the tier's configured primary, e.g. DeepSeek V4 Pro)."""
-    o = _offer()
+    o = offer or _offer()
     if o.enabled and o.is_active and o.model_id:
         return o.model_id
     return base_primary
 
 
-def offer_model_entry() -> dict[str, dict[str, Any]]:
+def offer_model_entry(offer=None) -> dict[str, dict[str, Any]]:
     """Allowlist fragment (model_id → {"alias": ...}) to merge into a tier's
     model entries while the promo is active, so the offer model is a valid
     primary and a selectable picker option. Empty when the promo is off."""
-    if not offer_is_active():
+    o = offer or _offer()
+    if not offer_is_active(o):
         return {}
-    return {offer_model_id(): {"alias": "nemotron"}}
+    return {o.model_id: {"alias": "nemotron"}}
 
 
 # ── Health-state writers (used by the cron + the fallback wrapper) ──────────
@@ -156,12 +152,18 @@ def _pricing_is_free(pricing: dict) -> bool:
 # ── API/surface read ───────────────────────────────────────────────────────
 
 
-def offer_state() -> dict[str, Any]:
-    """Serializable snapshot of the offer + its health, for the settings API."""
+def offer_health(model_ids):
+    """The health row(s) for the offer's model."""
     from apps.billing.models import ModelHealth
 
-    o = _offer()
-    health = ModelHealth.objects.filter(model_id=o.model_id).first()
+    return ModelHealth.objects.filter(model_id__in=model_ids)
+
+
+def offer_state(offer=None, health_rows=None) -> dict[str, Any]:
+    """Serializable snapshot of the offer + its health, for the settings API."""
+    o = offer or _offer()
+    rows = offer_health([o.model_id]) if health_rows is None else health_rows
+    health = next((row for row in rows if row.model_id == o.model_id), None)
     return {
         "active": bool(o.enabled and o.is_active and o.model_id),
         "model_id": o.model_id,
