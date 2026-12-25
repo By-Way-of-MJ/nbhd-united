@@ -63,9 +63,9 @@ DATABASES["default"]["OPTIONS"]["prepare_threshold"] = None
 
 # TCP keepalives on the client→Supavisor socket.
 #
-# The DB is in Supabase ap-southeast-2 (Sydney) while Django runs in Azure
-# westus2 — a trans-Pacific hop measured at ~152ms per round trip, so a fresh
-# psycopg connect (TCP + TLS + SCRAM ≈ 5-6 round trips) costs ~900ms. CONN_MAX_AGE
+# The DB is in Supabase us-west-1 while Django runs in Azure westus2, ~28ms per
+# round trip (2026-12). When this was written the DB was in Sydney at ~152ms, so a
+# fresh psycopg connect (TCP + TLS + SCRAM ≈ 5-6 round trips) cost ~900ms. CONN_MAX_AGE
 # is meant to amortize that across a connection's 600s life, but it only pays off
 # if the socket survives between requests. With gthread (2×8 = up to 16
 # thread-local connections) and bursty/low single-client traffic (e.g. the iOS
@@ -84,6 +84,12 @@ DATABASES["default"]["OPTIONS"]["keepalives"] = 1
 DATABASES["default"]["OPTIONS"]["keepalives_idle"] = 30
 DATABASES["default"]["OPTIONS"]["keepalives_interval"] = 10
 DATABASES["default"]["OPTIONS"]["keepalives_count"] = 5
+
+# Skip the health check's ``SELECT 1`` round trip when the socket shows locally
+# that a recently used connection is still open. See config/db_backend/base.py.
+# Must stay under Azure's ~4 min SNAT idle timeout; set to 0 to always ping.
+DATABASES["default"]["ENGINE"] = "config.db_backend"
+DB_HEALTH_CHECK_MAX_IDLE_S = env.int("DB_HEALTH_CHECK_MAX_IDLE_S", default=180)
 
 # Security
 SECURE_SSL_REDIRECT = True
