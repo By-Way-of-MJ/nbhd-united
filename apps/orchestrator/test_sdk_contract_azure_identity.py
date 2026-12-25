@@ -18,3 +18,9 @@ class AzureIdentitySdkContractTest(SimpleTestCase):
         managed = ManagedIdentityCredential(client_id="managed-identity-client-id")
         self.assertTrue(callable(default.get_token))
         self.assertTrue(callable(managed.get_token))
+
+    def test_bounded_revision_read_owns_and_closes_its_credential(self):
+        options = dict(connection_timeout=7, read_timeout=7, retry_total=0)
+        for credential in (DefaultAzureCredential(**options), ManagedIdentityCredential(client_id="id", **options)):
+            with credential as opened:
+                inspect.signature(opened.get_token).bind("https://management.azure.com/.default")
