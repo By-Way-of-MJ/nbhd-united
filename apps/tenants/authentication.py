@@ -12,6 +12,7 @@ from rest_framework_simplejwt.settings import api_settings as jwt_settings
 
 from apps.crypto import audit
 
+from .auth_lookup import attach_name_lists, auth_queryset, fetch_auth_row, rls_context_already_set
 from .middleware import _tenant_context, set_rls_context
 
 logger = logging.getLogger(__name__)
@@ -42,8 +43,8 @@ class JWTAuthenticationWithRLS(JWTAuthentication):
         The stock implementation fetches the User alone; ``authenticate()``
         then touches ``user.tenant``, costing a second cross-region query on
         every request. ``select_related`` folds both into one round trip.
-        ``defer`` keeps the two large tenant JSON columns (tens of KB) out of
-        that round trip — ``select_related`` bypasses ``TenantManager``.
+        The same statement sets the RLS session variables and leaves the large
+        tenant JSON columns behind; see ``auth_lookup``.
         Mirrors rest_framework_simplejwt 5.5.1 semantics otherwise.
         """
         try:
@@ -52,10 +53,9 @@ class JWTAuthenticationWithRLS(JWTAuthentication):
             raise InvalidToken("Token contained no recognizable user identification") from e
 
         try:
-            user = (
-                self.user_model.objects.select_related("tenant")
-                .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
-                .get(**{jwt_settings.USER_ID_FIELD: user_id})
+            user = fetch_auth_row(
+                auth_queryset(self.user_model.objects.all()),
+                **{jwt_settings.USER_ID_FIELD: user_id},
             )
         except self.user_model.DoesNotExist as e:
             raise JWTAuthenticationFailed("User not found", code="user_not_found") from e
@@ -97,7 +97,10 @@ class JWTAuthenticationWithRLS(JWTAuthentication):
         tenant = getattr(user, "tenant", None)
         if tenant:
             _tenant_context.tenant = tenant
-            set_rls_context(tenant_id=tenant.id, user_id=user.id, as_tenant=True)
+            if rls_context_already_set(user):
+                attach_name_lists(user, tenant)
+            else:
+                set_rls_context(tenant_id=tenant.id, user_id=user.id, as_tenant=True)
             # Subscriber authenticated: any synchronous decrypt under this
             # request is an owner reading their own data. Upgrades the "system"
             # the middleware set at request entry.
@@ -130,12 +133,9 @@ class PersonalAccessTokenAuthentication(BaseAuthentication):
 
         token_hash = hash_token(raw_token)
         try:
-            pat = (
-                PersonalAccessToken.objects.select_related("user", "user__tenant")
-                .defer("user__tenant__cron_jobs_snapshot", "user__tenant__openclaw_migration")
-                .get(
-                    token_hash=token_hash,
-                )
+            pat = fetch_auth_row(
+                auth_queryset(PersonalAccessToken.objects.all(), user="user", tenant="user__tenant"),
+                token_hash=token_hash,
             )
         except PersonalAccessToken.DoesNotExist:
             raise exceptions.AuthenticationFailed("Invalid token.")
@@ -149,7 +149,10 @@ class PersonalAccessTokenAuthentication(BaseAuthentication):
         tenant = getattr(user, "tenant", None)
         if tenant:
             _tenant_context.tenant = tenant
-            set_rls_context(tenant_id=tenant.id, user_id=user.id, as_tenant=True)
+            if rls_context_already_set(pat):
+                attach_name_lists(pat, tenant)
+            else:
+                set_rls_context(tenant_id=tenant.id, user_id=user.id, as_tenant=True)
             # PAT authenticates the subscriber; a synchronous decrypt under it
             # is an owner-initiated read. Same upgrade as the JWT path.
             audit.set_principal("owner_request")
