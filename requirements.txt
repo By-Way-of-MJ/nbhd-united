@@ -438,7 +438,7 @@ pyopenssl==26.2.0
     # via app-store-server-library
 pyparsing==3.3.2
     # via matplotlib
-pypdf==6.17.0
+pypdf==7.2.0
     # via -r requirements.in
 pyproject-hooks==1.2.0
     # via
