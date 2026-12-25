@@ -40,7 +40,7 @@ class LocalStackTests(TestCase):
             os.environ,
             AZURE_MOCK="true",
             NBHD_TENANT_ID=str(self.tenant.id),
-            LOCAL_TEST_MODEL="qwen3.8:27b-obliterated-q8",
+            LOCAL_TEST_MODEL="qwen4:35b-a3b",
             LOCAL_TEST_KEK_SEED="fixture-only",
         )
         self.env.start()
@@ -140,6 +140,8 @@ class LocalStackTests(TestCase):
         provider = config["models"]["providers"]["ollama"]
         self.assertEqual(provider["baseUrl"], "http://127.0.0.1:11434/v1")
         self.assertEqual(provider["api"], "openai-completions")
+        self.assertEqual(provider["models"][0]["id"], "qwen4:35b-a3b")
+        self.assertIs(provider["models"][0]["reasoning"], False)
         self.assertIs(provider["injectNumCtxForOpenAICompat"], False)
         self.assertNotIn("num_ctx", json.dumps(config))
         self.assertIn("nbhd-sautai-tools", config["plugins"]["entries"])
