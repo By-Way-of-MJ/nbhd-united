@@ -266,8 +266,7 @@ class SignedInProjectChatAsAppUserTests(_Base):
             self.assertEqual(friend_row["last_message"], "from leaver")
             for person in (self.outsider, self.leaver):
                 with self.subTest(person=person.user.username):
-                    thread_ids = {row["thread_id"] for row in answers[person].json()["people"]}
-                    self.assertNotIn(str(self.thread.id), thread_ids)
+                    self.assertEqual(answers[person].json()["people"], [])
 
     def test_people_list_hides_the_project_chat_when_the_chat_row_is_still_open(self):
         """A left member still cannot see the project chat when their chat row is open."""
@@ -278,10 +277,7 @@ class SignedInProjectChatAsAppUserTests(_Base):
             self.assertEqual(leaver_response.status_code, 200)
             friend_response = self._call(self.friend, "get", "/api/v1/friends/threads/?people=1")
             self.assertEqual(friend_response.status_code, 200)
-            self.assertNotIn(
-                str(self.thread.id),
-                {row["thread_id"] for row in leaver_response.json()["people"]},
-            )
+            self.assertEqual(leaver_response.json()["people"], [])
             self.assertIn(
                 str(self.thread.id),
                 {row["thread_id"] for row in friend_response.json()["people"]},
