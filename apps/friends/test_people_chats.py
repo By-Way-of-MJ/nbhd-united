@@ -598,6 +598,7 @@ class PeopleChatsTest(TestCase):
             _send(project_thread, me, f"count-project-{index}", f"project {index}")
 
         add_chat(0)
+        self.get(me, "?people=1")  # The first signed-in call also loads the name lists.
         with CaptureQueriesContext(connection) as small:
             small_response = self.get(me, "?people=1")
         self.assertEqual(len(self.people_from(small_response)), 3)
@@ -609,7 +610,7 @@ class PeopleChatsTest(TestCase):
         self.assertEqual(len(self.people_from(large_response)), 9)
 
         self.assertEqual(len(small), len(large))
-        self.assertEqual(len(large), 10)
+        self.assertEqual(len(large), 9)
 
     def test_project_memberships_do_not_load_the_creator(self):
         me = self.person("joinme")
