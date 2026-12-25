@@ -71,10 +71,8 @@ export default function PrivacyPage() {
           and relevant workspace context (notes, tasks, calendar events, tool
           results) needed to generate useful responses. Many personal details
           are replaced with placeholders before sending, but not all of them —
-          see Section 5 below. For chat and background tasks, we ask OpenRouter
-          to use only providers that do not keep your prompts or train on them.
-          Each provider processes received data according to its own usage
-          policies.
+          see Section 5 below. Each provider processes received data according
+          to its own usage policies.
         </li>
         <li>
           <strong>Google</strong> — if you use guided meditations, Google&apos;s
@@ -100,6 +98,25 @@ export default function PrivacyPage() {
       <p>
         We do not sell your personal data to advertisers or other third parties.
       </p>
+
+      <h3>Zero data retention with OpenRouter</h3>
+      <p>
+        We reach most AI models through OpenRouter. The text requests we send
+        through it, for chat, background tasks and search over your notes,
+        require zero data retention (ZDR). This means OpenRouter may only pass
+        them to AI providers that do not store your prompts or the responses,
+        and that do not train on them. Two cases work differently:
+      </p>
+      <ul>
+        <li>
+          <strong>Voice messages</strong> are turned into text by a separate
+          OpenRouter service that this setting does not control.
+        </li>
+        <li>
+          <strong>Your own AI account.</strong> If you connect one, such as
+          Anthropic, that provider&apos;s terms with you apply instead.
+        </li>
+      </ul>
 
       <h2>5. PII Redaction Before AI Processing</h2>
       <p>
