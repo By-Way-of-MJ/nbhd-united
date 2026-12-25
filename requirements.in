@@ -1,5 +1,5 @@
 # Core
-Django>=6.1.3,<6.2
+Django>=6.1.4,<6.2
 djangorestframework>=3.18.3
 django-cors-headers
 django-environ
@@ -24,7 +24,7 @@ python-telegram-bot>=22.8
 qrcode[pil]
 
 # AI / LLM
-litellm>=1.111.1,<1.111.2  # 1.82.8 compromised — supply chain attack
+litellm>=1.114.0,<1.114.1  # 1.82.8 compromised — supply chain attack
 openai
 tiktoken
 pgvector
@@ -55,7 +55,7 @@ httpx[http2]
 django-redis
 
 # Managed OAuth (Composio — Google integrations)
-composio>=0.35.0
+composio>=0.37.0
 
 # Azure SDK (for Container Apps, Key Vault, Managed Identity, Storage, Billing)
 azure-identity
@@ -84,11 +84,11 @@ croniter
 
 # Error / performance monitoring (Django integration ships in the core SDK,
 # auto-enabled. Inert unless SENTRY_DSN is set — see config/settings/base.py).
-sentry-sdk>=2.77.0
+sentry-sdk>=2.78.0
 
 # Utils
 whitenoise
 django-extensions
 pip-tools
 python-dateutil
-holidays==0.109  # proactive signals: public-holiday facts (pure Python; deps: python-dateutil)
+holidays==0.111  # proactive signals: public-holiday facts (pure Python; deps: python-dateutil)
