@@ -248,3 +248,41 @@ class SignedInProjectChatAsAppUserTests(_Base):
             )
             self.assertEqual(sent.status_code, 404)
         self.assertFalse(FriendMessage.objects.filter(text="from leaver with open chat row").exists())
+
+    def test_people_list_shows_the_project_chat_to_active_members_only(self):
+        """The people list shows the project chat to active members only."""
+        with self._as_app_user():
+            answers = {
+                person: self._call(person, "get", "/api/v1/friends/threads/?people=1")
+                for person in (self.friend, self.outsider, self.leaver)
+            }
+            for person, response in answers.items():
+                self.assertEqual(response.status_code, 200, person.user.username)
+            friend_people = answers[self.friend].json()["people"]
+            self.assertEqual(len(friend_people), 1)
+            friend_row = friend_people[0]
+            self.assertEqual(friend_row["thread_id"], str(self.thread.id))
+            self.assertEqual(friend_row["kind"], "project")
+            self.assertEqual(friend_row["last_message"], "from leaver")
+            for person in (self.outsider, self.leaver):
+                with self.subTest(person=person.user.username):
+                    thread_ids = {row["thread_id"] for row in answers[person].json()["people"]}
+                    self.assertNotIn(str(self.thread.id), thread_ids)
+
+    def test_people_list_hides_the_project_chat_when_the_chat_row_is_still_open(self):
+        """A left member still cannot see the project chat when their chat row is open."""
+        updated = FriendThreadMembership.objects.filter(thread=self.thread, tenant=self.leaver).update(left_at=None)
+        self.assertEqual(updated, 1)
+        with self._as_app_user():
+            leaver_response = self._call(self.leaver, "get", "/api/v1/friends/threads/?people=1")
+            self.assertEqual(leaver_response.status_code, 200)
+            friend_response = self._call(self.friend, "get", "/api/v1/friends/threads/?people=1")
+            self.assertEqual(friend_response.status_code, 200)
+            self.assertNotIn(
+                str(self.thread.id),
+                {row["thread_id"] for row in leaver_response.json()["people"]},
+            )
+            self.assertIn(
+                str(self.thread.id),
+                {row["thread_id"] for row in friend_response.json()["people"]},
+            )
