@@ -41,24 +41,35 @@ class TenantConfigVersionBumpTests(TestCase):
         self.tenant.refresh_from_db()
         self.assertEqual(self.tenant.pending_config_version, 1)
 
-    @patch("apps.orchestrator.services.update_tenant_config")
-    def test_profile_timezone_patch_bumps_pending_config(self, mock_update_tenant_config):
+    @patch("apps.tenants.views.publish_task")
+    def test_profile_timezone_patch_bumps_pending_config(self, publish_task):
         self.tenant.container_id = "oc-test"
         self.tenant.save(update_fields=["container_id"])
 
         response = self.client.patch(
             "/api/v1/tenants/profile/",
-            {"timezone": "Asia/Tokyo"},
+            {"timezone": "Asia/Tokyo", "location_city": "Osaka"},
             format="json",
         )
         self.assertEqual(response.status_code, 200)
+        # The slow config upload runs after the response.
+        self.assertEqual(response.data["applied"], "pending")
 
-        # Caller bumps once; the deferral helper doesn't bump (it only writes
-        # the file-share copy on the deferred path). One logical change → one
-        # version bump.
+        # One save → one version bump and one refresh, whatever it changed.
         self.tenant.refresh_from_db()
         self.assertEqual(self.tenant.pending_config_version, 1)
-        mock_update_tenant_config.assert_called_once_with(str(self.tenant.id))
+        publish_task.assert_called_once_with("update_tenant_config", str(self.tenant.id))
+
+    @patch("apps.tenants.views.publish_task", side_effect=RuntimeError("queue down"))
+    def test_profile_patch_survives_a_failed_queue(self, _publish_task):
+        self.tenant.container_id = "oc-test"
+        self.tenant.save(update_fields=["container_id"])
+
+        response = self.client.patch("/api/v1/tenants/profile/", {"location_city": "Osaka"}, format="json")
+
+        self.assertEqual((response.status_code, response.data["applied"]), (200, "pending"))
+        self.tenant.refresh_from_db()
+        self.assertEqual(self.tenant.pending_config_version, 1)  # the hourly run applies it
 
     def test_refresh_config_view_indicates_pending_update(self):
         self.tenant.pending_config_version = 2
