@@ -60,6 +60,11 @@ def chat_surfaces_enabled(tenant) -> bool:
     return _tenant_allowed(tenant, "CHAT_SURFACES_TENANT_IDS")
 
 
+def chat_steps_enabled(tenant) -> bool:
+    """Ordered completed progress steps attached to chat replies reach the iOS app."""
+    return _tenant_allowed(tenant, "CHAT_STEPS_TENANT_IDS")
+
+
 def talk_route_enabled(tenant) -> bool:
     """Talk-mode ack/quick-read router (Django-only; image-independent)."""
     return _tenant_allowed(tenant, "TALK_ROUTE_TENANT_IDS")

@@ -194,7 +194,9 @@ class ProjectPushRecipientsTests(TestCase):
         def surfaces():
             with override_settings(PROJECTS_V2_TENANT_IDS="", PROJECT_QUIET_PUSH_TENANT_IDS=""):
                 section = digest._digest_section(viewer, self.goal, NOW)
-                crew = envelope.render_missions(viewer)
+                # It reads the clock itself; without this the 7-day window slides past NOW.
+                with patch("django.utils.timezone.now", return_value=NOW):
+                    crew = envelope.render_missions(viewer)
             return {
                 "visible_rows": set(
                     access.mission_updates_for(viewer).filter(shared_goal=self.goal).values_list("pk", flat=True)

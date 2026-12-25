@@ -3954,7 +3954,8 @@ class ConsumerWorkoutPlanTests(TestCase):
                 activity=f"Session {index}",
             )
 
-        with self.assertNumQueries(4):
+        # One fewer: the tenant's name lists are already in memory (auth_lookup).
+        with self.assertNumQueries(3):
             five_plans = self.client.get("/api/v1/fuel/plans/")
 
         self.assertEqual(one_plan.status_code, 200)
