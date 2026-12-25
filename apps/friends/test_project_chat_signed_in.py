@@ -197,7 +197,7 @@ class SignedInProjectChatAsAppUserTests(_Base):
         self.assertFalse(FriendMessage.objects.filter(text="from leaver after leaving").exists())
 
     def test_the_row_rule_hides_messages_from_outsider_and_leaver(self):
-        """Checks the database row rule alone, without the app's membership check."""
+        """Checks the database row rules alone. The older chat rule already hides these two; friends 0028 is checked below."""
         with self._as_app_user() as cur:
             for person, expected in (
                 (self.outsider, []),
@@ -214,3 +214,37 @@ class SignedInProjectChatAsAppUserTests(_Base):
                         [self.thread.id],
                     )
                     self.assertEqual([row[0] for row in cur.fetchall()], expected)
+
+    def test_only_the_project_rule_hides_messages_when_the_chat_row_is_still_open(self):
+        """The first check depends on the project rule in friends 0028 alone; the 404s come from the app's own project check."""
+        updated = FriendThreadMembership.objects.filter(thread=self.thread, tenant=self.leaver).update(left_at=None)
+        self.assertEqual(updated, 1)
+        with self._as_app_user() as cur:
+            cur.execute(
+                "SELECT set_config('app.tenant_id', %s, true), set_config('app.service_role', '', true)",
+                [str(self.leaver.id)],
+            )
+            cur.execute(
+                "SELECT text FROM friend_messages WHERE thread_id = %s",
+                [self.thread.id],
+            )
+            self.assertEqual(cur.fetchall(), [])
+            cur.execute(
+                "SELECT set_config('app.tenant_id', %s, true), set_config('app.service_role', '', true)",
+                [str(self.friend.id)],
+            )
+            cur.execute(
+                "SELECT text FROM friend_messages WHERE thread_id = %s",
+                [self.thread.id],
+            )
+            self.assertEqual([row[0] for row in cur.fetchall()], ["from leaver"])
+            got = self._call(self.leaver, "get", f"{self.base_url}/messages/")
+            self.assertEqual(got.status_code, 404)
+            sent = self._call(
+                self.leaver,
+                "post",
+                f"{self.base_url}/messages/",
+                {"client_msg_id": "leaver-open-row", "text": "from leaver with open chat row"},
+            )
+            self.assertEqual(sent.status_code, 404)
+        self.assertFalse(FriendMessage.objects.filter(text="from leaver with open chat row").exists())
