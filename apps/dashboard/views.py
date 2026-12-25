@@ -14,12 +14,13 @@ from rest_framework.views import APIView
 
 from apps.billing.models import UsageRecord
 from apps.common.cache import tenant_cache
+from apps.common.db_batch import fetch_together
 from apps.common.llm_contracts import today_in_tenant_tz
 from apps.friends import access as mission_access
 from apps.friends.mission_actions import MissionAction
 from apps.insights.models import AssistantInsight
 from apps.integrations.models import Integration
-from apps.journal.document_views import owner_written_days
+from apps.journal.document_views import daily_notes_between, owner_written_days
 from apps.journal.models import Document, JournalEntry, PendingExtraction, WeeklyReview
 from apps.journal.services import is_pristine_goals_scaffold
 from apps.tenants.models import Tenant
@@ -138,7 +139,7 @@ def _serialize_weekly_document(wd: dict, *, owner_tenant) -> dict:
     }
 
 
-def _topic_signals(tenant) -> list[dict]:
+def _topic_signals(tenant, reads=None) -> list[dict]:
     """Thin wrapper around ``summarize_topic_signals``.
 
     Lives in this module so the lazy import stays close to its single
@@ -147,7 +148,7 @@ def _topic_signals(tenant) -> list[dict]:
     """
     from apps.insights.signals import summarize_topic_signals
 
-    return summarize_topic_signals(tenant)
+    return summarize_topic_signals(tenant, reads)
 
 
 class DashboardView(APIView):
@@ -249,21 +250,113 @@ class HorizonsView(APIView):
         today = timezone.now().date()
         thirty_days_ago = today - timedelta(days=29)
 
+        # Every read this screen needs. None waits on another's result, so they are
+        # declared here and sent to the database in a single round trip below.
+        # Local import — see feedback_local_reimport_pattern memory.
+        from apps.insights.signals import topic_signal_reads
+        from apps.journal.models import Goal, Purpose
+
         # 1. Active goals — dual-read for the #624 typed-Goal migration.
         # Union typed ACTIVE Goal rows with legacy Document(kind=GOAL) rows,
         # excluding legacy docs that have already been migrated to typed Goals
         # (tracked via Goal.migrated_from_document). Typed rows serialize into
         # the same dict shape the frontend expects (description → markdown,
         # synthesized slug from id since typed Goals don't have a slug column).
-        # Local import — see feedback_local_reimport_pattern memory.
-        from apps.journal.models import Goal
-
-        typed_goals_qs = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).order_by("-updated_at")
+        typed_goal_rows = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).order_by("-updated_at")[:20]
         # Completed migrated goals must not reappear as their legacy documents.
-        migrated_doc_ids = list(
-            Goal.objects.filter(tenant=tenant)
-            .exclude(migrated_from_document_id__isnull=True)
-            .values_list("migrated_from_document_id", flat=True)
+        migrated_doc_ids = Goal.objects.filter(tenant=tenant, migrated_from_document_id__isnull=False).values(
+            "migrated_from_document_id"
+        )
+        legacy_goal_rows = (
+            Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL)
+            .exclude(id__in=migrated_doc_ids)
+            .order_by("-updated_at")[:20]
+            .values("id", "title", "slug", "markdown", "pii_receipts", "created_at", "updated_at")
+        )
+        # One tenant-scoped query for every goal's checklist, preserving step order.
+        goal_task_rows = tasks.filter(
+            parent_goal_id__in=Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).values("id")
+        ).order_by("created_at")
+
+        # 2. Pending goal/task extractions (exclude expired). Purpose
+        # hypotheses render as their own North Star card below, not here.
+        live_extractions = PendingExtraction.objects.filter(
+            tenant=tenant, status=PendingExtraction.Status.PENDING, expires_at__gte=timezone.now()
+        ).order_by("-created_at")
+        pending = live_extractions.filter(kind__in=[PendingExtraction.Kind.GOAL, PendingExtraction.Kind.TASK])[
+            :10
+        ].values("id", "kind", "text", "pii_receipts", "confidence", "source_date", "created_at")
+        purpose_cards = live_extractions.filter(kind=PendingExtraction.Kind.PURPOSE)[:10]
+
+        # 3. Weekly pulse (last 4 weeks) — try legacy model first
+        weeks = (
+            WeeklyReview.objects.filter(tenant=tenant)
+            .order_by("-week_start")[:4]
+            .values("week_start", "week_end", "week_rating", "top_wins", "pii_receipts")
+        )
+        # 3b. Also fetch Document(kind='weekly') as fallback
+        weekly_docs = (
+            Document.objects.filter(tenant=tenant, kind=Document.Kind.WEEKLY)
+            .order_by("-updated_at")[:4]
+            .values("id", "title", "slug", "markdown", "pii_receipts", "updated_at")
+        )
+
+        # 4. Mood trend (30 days)
+        moods = (
+            JournalEntry.objects.filter(tenant=tenant, date__gte=thirty_days_ago)
+            .order_by("date")
+            .values("date", "mood", "energy", "energy_score", "pii_receipts")
+        )
+        # 4b. Journal days (14 days) — see owner_written_days below.
+        journal_today = today_in_tenant_tz(tenant)
+        journal_range = {"since": str(journal_today - timedelta(days=13)), "until": str(journal_today)}
+        daily_notes = daily_notes_between(tenant, **journal_range)
+
+        # 5. Momentum (30 days) — message counts + journal dates
+        message_count_rows = (
+            UsageRecord.objects.filter(tenant=tenant, created_at__date__gte=thirty_days_ago)
+            .values_list("created_at__date")
+            .annotate(count=Count("id"))
+        )
+        note_date_rows = Document.objects.filter(
+            tenant=tenant, kind=Document.Kind.DAILY, created_at__date__gte=thirty_days_ago
+        ).values_list("created_at__date", flat=True)
+
+        # 6. Assistant insights — the assistant's memory of patterns it has
+        # noticed about this user. Most recent open + confirmed, capped at 20.
+        # Refuted are intentionally excluded from the user view (kept in DB
+        # for the assistant's own reference, but not surfaced as cards).
+        insights = (
+            AssistantInsight.objects.filter(
+                tenant=tenant,
+                status__in=[AssistantInsight.Status.OPEN, AssistantInsight.Status.CONFIRMED],
+            )
+            .select_related("topic")
+            .order_by("-created_at")[:20]
+        )
+
+        # 7. North Star — see below.
+        purposes = Purpose.objects.filter(
+            tenant=tenant,
+            status__in=[Purpose.Status.CONFIRMED, Purpose.Status.EVOLVING, Purpose.Status.PROPOSED],
+        ).order_by("-updated_at")[:20]
+
+        signal_reads = topic_signal_reads(tenant)
+        fetch_together(
+            typed_goal_rows,
+            legacy_goal_rows,
+            goal_task_rows,
+            pending,
+            purpose_cards,
+            weeks,
+            weekly_docs,
+            moods,
+            daily_notes,
+            message_count_rows,
+            note_date_rows,
+            insights,
+            purposes,
+            *signal_reads.values(),
         )
 
         typed_goals = [
@@ -277,26 +370,9 @@ class HorizonsView(APIView):
                 "created_at": g.created_at,
                 "updated_at": g.updated_at,
             }
-            for g in typed_goals_qs[:20]
+            for g in typed_goal_rows
         ]
-        legacy_goals = list(
-            Document.objects.filter(
-                tenant=tenant,
-                kind=Document.Kind.GOAL,
-            )
-            .exclude(id__in=migrated_doc_ids)
-            .order_by("-updated_at")[:20]
-            .values(
-                "id",
-                "title",
-                "slug",
-                "markdown",
-                "pii_receipts",
-                "created_at",
-                "updated_at",
-            )
-        )
-        legacy_goals = [goal for goal in legacy_goals if not is_pristine_goals_scaffold(goal["markdown"] or "")]
+        legacy_goals = [goal for goal in legacy_goal_rows if not is_pristine_goals_scaffold(goal["markdown"] or "")]
         # Collapse title-colliding legacy docs the typed-Goal migration left
         # un-pruned (see _dedupe_legacy_goal_docs) so the same goal renders once.
         legacy_goals = _dedupe_legacy_goal_docs(legacy_goals)
@@ -309,10 +385,8 @@ class HorizonsView(APIView):
         from apps.pii.authoring import receipt_placeholders, resolve_receipt_values
         from apps.pii.redactor import rehydrate_for_tenant
 
-        # One tenant-scoped query for the whole checklist, preserving step order.
         tasks_by_goal: dict = {}
-        typed_ids = [goal["id"] for goal in typed_goals]
-        for task in tasks.filter(parent_goal_id__in=typed_ids).order_by("created_at"):
+        for task in goal_task_rows:
             tasks_by_goal.setdefault(task.parent_goal_id, []).append(
                 {
                     "id": str(task.id),
@@ -328,69 +402,6 @@ class HorizonsView(APIView):
             goal["tasks"] = tasks_by_goal.get(goal["id"], []) if "status" in goal else []
             goal.setdefault("status", "active")
 
-        # 2. Pending goal/task extractions (exclude expired). Purpose
-        # hypotheses render as their own North Star card below, not here.
-        pending = list(
-            PendingExtraction.objects.filter(
-                tenant=tenant,
-                kind__in=[PendingExtraction.Kind.GOAL, PendingExtraction.Kind.TASK],
-                status=PendingExtraction.Status.PENDING,
-                expires_at__gte=timezone.now(),
-            )
-            .order_by("-created_at")[:10]
-            .values(
-                "id",
-                "kind",
-                "text",
-                "pii_receipts",
-                "confidence",
-                "source_date",
-                "created_at",
-            )
-        )
-
-        # 3. Weekly pulse (last 4 weeks) — try legacy model first
-        weeks = list(
-            WeeklyReview.objects.filter(
-                tenant=tenant,
-            )
-            .order_by("-week_start")[:4]
-            .values(
-                "week_start",
-                "week_end",
-                "week_rating",
-                "top_wins",
-                "pii_receipts",
-            )
-        )
-
-        # 3b. Also fetch Document(kind='weekly') as fallback
-        weekly_docs = list(
-            Document.objects.filter(
-                tenant=tenant,
-                kind=Document.Kind.WEEKLY,
-            )
-            .order_by("-updated_at")[:4]
-            .values(
-                "id",
-                "title",
-                "slug",
-                "markdown",
-                "pii_receipts",
-                "updated_at",
-            )
-        )
-
-        # 4. Mood trend (30 days)
-        moods = list(
-            JournalEntry.objects.filter(
-                tenant=tenant,
-                date__gte=thirty_days_ago,
-            )
-            .order_by("date")
-            .values("date", "mood", "energy", "energy_score", "pii_receipts")
-        )
-
         # 4b. Journal days (14 days) — days the owner wrote on, decided by the
         # journal's own rule (a timed heading not authored by the assistant in
         # the daily note). Reading content rather than write-path bookkeeping
@@ -398,37 +409,12 @@ class HorizonsView(APIView):
         # The response stays content-free (slugs only) so the app can light the
         # Reflect star from the server; Document saves bump the dashboard cache
         # tag, so a new entry refreshes this immediately.
-        journal_today = today_in_tenant_tz(tenant)
-        _, _, wrote_slugs = owner_written_days(
-            tenant,
-            since=str(journal_today - timedelta(days=13)),
-            until=str(journal_today),
-        )
+        _, _, wrote_slugs = owner_written_days(tenant, **journal_range, documents=daily_notes)
         journal_days = sorted(wrote_slugs)
 
-        # 5. Momentum (30 days) — message counts + journal dates
-        message_counts = dict(
-            UsageRecord.objects.filter(
-                tenant=tenant,
-                created_at__date__gte=thirty_days_ago,
-            )
-            .values_list("created_at__date")
-            .annotate(count=Count("id"))
-        )
-        journal_dates = set(
-            JournalEntry.objects.filter(
-                tenant=tenant,
-                date__gte=thirty_days_ago,
-            ).values_list("date", flat=True)
-        )
-        doc_dates = set(
-            Document.objects.filter(
-                tenant=tenant,
-                kind=Document.Kind.DAILY,
-                created_at__date__gte=thirty_days_ago,
-            ).values_list("created_at__date", flat=True)
-        )
-        all_journal_dates = journal_dates | doc_dates
+        # 5. Momentum
+        message_counts = dict(message_count_rows)
+        all_journal_dates = {mood["date"] for mood in moods} | set(note_date_rows)
 
         momentum = []
         for i in range(30):
@@ -446,30 +432,11 @@ class HorizonsView(APIView):
             else:
                 break
 
-        # 6. Assistant insights — the assistant's memory of patterns it has
-        # noticed about this user. Most recent open + confirmed, capped at 20.
-        # Refuted are intentionally excluded from the user view (kept in DB
-        # for the assistant's own reference, but not surfaced as cards).
-        insights = list(
-            AssistantInsight.objects.filter(
-                tenant=tenant,
-                status__in=[
-                    AssistantInsight.Status.OPEN,
-                    AssistantInsight.Status.CONFIRMED,
-                ],
-            )
-            .select_related("topic")
-            .order_by("-created_at")[:20]
-        )
-
         # 7. North Star — the direction above goals. One unified list the
         # Horizons card renders: confirmed/evolving Purpose rows plus anything
         # still awaiting the user's yes/no (proposed Purpose rows the assistant
         # created live, and nightly purpose-hypothesis cards). ``source`` tells
-        # the frontend which confirm/reject path to call. Local import — see
-        # feedback_local_reimport_pattern memory.
-        from apps.journal.models import Purpose
-
+        # the frontend which confirm/reject path to call.
         north_star = [
             {
                 "id": str(p.id),
@@ -484,21 +451,9 @@ class HorizonsView(APIView):
                 ),
                 "created_at": p.created_at.isoformat(),
             }
-            for p in Purpose.objects.filter(
-                tenant=tenant,
-                status__in=[
-                    Purpose.Status.CONFIRMED,
-                    Purpose.Status.EVOLVING,
-                    Purpose.Status.PROPOSED,
-                ],
-            ).order_by("-updated_at")[:20]
+            for p in purposes
         ]
-        for card in PendingExtraction.objects.filter(
-            tenant=tenant,
-            kind=PendingExtraction.Kind.PURPOSE,
-            status=PendingExtraction.Status.PENDING,
-            expires_at__gte=timezone.now(),
-        ).order_by("-created_at")[:10]:
+        for card in purpose_cards:
             north_star.append(
                 {
                     "id": str(card.id),
@@ -606,6 +561,6 @@ class HorizonsView(APIView):
                 # Phase 3 Day 2: "Topics I've learned" — per-topic meta-state
                 # behind the assistant's voice register. Local import to keep
                 # the heavy insights aggregation off Django startup.
-                "topic_signals": _topic_signals(tenant),
+                "topic_signals": _topic_signals(tenant, signal_reads),
             }
         )
