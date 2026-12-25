@@ -1543,6 +1543,7 @@ def retry_dropped_app_turn_task(turn_id: str) -> dict:
                     locked_turn.waking_at = None
                     locked_turn.phase = ""
                     locked_turn.phase_detail = ""
+                    locked_turn.steps = []
                     locked_turn.partial_text = ""
                     locked_turn.notified_at = None
                     locked_turn.save(
@@ -1553,6 +1554,7 @@ def retry_dropped_app_turn_task(turn_id: str) -> dict:
                             "waking_at",
                             "phase",
                             "phase_detail",
+                            "steps",
                             "partial_text",
                             "notified_at",
                         ]
@@ -1982,6 +1984,13 @@ def drain_pending_messages_for_tenant_task(
             PendingMessage.objects.filter(pk__in=[r.pk for r in batch], lease_token=batch[0].lease_token).update(
                 delivery_in_flight_until=None
             )
+            from apps.router.chat_gates import chat_steps_enabled
+
+            if chat_steps_enabled(tenant):
+                for row in batch:
+                    fresh = PendingMessage.objects.get(pk=row.pk)
+                    row.payload = {**(fresh.payload or {}), "steps_replay": True}
+                    save_owned_row(row, update_fields=["payload"])
         _reschedule_drain(tenant, channel, channel_user_id or "", delay_seconds=3)
         return {"delivered": 0, "failed": 0, "dropped": 0, "skipped_in_flight": len(batch)}
     except LeaseLost:
@@ -3160,6 +3169,44 @@ def _drain_ios_batch(
             if is_wake_in_progress(tenant.id):
                 _mark_ios_waking(PendingMessage.Channel.IOS, batch)
 
+            from apps.router.chat_gates import chat_steps_enabled
+            from apps.router.chat_steps import clear_steps
+
+            replay_rows = [row for row in batch if "steps_replay" in (row.payload or {})]
+            if chat_steps_enabled(tenant) and len(replay_rows) != len(batch):
+                # Every ordinary attempt starts with an empty list. A replay
+                # returns the proxy's finished reply without running tools, so
+                # the stored steps are still the right ones.
+                try:
+                    with transaction.atomic():
+                        clear_steps(tenant, _ios_client_msg_ids(batch))
+                except Exception as exc:
+                    logger.warning(
+                        "drain_pending: failed to reset chat steps tenant=%s error=%s",
+                        str(tenant.id)[:8],
+                        type(exc).__name__,
+                    )
+            if replay_rows:
+                # Consume the marker before the POST so a later ordinary retry
+                # clears steps again.
+                try:
+                    with transaction.atomic():
+                        for row in replay_rows:
+                            fresh = PendingMessage.objects.get(pk=row.pk)
+                            payload = dict(fresh.payload or {})
+                            if "steps_replay" not in payload:
+                                continue
+                            payload.pop("steps_replay")
+                            row.payload = payload
+                            save_owned_row(row, update_fields=["payload"])
+                except LeaseLost:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "drain_pending: failed to clear steps replay marker tenant=%s error=%s",
+                        str(tenant.id)[:8],
+                        type(exc).__name__,
+                    )
             post_started = time.monotonic()
             try:
                 resp = httpx.post(url, json=chat_payload, headers=headers, timeout=timeout)
@@ -3393,6 +3440,8 @@ def _store_ios_turn_reply(
                 # The "View in Journal" deep-link rides the same representative row,
                 # for the same reason. null when the reply carried no marker.
                 journal_link=journal_link or None,
+                # A replaced reply must not show the model attempt's steps beside it.
+                **({"steps": []} if safety.blocks_outbound() else {}),
             )
             if getattr(batch[0], "lane", "main") == PendingMessage.Lane.SIDE:
                 from apps.router.side_lane import queue_handoff
@@ -3410,6 +3459,7 @@ def _store_ios_turn_reply(
                     status=AppChatMessage.Status.READY,
                     replied_at=now,
                     partial_text="",
+                    steps=[],
                 )
         from apps.router.reply_shape import log_reply_shape
 
