@@ -37,6 +37,18 @@ class LooksLikeOpenRouterCreditLimitTest(TestCase):
             _looks_like_openrouter_credit_limit(_resp(403, '{"error":{"message":"insufficient credit balance"}}'))
         )
 
+    def test_403_key_limit_exceeded_detected(self):
+        # OpenRouter's wording when a sub-key reaches its own monthly ceiling,
+        # passed through by OpenClaw with the upstream status.
+        self.assertTrue(
+            _looks_like_openrouter_credit_limit(
+                _resp(403, '{"error":{"message":"403 Key limit exceeded (monthly limit).","type":"api_error"}}')
+            )
+        )
+
+    def test_403_without_a_limit_message_is_not_a_credit_limit(self):
+        self.assertFalse(_looks_like_openrouter_credit_limit(_resp(403, '{"error":{"message":"missing scope"}}')))
+
     def test_200_with_unrelated_error_does_not_match(self):
         self.assertFalse(_looks_like_openrouter_credit_limit(_resp(200, '{"error":{"message":"model not found"}}')))
 

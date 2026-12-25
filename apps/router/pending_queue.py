@@ -192,6 +192,8 @@ _OR_CREDIT_LIMIT_NEEDLES: tuple[str, ...] = (
     "credit_limit",
     "quota exceeded",
     "quota_exceeded",
+    # HTTP 403 when a sub-key reaches its own monthly ceiling.
+    "key limit exceeded",
 )
 
 
@@ -2271,12 +2273,21 @@ def _reschedule_drain(
 def _within_boot_grace(tenant: Tenant) -> bool:
     """True while the container is plausibly still booting: a wake
     (``last_wake_at``) or the first provision (``provisioned_at``) happened
-    less than ``_WAKE_BOOT_GRACE_SECONDS`` ago."""
+    less than ``_WAKE_BOOT_GRACE_SECONDS`` ago, or a wake is in flight now.
+
+    The in-flight check covers the start of a wake owned by another caller,
+    such as the app ingress. ``wake_hibernated_tenant`` clears
+    ``hibernated_at`` first and stamps ``last_wake_at`` only after Azure
+    returns (9-15s in production). A drain that hits the 404 in between sees a
+    tenant that is neither hibernated nor recently woken. The signal is bounded:
+    it expires, and a failed wake or a started container clears it."""
+    from apps.orchestrator.hibernation import is_wake_in_progress
+
     now = timezone.now()
     for started in (tenant.last_wake_at, tenant.provisioned_at):
         if started is not None and (now - started).total_seconds() < _WAKE_BOOT_GRACE_SECONDS:
             return True
-    return False
+    return is_wake_in_progress(tenant.id)
 
 
 def _mark_ios_waking(channel: str, batch: list[PendingMessage]) -> None:
