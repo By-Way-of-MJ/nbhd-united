@@ -118,6 +118,21 @@ scores and offsets are held, never text. Memory-only, so it starts empty after a
 restart and is per replica. `PII_SHARED_CACHE_MAX` caps entries (default 4096,
 least recently used leaves first); `0` turns it off.
 
+An owner save can carry 30 short texts, and one model run costs about the same
+for one as for many. So before authoring, `prepare_store_checks` sends the save's
+short texts (up to 64, 255 characters each) in one `texts` request; the sidecar
+reads up to `PII_SHARED_BATCH_MAX` (default 15) per run and remembers the answers.
+A run is also capped at 640 bytes (count times longest), about a second of work,
+so long texts mostly stay single checks, where batching gains little anyway.
+This is only a head start: authoring still checks every text through the normal
+path, and any miss or failure there is a normal single check. Batching shifts raw
+logits by ~0.0001, so a text whose two best labels are within 0.01 anywhere is not
+answered from a batch. Never pad a batch of one (transformers then skips part of
+the padding mask, which changes answers). Each run goes back through the queue, so
+chat waits for one run at most. `golden_check` proves batched and single answers
+match on the built image before every deploy. `PII_SHARED_BATCH_MAX=0` turns
+batching off.
+
 The sidecar still has ONE inference worker and the same `PII_SHARED_QUEUE_MAX`
 capacity. Requests may include `priority="foreground"` or `"background"`; omitted
 priority means foreground for old clients. At each dequeue, the oldest foreground

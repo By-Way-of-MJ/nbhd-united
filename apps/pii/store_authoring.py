@@ -2,11 +2,56 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from apps.pii.alerts import batch_live_write_outcomes
 from apps.pii.authoring import WriterClass, author_json_paths, author_text, resolve_receipt_values
 from apps.pii.store_registry import registered_store, rewrite_json_path
+
+logger = logging.getLogger(__name__)
+
+
+def prepare_store_checks(tenant, rows: list[dict[str, Any]], *, model_label: str) -> None:
+    """Have the checker read a save's short texts together before they are authored.
+
+    Purely a head start. Authoring below checks every text exactly as it would
+    without this, and finds most answers already waiting. The text is predicted
+    with the same known-name pass and placeholder masking that authoring uses; a
+    wrong prediction costs one unused answer and changes nothing.
+    """
+    from apps.pii.engine import get_pii_pipeline
+    from apps.pii.hygiene import mask_placeholders
+    from apps.pii.redactor import redact_known_entities
+    from apps.pii.shared_client import SharedPiiPipeline
+
+    if not getattr(tenant, "layer1_placeholder_writes", False) or not getattr(tenant, "pk", None):
+        return
+    try:
+        pipeline = get_pii_pipeline()
+        if not isinstance(pipeline, SharedPiiPipeline):
+            return
+        store = registered_store(model_label)
+        texts: list[str] = []
+
+        def collect(text: str) -> str:
+            texts.append(text)
+            return text
+
+        for row in rows:
+            for field in store.flat_fields:
+                if isinstance(row.get(field), str):
+                    collect(row[field])
+            for field in store.json_fields:
+                for path in store.nested_json_paths(field):
+                    rewrite_json_path(row.get(field), path, collect, exclude_paths=store.nested_json_exclusions(field))
+        unique = [text for text in dict.fromkeys(texts) if text.strip()]
+        if len(unique) > 1:
+            pipeline.prepare(
+                [mask_placeholders(redact_known_entities(tenant, text)) for text in unique], scope=str(tenant.pk)
+            )
+    except Exception as exc:
+        logger.warning("pii_prepare_checks_failed model=%s exception=%s", model_label, type(exc).__name__)
 
 
 @batch_live_write_outcomes()
@@ -22,6 +67,8 @@ def author_store_fields(
     defer_detection: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Author supplied registered fields, preserving receipts for omitted ones."""
+    if writer == "owner" and not defer_detection:
+        prepare_store_checks(tenant, [data], model_label=model_label)
     store = registered_store(model_label)
     authored_data = dict(data)
     next_receipts = dict(receipts or {})
