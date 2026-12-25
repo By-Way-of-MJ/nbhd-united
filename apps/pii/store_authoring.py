@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from apps.pii.alerts import batch_live_write_outcomes
 from apps.pii.authoring import WriterClass, author_json_paths, author_text, resolve_receipt_values
 from apps.pii.store_registry import registered_store, rewrite_json_path
 
 
+@batch_live_write_outcomes()
 def author_store_fields(
     tenant,
     data: dict[str, Any],
