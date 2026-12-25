@@ -152,7 +152,7 @@ def get_pii_pipeline():
 
 
 def get_pattern_recognizers():
-    """Return lightweight ports of Presidio's four pattern recognizers.
+    """Return four lightweight ports of Presidio recognizers plus our identifier rules.
 
     Neither Presidio nor its transitive ML dependencies are imported.
 
@@ -162,11 +162,13 @@ def get_pattern_recognizers():
     - EMAIL_ADDRESS: Regex fallback (catches emails the model misses)
     - PHONE_NUMBER: libphonenumber VALID-leniency validation (the DeBERTa
       model detects phones only inconsistently, so common formats leaked)
+    - ID_DOCUMENT / ACCOUNT: numbers named in the text (apps.pii.identifier_rules)
     """
     global _pattern_recognizers
     if _pattern_recognizers is None:
         import regex
 
+        from apps.pii.identifier_rules import identifier_recognizers
         from apps.pii.pattern_recognizers import (
             CreditCardRecognizer,
             EmailRecognizer,
@@ -210,6 +212,7 @@ def get_pattern_recognizers():
             "IBAN_CODE": IbanRecognizer(),
             "EMAIL_ADDRESS": email_recognizer,
             "PHONE_NUMBER": phone_recognizer,
+            **identifier_recognizers(),
         }
-        logger.info("Lightweight pattern recognizers initialized (credit card, IBAN, email, phone)")
+        logger.info("Lightweight pattern recognizers initialized (credit card, IBAN, email, phone, ID, account)")
     return _pattern_recognizers
