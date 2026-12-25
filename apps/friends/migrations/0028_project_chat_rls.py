@@ -27,7 +27,7 @@ REVERSE_SQL = "DROP POLICY IF EXISTS friends_friend_messages_project_sel ON frie
 class Migration(migrations.Migration):
     dependencies = [
         ("friends", "0027_project_chat"),
-        ("tenants", "0198_relock_after_project_chat"),
+        ("tenants", "0199_relock_after_project_chat"),
     ]
 
     operations = [
