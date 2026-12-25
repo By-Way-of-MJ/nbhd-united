@@ -1692,7 +1692,7 @@ def _build_pdf_model_config(
     return {"primary": GEMMA_MODEL, "fallbacks": []}
 
 
-def resolve_tenant_models(tenant: Tenant) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+def resolve_tenant_models(tenant: Tenant, offer=None) -> tuple[dict[str, str], dict[str, Any], list[str]]:
     """Single source of truth for a tenant's primary model + allowlist + fallbacks.
 
     Returns ``(models_config, model_entries, fallbacks_list)`` where
@@ -1711,21 +1711,19 @@ def resolve_tenant_models(tenant: Tenant) -> tuple[dict[str, str], dict[str, Any
     Fallbacks are the rest of the allowlist, with the offer's configured paid
     fallback led to the front; a BYO primary gets an empty fallback list so a
     billing failure surfaces instead of silently dropping to a metered model.
+
+    ``offer`` is the free-model offer row, when the caller has already loaded it.
     """
     # Late import: model_offers reads the DB; config_generator is imported during
     # Django setup before the app registry is fully populated.
-    from apps.billing.model_offers import (
-        offer_fallback_model_id,
-        offer_model_entry,
-        offer_model_id,
-        resolve_default_primary_model,
-    )
+    from apps.billing.model_offers import _offer, offer_model_entry, resolve_default_primary_model
 
+    offer = offer or _offer()
     tier = tenant.model_tier or "starter"
     models_config = TIER_MODELS.get(tier, TIER_MODELS["starter"])
     model_entries = TIER_MODEL_CONFIGS.get(tier, TIER_MODEL_CONFIGS["starter"])
 
-    free_offer_entry = offer_model_entry()
+    free_offer_entry = offer_model_entry(offer)
     if free_offer_entry:
         # Offer model leads the allowlist so it heads the model list; the tier's
         # regular models follow as selectable + fallback options.
@@ -1733,7 +1731,7 @@ def resolve_tenant_models(tenant: Tenant) -> tuple[dict[str, str], dict[str, Any
 
     # Rolling default primary follows the offer while it's active; otherwise it
     # stays the tier primary. An explicit preferred_model still wins below.
-    models_config = {**models_config, "primary": resolve_default_primary_model(models_config["primary"])}
+    models_config = {**models_config, "primary": resolve_default_primary_model(models_config["primary"], offer)}
 
     byo_extras = _byo_model_extras(tenant)
     if byo_extras:
@@ -1752,19 +1750,19 @@ def resolve_tenant_models(tenant: Tenant) -> tuple[dict[str, str], dict[str, Any
         # configured paid fallback (DeepSeek) so a per-turn outage recovers onto
         # the strongest alternative first — not whatever happens to be next in
         # allowlist order. OpenClaw's runWithModelFallback walks this list.
-        if free_offer_entry and primary_model == offer_model_id():
-            preferred_fb = offer_fallback_model_id()
+        if free_offer_entry and primary_model == offer.model_id:
+            preferred_fb = offer.fallback_model_id
             if preferred_fb in fallbacks_list:
                 fallbacks_list = [preferred_fb] + [m for m in fallbacks_list if m != preferred_fb]
 
     return models_config, model_entries, fallbacks_list
 
 
-def effective_primary_model(tenant: Tenant) -> str:
+def effective_primary_model(tenant: Tenant, offer=None) -> str:
     """The primary model this tenant is currently effectively on — identical to
     what ``generate_openclaw_config`` writes. Used by the settings API so the UI
     shows the true active model (the rolling free-offer default included)."""
-    return resolve_tenant_models(tenant)[0]["primary"]
+    return resolve_tenant_models(tenant, offer)[0]["primary"]
 
 
 # OpenRouter ignores chat-style provider routing for STT, so privacy is pinned by
