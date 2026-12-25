@@ -191,6 +191,7 @@ class ReachQueryBoundTest(TestCase):
         _edge(me, first)
         _fof(first, 3, "f0_")
         one = home_queries()
+        self.assertEqual(one, 2)  # what I have, then the details of those rows
         for i in range(1, 20):
             friend = _tenant(f"f{i}")
             _edge(me, friend)

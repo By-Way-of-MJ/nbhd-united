@@ -29,6 +29,7 @@ from django.db.models import Count, F, Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from apps.common.db_batch import ReadPlan, run_together
 from apps.common.eval_sink import suppresses_real_transport
 from apps.lessons.pillars import infer_pillar_from_tags
 from apps.tenants.models import Tenant
@@ -37,6 +38,7 @@ from . import access
 from .mission_actions import MissionAction as A
 from .models import (
     AbsorbedItem,
+    CircleMembership,
     FriendInvite,
     Friendship,
     FriendThread,
@@ -541,35 +543,30 @@ def _iso_z(dt) -> str | None:
 
 def neighborhood_home(tenant, since=None) -> dict:
     """Aggregated Neighborhood home + decision-moments BFF (design ask #2) — one
-    call for the iOS home + moments dock. Bounded queries (no per-neighbor N+1):
-    neighbor profiles, spark counts, and 1:1 thread state each load in bulk.
+    call for the iOS home + moments dock. Bounded queries (no per-neighbor N+1),
+    sent in two round trips: what the tenant has, then the details of those rows.
     All cross-tenant reads route through :mod:`apps.friends.access`."""
     memberships = access.authorize_mission(tenant, A.HOME, {})
-    me = ensure_neighbor_profile(tenant, tenant.user)
-
-    edges = list(
-        Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.ACCEPTED)
+    edges = access.accepted_edges_qs(tenant)
+    pending = Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.PENDING)
+    (
+        (me, profiles, moments),
+        spark_counts,
+        thread_state,
+        sky_ids,  # additive in_my_sky flag (Bounded Neighborhood; THE iOS flight contract)
+        bonds,  # Web Neighborhood line thickness: a qualitative bucket, never a count.
+        (reach, reach_total),  # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
+    ) = run_together(
+        _home_people_plan(tenant, edges, pending, since=since),
+        access.spark_counts_plan(tenant, edges),
+        access.direct_thread_state_plan(tenant),
+        access.sky_friendship_ids_plan(tenant),
+        access.bond_plan(tenant, edges, memberships=memberships),
+        access.reach_plan(tenant, edges),
+        as_tenant=tenant,
     )
-    counterpart_ids = [(e.addressee_id if e.requester_id == tenant.id else e.requester_id) for e in edges]
-    spark_counts = access.spark_counts_by_owner(tenant)
-    thread_state = access.direct_thread_state(tenant)
-    sky_ids = access.sky_friendship_ids(
-        tenant
-    )  # additive in_my_sky flag (Bounded Neighborhood; THE iOS flight contract)
-    # Web Neighborhood line thickness: a qualitative bucket, never a count.
-    bonds = access.bond_by_counterpart(tenant, edges, memberships=memberships)
-    # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
-    reach, reach_total = access.reach_by_counterpart(tenant, edges)
-
-    pending = list(
-        Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.PENDING)
-    )
-    pending_other_ids = [(e.requester_id if e.addressee_id == tenant.id else e.addressee_id) for e in pending]
-
-    profiles = {
-        p.tenant_id: p
-        for p in NeighborProfile.objects.filter(tenant_id__in=set(counterpart_ids) | set(pending_other_ids))
-    }
+    if me is None:
+        me = ensure_neighbor_profile(tenant, tenant.user)
 
     neighbors = []
     for edge in edges:
@@ -596,7 +593,6 @@ def neighborhood_home(tenant, since=None) -> dict:
         else:
             pending_out.append(_wave_public(edge, profiles.get(edge.addressee_id), incoming=False))
 
-    moments = _decision_moments(tenant, pending, profiles, since=since)
     cursor = moments[0]["created_at"] if moments else _iso_z(since)
 
     return {
@@ -619,9 +615,57 @@ def neighborhood_home(tenant, since=None) -> dict:
     }
 
 
-def _decision_moments(tenant, pending, profiles, *, since=None) -> list[dict]:
+def _home_people_plan(tenant, edges, pending, *, since=None) -> ReadPlan:
+    """The viewer's own profile, everyone named on the home, and the decision-moments.
+
+    Returns ``(me_or_None, {tenant_id: profile}, moments)``."""
+    mine = NeighborProfile.objects.filter(tenant=tenant)
+    proposals = PendingShare.objects.filter(
+        tenant=tenant, proposed_by="agent", status=PendingShare.Status.PENDING
+    ).select_related("source_lesson", "target_friendship", "target_circle")
+    asks = _open_project_asks(tenant)
+    yield [mine, edges, pending, proposals, asks]
+
+    if since is not None:
+        shares = [share for share in proposals if share.created_at > since]
+    else:
+        shares = list(proposals)
+    people = {_other_party(tenant, edge) for edge in [*edges, *pending]}
+    people |= {_other_party(tenant, share.target_friendship) for share in shares if share.target_friendship_id}
+    people |= {ask.asked_by_id for ask in asks}
+    profile_rows = NeighborProfile.objects.filter(tenant_id__in=people)
+    snapshot_rows = access.own_snapshots_qs(tenant, [share.source_lesson_id for share in shares])
+    circle_sizes = (
+        CircleMembership.objects.filter(
+            circle_id__in={share.target_circle_id for share in shares if share.target_circle_id}, status="active"
+        )
+        .values("circle_id")
+        .annotate(n=Count("id"))
+    )
+    yield [profile_rows, snapshot_rows, circle_sizes]
+
+    profiles = {profile.tenant_id: profile for profile in profile_rows}
+    moments = _decision_moments(
+        tenant,
+        pending,
+        profiles,
+        shares=shares,
+        snapshots={snapshot.source_lesson_id: snapshot for snapshot in snapshot_rows},
+        circle_sizes={row["circle_id"]: row["n"] for row in circle_sizes},
+        asks=asks,
+        since=since,
+    )
+    return next(iter(mine), None), profiles, moments
+
+
+def _other_party(tenant, edge):
+    return edge.addressee_id if edge.requester_id == tenant.id else edge.requester_id
+
+
+def _decision_moments(tenant, pending, profiles, *, shares, snapshots, circle_sizes, asks, since=None) -> list[dict]:
     """Decision-moments only: incoming waves to answer + agent share-proposals to
-    approve. Sorted newest-first; ``since`` (a datetime) keeps only newer ones."""
+    approve + project steps asked of me. Sorted newest-first; ``since`` (a datetime)
+    keeps only newer ones. Everything it needs is already loaded; no queries here."""
     moments: list[dict] = []
     for edge in pending:
         if edge.addressee_id != tenant.id:
@@ -641,13 +685,8 @@ def _decision_moments(tenant, pending, profiles, *, since=None) -> list[dict]:
             }
         )
 
-    proposals = PendingShare.objects.filter(
-        tenant=tenant, proposed_by="agent", status=PendingShare.Status.PENDING
-    ).select_related("source_lesson", "target_friendship", "target_circle")
-    for share in proposals:
-        if since is not None and share.created_at <= since:
-            continue
-        snapshot = access.get_shared_lesson_by_lesson_id(share.source_lesson_id, tenant)
+    for share in shares:
+        snapshot = snapshots.get(share.source_lesson_id)
         moments.append(
             {
                 "id": f"share:{share.id}",
@@ -661,11 +700,11 @@ def _decision_moments(tenant, pending, profiles, *, since=None) -> list[dict]:
                 "friendship_id": str(share.target_friendship_id) if share.target_friendship_id else None,
                 "preview_text": (snapshot.redacted_text if snapshot else "") or "",
                 "scrub_status": snapshot.scrub_status if snapshot else "pending",
-                "audience_label": _share_audience_label(tenant, share),
+                "audience_label": _share_audience_label(tenant, share, profiles, circle_sizes),
             }
         )
 
-    moments.extend(_project_ask_moments(tenant, since=since))
+    moments.extend(_project_ask_moments(asks, profiles, since=since))
 
     moments.sort(key=lambda m: m["_sort"], reverse=True)
     for m in moments:
@@ -673,24 +712,29 @@ def _decision_moments(tenant, pending, profiles, *, since=None) -> list[dict]:
     return moments
 
 
-def _project_ask_moments(tenant, *, since=None) -> list[dict]:
+def _open_project_asks(tenant):
     """Projects v2: steps someone asked ME to take and I haven't answered (a decision
-    for me, like a wave). Names + titles only. Flag-gated so older apps never see a
-    moment kind they can't render (they'd drop it anyway)."""
+    for me, like a wave). Flag-gated so older apps never see a moment kind they can't
+    render (they'd drop it anyway)."""
     from .project_flags import projects_v2_enabled
 
     if not projects_v2_enabled(tenant):
         return []
-    rows = (
+    return (
         access.my_open_project_asks(tenant)
         .select_related("step", "step__shared_goal")
         .order_by(F("asked_at").desc(nulls_last=True))[:20]
     )
+
+
+def _project_ask_moments(asks, profiles, *, since=None) -> list[dict]:
+    """Names + titles only."""
     out = []
-    for row in rows:
+    for row in asks:
         stamp = row.asked_at or row.responded_at or timezone.now()
         if since is not None and stamp <= since:
             continue
+        asker = profiles.get(row.asked_by_id)
         out.append(
             {
                 "id": f"project_ask:{row.id}",
@@ -701,22 +745,18 @@ def _project_ask_moments(tenant, *, since=None) -> list[dict]:
                 "step_id": str(row.step_id),
                 "project_title": row.step.shared_goal.title,
                 "step_title": row.step.title,
-                "asked_by_name": _project_member_name(row.asked_by_id),
+                "asked_by_name": asker.display_name if asker and asker.display_name else "A neighbor",
             }
         )
     return out
 
 
-def _project_member_name(tenant_id) -> str:
-    profile = NeighborProfile.objects.filter(tenant_id=tenant_id).only("display_name").first()
-    return profile.display_name if profile and profile.display_name else "A neighbor"
-
-
-def _share_audience_label(tenant, share) -> str:
+def _share_audience_label(tenant, share, profiles, circle_sizes) -> str:
     if share.target_circle_id is not None:
-        return _circle_audience_label(share.target_circle)
+        return _circle_size_label(share.target_circle, circle_sizes.get(share.target_circle_id, 0))
     if share.target_friendship_id is not None:
-        return _audience_label(tenant, share.target_friendship)
+        profile = profiles.get(_other_party(tenant, share.target_friendship))
+        return profile.display_name if profile else "a neighbor"
     return "a neighbor"
 
 
@@ -886,9 +926,10 @@ def preview_share(owner_tenant, lesson_id, friendship_id=None, circle_id=None) -
 
 
 def _circle_audience_label(circle) -> str:
-    from .models import CircleMembership
+    return _circle_size_label(circle, CircleMembership.objects.filter(circle=circle, status="active").count())
 
-    count = CircleMembership.objects.filter(circle=circle, status="active").count()
+
+def _circle_size_label(circle, count: int) -> str:
     others = max(0, count - 1)  # exclude the sharer
     return f"your {others} {circle.name} neighbor{'s' if others != 1 else ''}"
 
