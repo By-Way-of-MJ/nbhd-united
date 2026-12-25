@@ -2216,6 +2216,55 @@ class WakeInProgressTest(TestCase):
         turn.refresh_from_db()
         self.assertEqual(turn.status, AppChatMessage.Status.READY)
 
+    def _drain_against_404(self, tenant, row):
+        """Drain into a revision that is not active yet. Another caller owns the
+        wake: it cleared ``hibernated_at`` but Azure has not returned, so
+        ``last_wake_at`` still holds the previous wake."""
+        Tenant.objects.filter(pk=tenant.pk).update(
+            hibernated_at=None,
+            last_wake_at=timezone.now() - timedelta(hours=6),
+            provisioned_at=timezone.now() - timedelta(days=30),
+        )
+        return drain_pending_messages_for_tenant_task(str(tenant.id), "ios", row.channel_user_id)
+
+    @patch("apps.cron.publish.publish_task")
+    @patch("apps.orchestrator.hibernation.wake_hibernated_tenant")
+    @patch("apps.router.pending_queue._looks_like_openrouter_credit_limit", return_value=False)
+    @patch("apps.router.pending_queue.httpx.post", side_effect=WakeBootGraceTest._container_404)
+    def test_404_while_another_caller_wakes_defers_without_attempt_burn(
+        self, _mock_post, _mock_credit, mock_wake, mock_publish
+    ):
+        from apps.orchestrator.hibernation import mark_wake_in_progress
+
+        tenant, turn, row = self._ios_batch()
+        mark_wake_in_progress(tenant.id)
+
+        result = self._drain_against_404(tenant, row)
+
+        self.assertTrue(result.get("booting"))
+        mock_wake.assert_not_called()
+        row.refresh_from_db()
+        self.assertEqual(row.delivery_status, PendingMessage.Status.PENDING)
+        self.assertEqual(row.delivery_attempts, 0)
+        self.assertIsNone(row.delivery_in_flight_until)
+        turn.refresh_from_db()
+        self.assertIsNotNone(turn.waking_at)
+        self.assertEqual(mock_publish.call_args.args[0], "drain_pending_messages_for_tenant")
+        self.assertEqual(mock_publish.call_args.kwargs["delay_seconds"], _WAKE_DEFER_SECONDS)
+
+    @patch("apps.cron.publish.publish_task")
+    @patch("apps.router.pending_queue._looks_like_openrouter_credit_limit", return_value=False)
+    @patch("apps.router.pending_queue.httpx.post", side_effect=WakeBootGraceTest._container_404)
+    def test_404_with_no_wake_in_flight_stays_a_counted_failure(self, _mock_post, _mock_credit, mock_publish):
+        tenant, _turn, row = self._ios_batch()
+
+        with self.assertRaises(RuntimeError):
+            self._drain_against_404(tenant, row)
+
+        row.refresh_from_db()
+        self.assertEqual(row.delivery_attempts, 1)
+        mock_publish.assert_not_called()
+
     @patch("apps.cron.publish.publish_task")
     @patch("apps.router.pending_queue._looks_like_openrouter_credit_limit", return_value=False)
     @patch("apps.router.pending_queue.httpx.post")
