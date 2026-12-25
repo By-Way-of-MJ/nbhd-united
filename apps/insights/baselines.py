@@ -14,11 +14,12 @@ fall back to the raw history or skip.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from django.db.models import QuerySet
 from django.utils import timezone
 
 from .models import PillarSnapshot
@@ -74,6 +75,24 @@ def _stdev(values: list[float], mean: float) -> float:
     return math.sqrt(var)
 
 
+def baseline_snapshots(
+    *,
+    tenant,
+    pillar: str,
+    window_weeks: int = 12,
+    granularity: str = PillarSnapshot.Granularity.WEEKLY,
+) -> QuerySet[PillarSnapshot]:
+    """The snapshots :func:`compute_baseline` reads, oldest first. They are the same for
+    every topic in a pillar, so a caller with several topics can load them once."""
+    since = timezone.now() - timezone.timedelta(days=window_weeks * 7)
+    return PillarSnapshot.objects.filter(
+        tenant=tenant,
+        pillar=pillar,
+        granularity=granularity,
+        ts__gte=since,
+    ).order_by("ts")
+
+
 def compute_baseline(
     *,
     tenant,
@@ -81,8 +100,12 @@ def compute_baseline(
     topic_slug: str,
     window_weeks: int = 12,
     granularity: str = PillarSnapshot.Granularity.WEEKLY,
+    snapshots: Iterable[PillarSnapshot] | None = None,
 ) -> dict:
     """Return rolling baseline stats for a (tenant, pillar, topic) over a window.
+
+    Pass ``snapshots`` (from :func:`baseline_snapshots`, same arguments) to reuse
+    rows already loaded for another topic in the pillar.
 
     Output shape::
 
@@ -121,15 +144,8 @@ def compute_baseline(
     if extractor is None:
         return base
 
-    since = timezone.now() - timezone.timedelta(days=window_weeks * 7)
-    snapshots = list(
-        PillarSnapshot.objects.filter(
-            tenant=tenant,
-            pillar=pillar,
-            granularity=granularity,
-            ts__gte=since,
-        ).order_by("ts")
-    )
+    if snapshots is None:
+        snapshots = baseline_snapshots(tenant=tenant, pillar=pillar, window_weeks=window_weeks, granularity=granularity)
 
     values_with_ts: list[tuple[datetime, float]] = []
     for snap in snapshots:

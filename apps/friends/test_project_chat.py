@@ -513,6 +513,7 @@ class ProjectChatPlanTests(_Base):
         client = _http(owner)
         plan_url = f"/api/v1/friends/missions/{project.id}/plan/"
 
+        client.options(plan_url)  # The first signed-in call also loads the name lists.
         with CaptureQueriesContext(connection) as setup_queries:
             setup = client.options(plan_url)
         self.assertEqual(setup.status_code, 200)
@@ -537,7 +538,7 @@ class ProjectChatPlanTests(_Base):
             on = client.get(plan_url)
         self.assertEqual(on.status_code, 200)
         self.assertIn("chat", on.json())
-        self.assertEqual(len(on_queries.captured_queries), 14)
+        self.assertEqual(len(on_queries.captured_queries), 13)
 
     def test_join_while_switch_empty_reads_existing_messages(self):
         owner, joiner = self.person("f_owner"), self.person("f_joiner")
