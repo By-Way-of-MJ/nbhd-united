@@ -107,6 +107,17 @@ a deadline hit before the baseline inference raises timeout. After the baseline
 exists, expiry returns it plus safe additions from completed windows, through the
 same baseline-preserving merge; unfinished windows contribute nothing.
 
+The sidecar remembers its answers. A request may carry `scope` (the tenant id);
+if that scope already had the same text checked to completion, the stored spans
+come back without queueing (`outcome=cached`). The model is deterministic, so
+this is the answer a fresh run would give, and callers still apply thresholds,
+known names, denylist and minting every time. Nothing weakens the check: failed,
+expired and deadline-cut answers are never stored, unscoped requests are never
+stored, and scopes never share. Only a digest (random per-process key), labels,
+scores and offsets are held, never text. Memory-only, so it starts empty after a
+restart and is per replica. `PII_SHARED_CACHE_MAX` caps entries (default 4096,
+least recently used leaves first); `0` turns it off.
+
 The sidecar still has ONE inference worker and the same `PII_SHARED_QUEUE_MAX`
 capacity. Requests may include `priority="foreground"` or `"background"`; omitted
 priority means foreground for old clients. At each dequeue, the oldest foreground
