@@ -721,7 +721,7 @@ class ContentReport(models.Model):
     so the blast radius is small. A report hides the item for the REPORTER."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    reporter_tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="+")
+    reporter_tenant = models.ForeignKey(Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
     reporter_user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="+")
     target_kind = models.CharField(
         max_length=16,
