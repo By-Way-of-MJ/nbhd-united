@@ -128,10 +128,10 @@ class ReviewRegressionTests(TransactionTestCase):
                         "rest_framework_simplejwt.authentication.JWTAuthentication.authenticate",
                         return_value=(owner.user, {}),
                     ),
-                    mock.patch.object(PersonalAccessToken.objects, "select_related") as pats,
+                    # The probe role may not read the token table, so hand auth the row.
+                    mock.patch("apps.tenants.authentication.fetch_auth_row", return_value=pat),
                     connection.execute_wrapper(record),
                 ):
-                    pats.return_value.defer.return_value.get.return_value = pat
                     self.assertFalse(connection.in_atomic_block)
                     response = probe.as_view()(self.factory.get("/probe/", HTTP_AUTHORIZATION=f"Bearer {raw}"))
                     self.assertEqual(response.data, [owner.id])
