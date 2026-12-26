@@ -1,7 +1,7 @@
 """Phase 0 gate + budget: the sautai meal-plan AGENTS.md gate.
 
 The gate is a LEAN imperative cue (search the catalog + CALL the sautai tools,
-never fabricate a plan) gated on ``tenant.sautai_enabled``. All usage detail —
+never fabricate a plan) shown once the person has connected sautai. All usage detail —
 async latency, "started, push coming", don't-list-meals — rides the tool
 RESPONSES (runtime/openclaw/plugins/nbhd-sautai-tools), the #1175 pattern, so it
 does not spend always-loaded bootstrap budget.
@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from django.test import TestCase
 
+from apps.integrations.models import Integration
 from apps.orchestrator.config_generator import BOOTSTRAP_MAX_CHARS, generate_openclaw_config
 from apps.orchestrator.config_validator import assert_config_writable
 from apps.orchestrator.personas import render_workspace_files
@@ -54,15 +55,20 @@ def _read_gate_text() -> str:
         return fh.read().strip()
 
 
+def _connect_sautai(tenant) -> None:
+    tenant.image_plugin_ids = sorted({*(tenant.image_plugin_ids or []), "nbhd-sautai-tools"})
+    tenant.save(update_fields=["image_plugin_ids"])
+    Integration.objects.create(tenant=tenant, provider=Integration.Provider.SAUTAI, sautai_user_id=501)
+
+
 def _agents_md(tenant) -> str:
     return render_workspace_files("neighbor", tenant=tenant)["NBHD_AGENTS_MD"]
 
 
 class SautaiGateScopingTest(TestCase):
-    def test_flag_on_tenant_gets_the_gate_with_both_tools(self):
+    def test_connected_tenant_gets_the_gate_with_both_tools(self):
         tenant = create_tenant(display_name="Sautai Gate On", telegram_chat_id=942001)
-        tenant.sautai_enabled = True
-        tenant.save(update_fields=["sautai_enabled"])
+        _connect_sautai(tenant)
         agents_md = _agents_md(tenant)
         self.assertIn(_SAUTAI_GATE_MARKER, agents_md)
         self.assertIn("nbhd_generate_meal_plan", agents_md)
@@ -72,27 +78,31 @@ class SautaiGateScopingTest(TestCase):
         # Never-fabricate rule is the load-bearing half of the gate.
         self.assertIn("Never claim or describe a plan without a successful tool result", agents_md)
 
-    def test_flag_off_tenant_does_not_get_the_gate(self):
+    def test_gate_needs_the_link_and_the_plugin(self):
         tenant = create_tenant(display_name="Sautai Gate Off", telegram_chat_id=942002)
-        self.assertFalse(getattr(tenant, "sautai_enabled", False))
-        agents_md = _agents_md(tenant)
-        self.assertNotIn(_SAUTAI_GATE_MARKER, agents_md)
+        tenant.image_plugin_ids = ["nbhd-sautai-tools"]
+        tenant.save(update_fields=["image_plugin_ids"])
+        self.assertNotIn(_SAUTAI_GATE_MARKER, _agents_md(tenant))
+
+        _connect_sautai(tenant)
+        self.assertIn(_SAUTAI_GATE_MARKER, _agents_md(tenant))
+
+        tenant.image_plugin_ids = []
+        self.assertNotIn(_SAUTAI_GATE_MARKER, _agents_md(tenant))
 
     def test_gate_is_lean_no_latency_detail_in_agents_md(self):
         # The async-latency / "push notification" usage detail rides the tool
         # responses, NOT the always-loaded gate (the #1175 pattern). Its absence
         # here is what keeps the always-loaded budget small.
         tenant = create_tenant(display_name="Sautai Gate Lean", telegram_chat_id=942003)
-        tenant.sautai_enabled = True
-        tenant.save(update_fields=["sautai_enabled"])
+        _connect_sautai(tenant)
         agents_md = _agents_md(tenant)
         self.assertNotIn("30-60 seconds", agents_md)
         self.assertNotIn("push notification", agents_md)
 
-    def test_config_write_gate_passes_for_flag_on_tenant(self):
+    def test_config_write_gate_passes_for_connected_tenant(self):
         tenant = create_tenant(display_name="Sautai Gate Config", telegram_chat_id=942004)
-        tenant.sautai_enabled = True
-        tenant.save(update_fields=["sautai_enabled"])
+        _connect_sautai(tenant)
         assert_config_writable(generate_openclaw_config(tenant))  # must not raise
 
 
@@ -120,7 +130,6 @@ class SautaiBudgetTest(TestCase):
         tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.email_provenance_enabled = True
-        tenant.sautai_enabled = True
         tenant.tour_guide_enabled = True
         tenant.tour_guide_manifest_ok = True
         tenant.save(
@@ -130,11 +139,11 @@ class SautaiBudgetTest(TestCase):
                 "image_plugin_ids",
                 "document_ingestion_enabled",
                 "email_provenance_enabled",
-                "sautai_enabled",
                 "tour_guide_enabled",
                 "tour_guide_manifest_ok",
             ]
         )
+        _connect_sautai(tenant)
         combined = _task_discipline_stand_in() + "\n\n" + _read_gate_text()
         with patch("sys.stdin", io.StringIO(combined)):
             from django.core.management import call_command
@@ -172,8 +181,8 @@ class SautaiBudgetTest(TestCase):
         tenant = create_tenant(display_name="Sautai Gravity Real", telegram_chat_id=942006)
         tenant.finance_enabled = True  # ~6 KB Gravity block, the tail
         tenant.document_ingestion_enabled = True
-        tenant.sautai_enabled = True
-        tenant.save(update_fields=["finance_enabled", "document_ingestion_enabled", "sautai_enabled"])
+        tenant.save(update_fields=["finance_enabled", "document_ingestion_enabled"])
+        _connect_sautai(tenant)
 
         agents_md = _agents_md(tenant)
         self.assertIn(_SAUTAI_GATE_MARKER, agents_md)

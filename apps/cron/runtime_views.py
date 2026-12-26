@@ -97,19 +97,23 @@ class RuntimeContainerStartedView(APIView):
 
         # Record which plugin dirs this image ships (config_generator only loads
         # image-dependent plugins the image reported). When that flips whether
-        # the project, neighborhood or calendar tools load, refresh the config
-        # now: the gateway is up, so the image is proven to carry what it just
+        # the project, neighborhood, calendar, meal or guide tools load, refresh the
+        # config now: the gateway is up, so the image is proven to carry what it just
         # reported. Never fatal.
         try:
             from apps.datebook.readiness import datebook_delivery_ready
             from apps.friends.project_flags import friends_tools_ready, project_tools_ready
+            from apps.integrations.sautai_client import sautai_tools_ready
             from apps.orchestrator.image_plugins import record_image_plugins
+            from apps.orchestrator.tour_guide import places_search_delivery_ready
 
             def image_tools_ready() -> dict[str, bool]:
                 return {
                     "project": project_tools_ready(tenant),
                     "friends": friends_tools_ready(tenant),
                     "datebook": datebook_delivery_ready(tenant),
+                    "sautai": sautai_tools_ready(tenant),
+                    "guide": tenant.tour_guide_enabled and places_search_delivery_ready(tenant),
                 }
 
             ready_before = image_tools_ready()

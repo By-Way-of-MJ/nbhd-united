@@ -26,7 +26,6 @@ from apps.tenants.models import Tenant
 from apps.tenants.services import create_tenant
 
 _TOUR_GUIDE_MARKER = "## Tour guide"
-_TOUR_GUIDE_DISCOVERY_CUE = "search for `nbhd_tour_guide` by name, read its description"
 _TOUR_GUIDE_TOOL_CUE = "call `nbhd_tour_guide` FIRST this turn"
 _PLACES_SEARCH_TOOL_CUE = "then call `nbhd_places_search` before composing"
 _JOURNAL_SHAPING_MARKER = "## Journal shaping"
@@ -53,13 +52,6 @@ _SITUATION_PLACES_TOUR_GATE = (
 )
 _RECONCILED_OPENCLAW_VERSION = "2026.5.28"
 _FORMER_GATE_OPENCLAW_VERSION = "2026.5.29"
-_LEGACY_TOUR_GUIDE_GATE = (
-    "## Tour guide\n\n"
-    "When the user asks what to do, where to eat, or how to spend time around a place — "
-    'or any message contains a "📍 Current location" line — search for `nbhd_tour_guide` '
-    "by name, read its description, and call it THIS TURN before answering; its response "
-    "carries the exact reply format. Never ask where the user is when a recent 📍 message exists."
-)
 
 
 def _agents_md(tenant) -> str:
@@ -67,24 +59,29 @@ def _agents_md(tenant) -> str:
 
 
 class TourGuideGateTest(TestCase):
-    def test_flag_on_tenant_gets_imperative_gate(self):
-        tenant = create_tenant(display_name="Tour Guide On", telegram_chat_id=943001)
-        tenant.tour_guide_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled"])
+    def test_every_account_gets_grounded_cards_once_the_image_reports_its_plugins(self):
+        tenant = create_tenant(display_name="Tour Guide Default", telegram_chat_id=943001)
+        self.assertNotIn(_TOUR_GUIDE_MARKER, _agents_md(tenant))
 
-        agents_md = _agents_md(tenant)
+        tenant.image_plugin_ids = ["nbhd-settings-tools"]
 
-        self.assertIn(_TOUR_GUIDE_MARKER, agents_md)
-        self.assertIn(_TOUR_GUIDE_DISCOVERY_CUE, agents_md)
-        self.assertIn("Never ask where the user is", agents_md)
+        self.assertIn(_PLACES_SEARCH_TOOL_CUE, _agents_md(tenant))
+        entry = generate_openclaw_config(tenant)["plugins"]["entries"]["nbhd-settings-tools"]
+        self.assertEqual(
+            entry["config"],
+            {
+                "tourGuideEnabled": True,
+                "tourGuideMode": "cards",
+                "tourGuideContract": TOUR_GUIDE_GROUNDED_CONTRACT_CARDS,
+            },
+        )
 
-    def test_flag_off_tenant_does_not_get_gate(self):
+    def test_switched_off_account_does_not_get_gate(self):
         tenant = create_tenant(display_name="Tour Guide Off", telegram_chat_id=943002)
+        tenant.image_plugin_ids = ["nbhd-settings-tools"]
+        tenant.tour_guide_enabled = False
 
-        self.assertFalse(tenant.tour_guide_enabled)
-        agents_md = _agents_md(tenant)
-        self.assertNotIn(_TOUR_GUIDE_MARKER, agents_md)
-        self.assertNotIn(_TOUR_GUIDE_DISCOVERY_CUE, agents_md)
+        self.assertNotIn(_TOUR_GUIDE_MARKER, _agents_md(tenant))
 
     def test_manifest_ok_with_reconciled_version_gets_tool_response_gate(self):
         tenant = create_tenant(display_name="Tour Guide Tool Gate", telegram_chat_id=943006)
@@ -97,7 +94,6 @@ class TourGuideGateTest(TestCase):
 
         self.assertIn(_TOUR_GUIDE_TOOL_CUE, agents_md)
         self.assertIn("follow the contract in its response exactly", agents_md)
-        self.assertNotIn(_TOUR_GUIDE_DISCOVERY_CUE, agents_md)
         self.assertTrue(agents_md.endswith(_CURRENT_MAIN_TOOL_TOUR_GATE))
 
     def test_places_ready_gate_loads_format_then_searches_before_composing(self):
@@ -111,7 +107,6 @@ class TourGuideGateTest(TestCase):
         self.assertIn(_TOUR_GUIDE_TOOL_CUE, agents_md)
         self.assertIn(_PLACES_SEARCH_TOOL_CUE, agents_md)
         self.assertLess(agents_md.index("nbhd_tour_guide"), agents_md.index("nbhd_places_search"))
-        self.assertNotIn(_TOUR_GUIDE_DISCOVERY_CUE, agents_md)
 
     def test_situation_context_extends_both_verified_tool_variants(self):
         readiness_cases = (
@@ -144,71 +139,23 @@ class TourGuideGateTest(TestCase):
 
     def test_manifest_ok_disabled_tenant_gets_no_tour_guide_gate(self):
         tenant = create_tenant(display_name="Tour Guide Tool Off", telegram_chat_id=943007)
+        tenant.tour_guide_enabled = False
         tenant.tour_guide_manifest_ok = True
         tenant.openclaw_version = _RECONCILED_OPENCLAW_VERSION
-        tenant.save(update_fields=["tour_guide_manifest_ok", "openclaw_version"])
+        tenant.save(update_fields=["tour_guide_enabled", "tour_guide_manifest_ok", "openclaw_version"])
 
         agents_md = _agents_md(tenant)
 
         self.assertNotIn(_TOUR_GUIDE_MARKER, agents_md)
         self.assertNotIn("nbhd_tour_guide", agents_md)
 
-    def test_manifest_not_ok_agents_md_is_byte_identical_to_pre_tool_output(self):
-        tenant = create_tenant(display_name="Tour Guide Unverified Manifest", telegram_chat_id=943008)
-        tenant.openclaw_version = _FORMER_GATE_OPENCLAW_VERSION
-        self.assertFalse(tenant.tour_guide_manifest_ok)
-        tenant.journal_shaping_enabled = True
-        tenant.save(update_fields=["openclaw_version", "journal_shaping_enabled"])
-        post_1247_without_tour_guide = _agents_md(tenant)
-
-        journal_boundary = "\n\n" + _JOURNAL_SHAPING_MARKER
-        self.assertIn(journal_boundary, post_1247_without_tour_guide)
-        expected_current_main = post_1247_without_tour_guide.replace(
-            journal_boundary,
-            "\n\n" + _LEGACY_TOUR_GUIDE_GATE + journal_boundary,
-            1,
-        )
-
-        tenant.tour_guide_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled"])
-
-        rendered = _agents_md(tenant)
-        self.assertLess(rendered.index(_TOUR_GUIDE_MARKER), rendered.index(_JOURNAL_SHAPING_MARKER))
-        self.assertIn(_TOUR_GUIDE_DISCOVERY_CUE, rendered)
-        self.assertNotIn(_TOUR_GUIDE_TOOL_CUE, rendered)
-        self.assertEqual(rendered.encode(), expected_current_main.encode())
-
-    def test_situation_context_does_not_change_unverified_tour_gate_bytes(self):
-        tenant = create_tenant(display_name="Unverified Right Now", telegram_chat_id=943022)
-        tenant.tour_guide_enabled = True
-        tenant.situational_context_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled", "situational_context_enabled"])
-
-        rendered = _agents_md(tenant)
-        tour_gate = rendered[rendered.index(_TOUR_GUIDE_MARKER) :]
-
-        self.assertEqual(tour_gate.encode(), _LEGACY_TOUR_GUIDE_GATE.encode())
-        self.assertNotIn(_RIGHT_NOW_LOCATION_RULE, tour_gate)
-
-    def test_tool_gate_is_shorter_than_legacy_doc_read_gate(self):
-        tenant = create_tenant(display_name="Tour Guide Gate Diet", telegram_chat_id=943009)
-        tenant.tour_guide_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled"])
-        legacy_gate = _agents_md(tenant).split(_TOUR_GUIDE_MARKER, 1)[1]
-
-        tenant.tour_guide_manifest_ok = True
-        tenant.save(update_fields=["tour_guide_manifest_ok"])
-        tool_gate = _agents_md(tenant).split(_TOUR_GUIDE_MARKER, 1)[1]
-
-        self.assertLess(len(tool_gate), len(legacy_gate))
-
     def test_same_gate_is_used_for_both_modes(self):
         tenant = create_tenant(display_name="Tour Guide Modes", telegram_chat_id=943003)
-        tenant.tour_guide_enabled = True
+        tenant.image_plugin_ids = ["nbhd-settings-tools"]
         gates = []
         for mode in Tenant.TourGuideMode:
             tenant.tour_guide_mode = mode
-            tenant.save(update_fields=["tour_guide_enabled", "tour_guide_mode"])
+            tenant.save(update_fields=["tour_guide_mode"])
             rendered = _agents_md(tenant)
             gates.append(rendered[rendered.index(_TOUR_GUIDE_MARKER) :])
 
@@ -216,8 +163,7 @@ class TourGuideGateTest(TestCase):
 
     def test_gate_block_is_under_defensive_length_guard(self):
         tenant = create_tenant(display_name="Tour Guide Lean", telegram_chat_id=943004)
-        tenant.tour_guide_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled"])
+        tenant.image_plugin_ids = ["nbhd-settings-tools"]
 
         agents_md = _agents_md(tenant)
         gate = agents_md[agents_md.index(_TOUR_GUIDE_MARKER) :]
@@ -226,8 +172,7 @@ class TourGuideGateTest(TestCase):
 
     def test_config_is_writable_with_flag_on(self):
         tenant = create_tenant(display_name="Tour Guide Config", telegram_chat_id=943005)
-        tenant.tour_guide_enabled = True
-        tenant.save(update_fields=["tour_guide_enabled"])
+        tenant.image_plugin_ids = ["nbhd-settings-tools"]
 
         assert_config_writable(generate_openclaw_config(tenant))
 
@@ -294,7 +239,7 @@ class TourGuideToolContractTest(TestCase):
                 self.assertIn("lone 📍 away from home invites the offer", contract)
                 self.assertIn("lone 📍 near home gets a one-line acknowledgment", contract)
 
-    def test_places_search_readiness_uses_only_separate_manifest_bit(self):
+    def test_places_search_readiness_ignores_the_older_manifest_bit(self):
         tenant = create_tenant(display_name="Places Readiness", telegram_chat_id=943016)
         tenant.tour_guide_manifest_ok = True
         self.assertFalse(places_search_delivery_ready(tenant))
@@ -362,10 +307,10 @@ class TourGuideToolConfigTest(TestCase):
                 )
                 agents_md = _agents_md(tenant)
                 self.assertIn(_TOUR_GUIDE_TOOL_CUE, agents_md)
-                self.assertNotIn(_TOUR_GUIDE_DISCOVERY_CUE, agents_md)
 
     def test_manifest_ok_emits_disabled_flag_but_persona_gate_stays_absent(self):
         tenant = create_tenant(display_name="Tour Guide Tool Disabled", telegram_chat_id=943012)
+        tenant.tour_guide_enabled = False
         tenant.tour_guide_manifest_ok = True
         tenant.openclaw_version = _RECONCILED_OPENCLAW_VERSION
 
@@ -379,7 +324,8 @@ class TourGuideToolConfigTest(TestCase):
         tenant.openclaw_version = _FORMER_GATE_OPENCLAW_VERSION
         self.assertFalse(tenant.tour_guide_manifest_ok)
         tenant.journal_shaping_enabled = True
-        tenant.save(update_fields=["openclaw_version", "journal_shaping_enabled"])
+        tenant.tour_guide_enabled = False
+        tenant.save(update_fields=["openclaw_version", "journal_shaping_enabled", "tour_guide_enabled"])
 
         before_config = generate_openclaw_config(tenant)
         before = self._compact_bytes(before_config["plugins"])
@@ -515,7 +461,7 @@ class SetTourGuideCommandTest(TestCase):
     def test_disable_and_switch_to_links(self):
         self.tenant.tour_guide_enabled = True
         self.tenant.tour_guide_mode = Tenant.TourGuideMode.CARDS
-        self.tenant.save(update_fields=["tour_guide_enabled", "tour_guide_mode"])
+        self.tenant.save(update_fields=["tour_guide_mode"])
 
         self._call(
             "--tenant-id",

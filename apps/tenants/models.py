@@ -611,12 +611,14 @@ class Tenant(models.Model):
         help_text="Whether the assistant proactively suggests platform features",
     )
 
-    # Tour-guide capability — the AGENTS.md gate points enabled tenants at one
-    # mode-specific guide doc. Cards are for the dev/TestFlight client that
-    # renders nbhd-guide itinerary cards; links are safe for the App Store app.
+    # Tour-guide capability — the AGENTS.md gate points tenants at one
+    # mode-specific guide doc. On for everyone, with cards: every App Store build
+    # draws the nbhd-guide walk card, so every account must be able to get one
+    # (App Review 2.5.19). Telegram and LINE get the same stops as map links
+    # (apps/router/guide_card.py).
     tour_guide_enabled = models.BooleanField(
-        default=False,
-        help_text="Enable server-side tour-guide instructions for this tenant",
+        default=True,
+        help_text="Tour-guide instructions and walk cards. On for everyone; off only for moderation.",
     )
     tour_guide_manifest_ok = models.BooleanField(
         default=False,
@@ -673,12 +675,9 @@ class Tenant(models.Model):
     )
     tour_guide_mode = models.CharField(
         choices=TourGuideMode.choices,
-        default=TourGuideMode.LINKS,
+        default=TourGuideMode.CARDS,
         max_length=8,
-        help_text=(
-            "Cards: the dev/TestFlight client renders nbhd-guide itinerary cards. "
-            "Links: the standard App Store client receives plain maps links only."
-        ),
+        help_text="Cards: the app draws nbhd-guide walk cards (the default). Links: plain maps links only.",
     )
 
     # Donation preferences
@@ -862,10 +861,12 @@ class Tenant(models.Model):
     # sautai integration (nutrition/meal-plan generation) — Phase 0. Gates the
     # nbhd-sautai-tools plugin (config_generator) and the imperative AGENTS.md
     # gate (personas.py) that tells the agent to call nbhd_generate_meal_plan.
+    # On for everyone, because the app invites everyone to connect sautai (App
+    # Review 2.5.19). The AGENTS.md gate waits until the person has connected.
     # Diet profile lives on sautai itself, not here — this only turns on the
     # tool. See docs/sautai-phase0-contract.md.
     sautai_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text="Enable sautai meal-plan generation tools (nutrition sibling of Fuel)",
     )
 

@@ -33,6 +33,7 @@ from __future__ import annotations
 from django.test import TestCase
 from django.test.utils import override_settings
 
+from apps.integrations.models import Integration
 from apps.orchestrator.config_generator import BOOTSTRAP_MAX_CHARS, generate_openclaw_config
 from apps.orchestrator.personas import render_workspace_files
 from apps.tenants.models import Tenant
@@ -140,20 +141,16 @@ class MaximalTenantBudgetTest(TestCase):
             tenant.site_editor_enabled = True
             tenant.situational_context_enabled = True
             tenant.email_provenance_enabled = True
-            tenant.sautai_enabled = True
+            tenant.image_plugin_ids = ["nbhd-friends-tools", "nbhd-sautai-tools", "nbhd-settings-tools"]
+            Integration.objects.create(tenant=tenant, provider=Integration.Provider.SAUTAI, sautai_user_id=501)
             tenant.tour_guide_enabled = True
-            tenant.tour_guide_manifest_ok = True
-            tenant.places_search_manifest_ok = True
             tenant.journal_shaping_enabled = True
             fields += [
                 "site_publishing_enabled",
                 "site_editor_enabled",
                 "situational_context_enabled",
                 "email_provenance_enabled",
-                "sautai_enabled",
                 "tour_guide_enabled",
-                "tour_guide_manifest_ok",
-                "places_search_manifest_ok",
                 "journal_shaping_enabled",
             ]
             # EXCLUDED: Neighborhood's absorb-only branch; propose-enabled is longer and mutually exclusive.
