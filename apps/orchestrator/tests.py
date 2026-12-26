@@ -8,6 +8,7 @@ from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
+from apps.integrations.models import Integration
 from apps.tenants.models import Tenant
 from apps.tenants.services import create_tenant
 
@@ -465,8 +466,6 @@ class ConfigGeneratorTest(TestCase):
     # ── Reddit plugin ───────────────────────────────────────────────
 
     def test_reddit_plugin_loaded_when_integration_active(self):
-        from apps.integrations.models import Integration
-
         Integration.objects.create(
             tenant=self.tenant,
             provider="reddit",
@@ -531,15 +530,20 @@ class ConfigGeneratorTest(TestCase):
     # are only caught by asserting BOTH directions of the flag.
 
     def test_sautai_plugin_loaded_when_enabled(self):
-        self.tenant.sautai_enabled = True
+        self.assertTrue(self.tenant.sautai_enabled)
+        # An image that hasn't reported the plugin must never be told to load it.
+        config = generate_openclaw_config(self.tenant)
+        self.assertNotIn("nbhd-sautai-tools", config["plugins"]["allow"])
+
+        self.tenant.image_plugin_ids = ["nbhd-sautai-tools"]
         self.tenant.save()
         config = generate_openclaw_config(self.tenant)
-        self.assertIn("plugins", config)
         self.assertIn("nbhd-sautai-tools", config["plugins"]["allow"])
         self.assertIn("nbhd-sautai-tools", config["plugins"]["entries"])
 
     def test_sautai_plugin_not_loaded_when_disabled(self):
         self.tenant.sautai_enabled = False
+        self.tenant.image_plugin_ids = ["nbhd-sautai-tools"]
         self.tenant.save()
         with override_settings(
             OPENCLAW_GOOGLE_PLUGIN_ID="",
@@ -845,8 +849,6 @@ class ConfigGeneratorTest(TestCase):
     # ── GWS skills ──────────────────────────────────────────────────
 
     def test_gws_skills_loaded_when_google_active(self):
-        from apps.integrations.models import Integration
-
         Integration.objects.create(
             tenant=self.tenant,
             provider="google",
@@ -864,8 +866,6 @@ class ConfigGeneratorTest(TestCase):
         self.assertEqual(errors, [])
 
     def test_gws_env_vars_set_when_google_active(self):
-        from apps.integrations.models import Integration
-
         Integration.objects.create(
             tenant=self.tenant,
             provider="google",
@@ -902,33 +902,34 @@ class ConfigGeneratorTest(TestCase):
 
 
 class SautaiAgentsMdGateTest(TestCase):
-    """The imperative AGENTS.md gate (personas.py) must be flag-gated too —
-    same 2026-07-05 incident class as the plugin-emission tests above,
-    applied to the OTHER half of the wiring (the prompt, not the config)."""
+    """The imperative AGENTS.md gate (personas.py) follows the person's link:
+    someone who hasn't connected sautai and asks what to eat gets an answer, not
+    a sign-up prompt. Same 2026-07-05 incident class as the plugin-emission tests
+    above, applied to the OTHER half of the wiring (the prompt, not the config)."""
 
     def setUp(self):
         self.plain = create_tenant(display_name="Sautai Plain", telegram_chat_id=900301)
-        self.flagged = create_tenant(display_name="Sautai Flagged", telegram_chat_id=900302)
-        self.flagged.sautai_enabled = True
-        self.flagged.save(update_fields=["sautai_enabled"])
+        self.linked = create_tenant(display_name="Sautai Linked", telegram_chat_id=900302)
+        for tenant in (self.plain, self.linked):
+            tenant.image_plugin_ids = ["nbhd-sautai-tools"]
+            tenant.save(update_fields=["image_plugin_ids"])
+        Integration.objects.create(tenant=self.linked, provider=Integration.Provider.SAUTAI, sautai_user_id=7)
 
     def _agents_md(self, tenant):
         from .personas import render_workspace_files
 
         return render_workspace_files("neighbor", tenant=tenant)["NBHD_AGENTS_MD"]
 
-    def test_gate_present_for_flagged_tenant(self):
+    def test_gate_present_for_linked_tenant(self):
         # LEAN gate: names both tools and tells the model to SEARCH the catalog
         # (the tools are toolSearch-discovered, not pre-loaded) and CALL them.
-        md = self._agents_md(self.flagged)
+        md = self._agents_md(self.linked)
         self.assertIn("nbhd_generate_meal_plan", md)
         self.assertIn("nbhd_get_meal_plan", md)
         self.assertIn("search the catalog", md)
         self.assertIn("not pre-loaded", md)
 
-    def test_gate_absent_for_plain_tenant(self):
-        # A tenant without the flag never loads the plugin — the prompt must
-        # not name a tool that isn't there for them to find.
+    def test_gate_absent_until_the_person_connects_sautai(self):
         md = self._agents_md(self.plain)
         self.assertNotIn("nbhd_generate_meal_plan", md)
 
@@ -936,7 +937,7 @@ class SautaiAgentsMdGateTest(TestCase):
         # The anti-confabulation half of the gate matters as much as the call-it
         # instruction. The detailed async-latency messaging now rides the tool
         # RESPONSES (the #1175 pattern), not this always-loaded gate.
-        md = self._agents_md(self.flagged)
+        md = self._agents_md(self.linked)
         self.assertIn("without a successful tool result", md)
 
 

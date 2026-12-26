@@ -88,7 +88,13 @@ class Command(BaseCommand):
                 tenant.datebook_events_consent_at = timezone.now()
                 # The smoke boots the image built from this commit, which ships
                 # every plugin dir; stand in for its container-started report.
-                tenant.image_plugin_ids = ["nbhd-datebook-tools", "nbhd-friends-tools", "nbhd-project-tools"]
+                tenant.image_plugin_ids = [
+                    "nbhd-datebook-tools",
+                    "nbhd-friends-tools",
+                    "nbhd-project-tools",
+                    "nbhd-sautai-tools",
+                    "nbhd-settings-tools",
+                ]
                 tenant.image_plugins_tag = tenant.container_image_tag
                 tenant.save()
 
