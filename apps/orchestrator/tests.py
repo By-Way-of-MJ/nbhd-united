@@ -259,7 +259,7 @@ class ConfigGeneratorTest(TestCase):
         )
         self.assertEqual(datebook_calendar_deny_overlay(), expected)
 
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_enabled = True
         self.tenant.datebook_events_consent_at = timezone.now()
         config = generate_openclaw_config(self.tenant)

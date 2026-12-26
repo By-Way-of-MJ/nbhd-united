@@ -97,23 +97,33 @@ class RuntimeContainerStartedView(APIView):
 
         # Record which plugin dirs this image ships (config_generator only loads
         # image-dependent plugins the image reported). When that flips whether
-        # the project tools load, refresh the config now: the gateway is up, so
-        # the image is proven to carry what it just reported. Never fatal.
+        # the project, neighborhood or calendar tools load, refresh the config
+        # now: the gateway is up, so the image is proven to carry what it just
+        # reported. Never fatal.
         try:
-            from apps.friends.project_flags import project_tools_ready
+            from apps.datebook.readiness import datebook_delivery_ready
+            from apps.friends.project_flags import friends_tools_ready, project_tools_ready
             from apps.orchestrator.image_plugins import record_image_plugins
 
-            ready_before = project_tools_ready(tenant)
+            def image_tools_ready() -> dict[str, bool]:
+                return {
+                    "project": project_tools_ready(tenant),
+                    "friends": friends_tools_ready(tenant),
+                    "datebook": datebook_delivery_ready(tenant),
+                }
+
+            ready_before = image_tools_ready()
             body = request.data if isinstance(request.data, dict) else {}
             record_image_plugins(tenant, body.get("plugins"))
-            if project_tools_ready(tenant) != ready_before:
+            ready_now = image_tools_ready()
+            if ready_now != ready_before:
                 from apps.cron.publish import publish_task
 
                 tenant.bump_pending_config()
                 publish_task("apply_single_tenant_config", str(tenant.id))
                 logger.info(
-                    "RuntimeContainerStartedView: project tools %s for tenant %s after image plugin report",
-                    "ready" if not ready_before else "withdrawn",
+                    "RuntimeContainerStartedView: image tools now %s for tenant %s after image plugin report",
+                    ",".join(name for name, ready in ready_now.items() if ready) or "none",
                     tenant_id,
                 )
         except Exception:

@@ -95,7 +95,7 @@ class DatebookPluginEmissionTests(TestCase):
 
     def _set_readiness(self, *, manifest_ok: bool, enabled: bool, events: bool, reminders: bool) -> None:
         now = timezone.now()
-        self.tenant.datebook_manifest_ok = manifest_ok
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"] if manifest_ok else []
         self.tenant.datebook_enabled = enabled
         self.tenant.datebook_events_consent_at = now if events else None
         self.tenant.datebook_reminders_consent_at = now if reminders else None

@@ -29,6 +29,7 @@ def _tenant(username, *, friends_enabled=True, propose_enabled=False) -> Tenant:
         status="active",
         friends_enabled=friends_enabled,
         friends_agent_propose_enabled=propose_enabled,
+        image_plugin_ids=["nbhd-friends-tools"],
     )
 
 

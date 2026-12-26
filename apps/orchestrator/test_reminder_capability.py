@@ -123,12 +123,14 @@ class MaximalTenantBudgetTest(TestCase):
         tenant.finance_enabled = True
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.experimental_typed_crons = True
         fields = [
             "finance_enabled",
             "friends_enabled",
             "friends_agent_propose_enabled",
+            "image_plugin_ids",
             "document_ingestion_enabled",
             "experimental_typed_crons",
         ]
