@@ -194,3 +194,15 @@ class ProjectOnlyEnvelopeTest(TestCase):
         _message(self.project_thread, self.sender, "project-only-1", "PROJECT_WAITING_TEXT")
         after = envelope.render_neighborhood(self.reader)
         self.assertEqual(before, after)
+        self.assertEqual(after, "Neighbors: @sender")
+
+    def test_envelope_counts_the_direct_message_but_not_the_project_message(self):
+        direct_thread = services.open_thread(self.sender, str(self.edge.id))
+        _message(direct_thread, self.sender, "direct-waiting-1", "DIRECT_WAITING_TEXT")
+        _message(self.project_thread, self.sender, "project-waiting-1", "PROJECT_WAITING_TEXT")
+        self.assertEqual(
+            envelope.render_neighborhood(self.reader),
+            "Neighbors: @sender\n"
+            "New neighborhood messages (call nbhd_neighborhood_context to read them):\n"
+            "- 1 new from @sender",
+        )
