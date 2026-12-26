@@ -14,7 +14,7 @@ from unittest.mock import patch
 import httpx
 from django.test import TestCase, override_settings
 
-from apps.evals.journey.chat_drive import ObservedTurn, drive_chat_turn
+from apps.evals.journey.chat_drive import DEFAULT_DEADLINE_SECONDS, ObservedTurn, drive_chat_turn
 from apps.evals.journey.targets import JourneyConfigError
 from apps.evals.models import EvalRun
 from apps.evals.runner import _assert_details_safe
@@ -22,6 +22,7 @@ from apps.evals.suites.journey_chat import (
     CASE_BUDGET_CAPPED,
     CASE_GLOBAL_CAP,
     CASE_ROUNDTRIP,
+    COLD_SLO_MS,
     SLO_MS,
     ChatOutcome,
     classify_roundtrip,
@@ -86,7 +87,7 @@ class _FakeClock:
 
 _CREATED = "2026-07-11T00:00:00+00:00"
 _REPLIED_5S = "2026-07-11T00:00:05+00:00"  # 5000ms round trip
-_REPLIED_60S = "2026-07-11T00:01:00+00:00"  # 60000ms — over the 45s SLO
+_REPLIED_60S = "2026-07-11T00:01:00+00:00"  # 60000ms — over the 45s warm SLO
 
 
 def _body(status, *, source="tenant", error="", created=_CREATED, replied=None, waking=None, phase=""):
@@ -142,6 +143,24 @@ class ClassifyRoundtripTest(TestCase):
     def test_ready_tenant_over_slo_is_slo_breach(self):
         o = _observed(status="ready", source="tenant", error="", round_trip_ms=SLO_MS + 1)
         self.assertEqual(classify_roundtrip(o), ChatOutcome.SLO_BREACH)
+
+    def test_woken_turn_is_judged_against_the_cold_slo(self):
+        # The daily run always finds the tenant hibernated; 60s is a normal wake.
+        o = _observed(status="ready", source="tenant", round_trip_ms=60_000, waking_at_seen=True)
+        self.assertEqual(classify_roundtrip(o), ChatOutcome.PASS)
+
+    def test_slow_turn_without_a_wake_gets_no_cold_allowance(self):
+        o = _observed(status="ready", source="tenant", round_trip_ms=60_000, waking_at_seen=False)
+        self.assertEqual(classify_roundtrip(o), ChatOutcome.SLO_BREACH)
+
+    def test_woken_turn_delayed_by_a_failed_delivery_is_slo_breach(self):
+        # 129s was the fastest of the 25 runs in the slow group (2026-10 to 2026-12).
+        o = _observed(status="ready", source="tenant", round_trip_ms=129_000, waking_at_seen=True)
+        self.assertEqual(classify_roundtrip(o), ChatOutcome.SLO_BREACH)
+
+    def test_poll_deadline_leaves_room_to_time_a_cold_slo_breach(self):
+        # A deadline at or below the cold SLO would report every slow wake as silence.
+        self.assertGreater(DEFAULT_DEADLINE_SECONDS * 1000, COLD_SLO_MS)
 
     def test_never_terminal_is_timeout(self):
         o = _observed(terminal=False, timed_out=True, status="pending")
@@ -360,6 +379,17 @@ class RunChatRoundtripSuiteTest(TestCase):
         self.assertFalse(r.passed)
         self.assertEqual(int(r.score), SLO_MS + 5000)
         self.assertEqual(int(r.threshold), SLO_MS)
+
+    def test_cold_run_records_the_cold_threshold(self):
+        for round_trip_ms, status in ((60_000, EvalRun.Status.PASS), (COLD_SLO_MS + 1, EvalRun.Status.FAIL)):
+            with self.subTest(round_trip_ms=round_trip_ms):
+                run = self._run_with(
+                    _observed(status="ready", source="tenant", round_trip_ms=round_trip_ms, waking_at_seen=True)
+                )
+                self.assertEqual(run.status, status)
+                r = run.results.get()
+                self.assertEqual(int(r.threshold), COLD_SLO_MS)
+                self.assertEqual(r.details["slo_ms"], COLD_SLO_MS)
 
     def test_details_are_metadata_only(self):
         run = self._run_with(_observed(status="ready", source="tenant", error="", round_trip_ms=5000, polls=2))

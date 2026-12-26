@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 
 from django.utils import timezone
 
+from apps.common.db_batch import ReadPlan, planned, side_by_side
 from apps.router.reply_text import clamp_reply_text
 
 if TYPE_CHECKING:
@@ -278,8 +279,9 @@ def digest_thread_attribution_enabled(tenant: object | None) -> bool:
     return tenant is not None and getattr(tenant, "digest_thread_attribution_enabled", False) is True
 
 
-def _collect_turns(tenant, *, since):
-    """Unified, time-ordered turns from both sources within the window.
+@planned
+def _collect_turns(tenant, *, since) -> ReadPlan:
+    """``(turns, tz)``: unified, time-ordered turns from both sources within the window.
 
     Each item: ``{"dt": datetime, "date": local date, "user": str, "reply": str,
     "other_chat_title": str}``.
@@ -292,18 +294,9 @@ def _collect_turns(tenant, *, since):
     tz = tenant_tz(tenant)
     turns: list[dict] = []
 
-    for t in ConversationTurn.objects.filter(tenant=tenant, created_at__gte=since).only(
+    captured = ConversationTurn.objects.filter(tenant=tenant, created_at__gte=since).only(
         "created_at", "local_date", "user_text", "reply_text"
-    ):
-        turns.append(
-            {
-                "dt": t.created_at,
-                "date": t.local_date,
-                "user": t.user_text,
-                "reply": t.reply_text,
-                "other_chat_title": "",
-            }
-        )
+    )
 
     # user_text_enc MUST be in .only() (plan risk #7): decrypting a deferred
     # field would trigger a per-row reload. build_since_page needs no such change
@@ -323,6 +316,18 @@ def _collect_turns(tenant, *, since):
         )
     else:
         app_msgs_qs = app_msgs_qs.only("created_at", "user_text", "user_text_enc", "reply_text")
+    yield [captured, app_msgs_qs]
+
+    for t in captured:
+        turns.append(
+            {
+                "dt": t.created_at,
+                "date": t.local_date,
+                "user": t.user_text,
+                "reply": t.reply_text,
+                "other_chat_title": "",
+            }
+        )
     app_msgs = list(app_msgs_qs)
     # System-facing builder (feeds the USER.md digest AND the on-device
     # ChatContextView): decrypt user_text as SYSTEM — SILENT — even when an
@@ -386,7 +391,8 @@ def _collect_turns(tenant, *, since):
     return turns, tz
 
 
-def _recent_proactive_lines(tenant, tz) -> list[str]:
+@planned
+def _recent_proactive_lines(tenant, tz) -> ReadPlan:
     """Render the last few proactive sends into a compact dedup block (D2).
 
     Cron sessions and the heartbeat run as SEPARATE isolated OpenClaw sessions,
@@ -409,13 +415,14 @@ def _recent_proactive_lines(tenant, tz) -> list[str]:
     from apps.router.proactive_context import DEFAULT_LIMIT, DEFAULT_WINDOW_HOURS
 
     since = timezone.now() - timedelta(hours=DEFAULT_WINDOW_HOURS)
-    rows = list(
+    rows = (
         ProactiveOutbound.objects.filter(tenant=tenant, created_at__gte=since)
         .exclude(channel=ProactiveOutbound.Channel.EVAL)
         .exclude(job_name="a2ui_demo")
         .only("created_at", "message_text", "job_name")
         .order_by("-created_at")[:DEFAULT_LIMIT]
     )
+    yield [rows]
     if not rows:
         return []
 
@@ -435,7 +442,19 @@ def _recent_proactive_lines(tenant, tz) -> list[str]:
     return lines
 
 
-def build_conversation_digest(tenant, *, include_proactive_sends: bool = True) -> str:
+def _proactive_lines_or_none(tenant) -> ReadPlan:
+    """:func:`_recent_proactive_lines`, or ``[]`` if it fails: the turns still matter."""
+    from apps.common.tenant_tz import tenant_tz
+
+    try:
+        return (yield from _recent_proactive_lines.plan(tenant, tenant_tz(tenant)))
+    except Exception:
+        logger.exception("conversation_capture: proactive digest block failed (non-fatal)")
+        return []
+
+
+@planned
+def build_conversation_digest(tenant, *, include_proactive_sends: bool = True) -> ReadPlan:
     """Render the body of the USER.md "Conversation so far" section.
 
     Returns ``""`` when the window holds neither a captured turn NOR a recent
@@ -477,18 +496,16 @@ def build_conversation_digest(tenant, *, include_proactive_sends: bool = True) -
     today = tenant_today(tenant)
     since = timezone.now() - timedelta(days=_PREV_DAYS + 1)
 
+    plans = [_collect_turns.plan(tenant, since=since)]
+    if include_proactive_sends:
+        plans.append(_proactive_lines_or_none(tenant))
     try:
-        turns, tz = _collect_turns(tenant, since=since)
+        (turns, tz), *proactive = yield from side_by_side(*plans)
     except Exception:
         logger.exception("conversation_capture: digest collection failed (non-fatal)")
         return ""
 
-    proactive_lines: list[str] = []
-    if include_proactive_sends:
-        try:
-            proactive_lines = _recent_proactive_lines(tenant, tz)
-        except Exception:
-            logger.exception("conversation_capture: proactive digest block failed (non-fatal)")
+    proactive_lines: list[str] = proactive[0] if proactive else []
 
     # Crons fire precisely when the user was quiet, so a proactive-only digest
     # (no captured turns) is still worth rendering — it is the sibling-cron dedup

@@ -91,6 +91,11 @@ urlpatterns = [
         cron_views.smoke_external_deps,
         name="deploy-smoke-external-deps",
     ),
+    path(
+        "api/internal/deploy/zdr-routes/",
+        cron_views.check_zdr_routes,
+        name="deploy-check-zdr-routes",
+    ),
     path("api/cron/", include("apps.cron.urls")),
     path("api/v1/cron/", include("apps.cron.urls")),
     path("stripe/", include("djstripe.urls", namespace="djstripe")),

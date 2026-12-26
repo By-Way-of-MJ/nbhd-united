@@ -29,6 +29,9 @@ This module composes a SEPARATE ``spoken`` string that is safe to speak:
 from __future__ import annotations
 
 import logging
+from datetime import date, timedelta
+
+from apps.common.db_batch import ReadPlan, RowCount, first_row, run_together
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +77,108 @@ def _fit(sentences: list[str], *, max_chars: int) -> str:
     return " ".join(out)
 
 
+def _plate_plan(tenant, today) -> ReadPlan:
+    """Tasks + goals — the load-bearing "what's on my plate" line.
+
+    Combined into one "You have ..." sentence (matches the natural spoken
+    shape "You have 13 open tasks and 2 active goals").
+    """
+    from apps.journal.models import Goal, Task
+
+    open_tasks = Task.objects.filter(tenant=tenant, status=Task.Status.OPEN)
+    counts = [
+        RowCount(open_tasks),
+        RowCount(Task.objects.filter(tenant=tenant, status=Task.Status.IN_PROGRESS)),
+        RowCount(open_tasks.filter(due_date__isnull=False, due_date__lte=today + timedelta(days=7))),
+        RowCount(Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE)),
+    ]
+    yield counts
+    open_count, in_progress_count, due_soon, active_goals = map(int, counts)
+
+    parts: list[str] = []
+    if open_count:
+        parts.append(_plural(open_count, "open task"))
+    if in_progress_count:
+        parts.append(f"{in_progress_count} in progress")
+    if active_goals:
+        parts.append(_plural(active_goals, "active goal"))
+    sentences = [f"You have {_join_clause(parts)}."] if parts else []
+    if due_soon:
+        verb = "is" if due_soon == 1 else "are"
+        sentences.append(f"{due_soon} {verb} due this week.")
+    return sentences
+
+
+def _fuel_plan(tenant, today) -> ReadPlan:
+    """Planned sessions coming up."""
+    from apps.fuel.models import Workout, WorkoutStatus
+
+    planned = RowCount(
+        Workout.objects.filter(
+            tenant=tenant,
+            status=WorkoutStatus.PLANNED,
+            date__gte=today,
+            date__lte=today + timedelta(days=7),
+        )
+    )
+    yield [planned]
+    return [f"{_plural(int(planned), 'workout')} planned this week."] if int(planned) else []
+
+
+def _core_plan(tenant, today) -> ReadPlan:
+    """Mindfulness sessions this week."""
+    from django.db.models.functions import TruncDate
+
+    from apps.common.tenant_tz import tenant_tz
+    from apps.core.models import MeditationSession, MeditationStatus
+
+    sessions = RowCount(
+        MeditationSession.objects.annotate(completion_date=TruncDate("completed_at", tzinfo=tenant_tz(tenant))).filter(
+            tenant=tenant,
+            status=MeditationStatus.DONE,
+            completion_date__gte=today - timedelta(days=6),
+            completion_date__lte=today,
+        )
+    )
+    yield [sessions]
+    return [f"{_plural(int(sessions), 'meditation')} this week."] if int(sessions) else []
+
+
+def _finance_plan(tenant, today) -> ReadPlan:
+    """Payoff plan active (no dollar amounts spoken)."""
+    from apps.finance.models import PayoffPlan
+
+    plans = first_row(PayoffPlan.objects.filter(tenant=tenant, is_active=True))
+    yield [plans]
+    return ["Your payoff plan is active."] if plans else []
+
+
+def _north_star_plan(tenant, today) -> ReadPlan:
+    """A confirmed purpose is set (statement not spoken)."""
+    from apps.journal.models import Purpose
+
+    purposes = first_row(
+        Purpose.objects.filter(tenant=tenant, status__in=[Purpose.Status.CONFIRMED, Purpose.Status.EVOLVING])
+    )
+    yield [purposes]
+    return ["Your North Star is set."] if purposes else []
+
+
+# (name in the logs, the tenant flag that turns it on, its plan), in spoken order.
+_PILLARS = (
+    ("tasks/goals", None, _plate_plan),
+    ("fuel", "fuel_enabled", _fuel_plan),
+    ("core", "core_enabled", _core_plan),
+    ("finance", "finance_active", _finance_plan),
+    ("north-star", None, _north_star_plan),
+)
+
+
 def compose_spoken_status(tenant) -> str:
     """Return a 1-3 sentence, speech-safe summary of the tenant's state.
 
-    Pure w.r.t. the DB (reads only) and never calls a model. Each pillar is
-    isolated in its own guard so one failing query degrades to omitting that
-    pillar rather than blanking the whole utterance — mirroring the
+    Pure w.r.t. the DB (reads only) and never calls a model. One failing pillar
+    is left out rather than blanking the whole utterance — mirroring the
     per-section resilience in ``render_context_digest``.
     """
     from apps.common.tenant_tz import tenant_today
@@ -87,114 +186,16 @@ def compose_spoken_status(tenant) -> str:
     try:
         today = tenant_today(tenant)
     except Exception:
-        from datetime import date
-
         today = date.today()
 
+    pillars = [(name, plan) for name, flag, plan in _PILLARS if flag is None or getattr(tenant, flag, False)]
+    results = run_together(*(plan(tenant, today) for _name, plan in pillars), return_exceptions=True)
     sentences: list[str] = []
-
-    # ── Tasks + goals — the load-bearing "what's on my plate" line ──────────
-    # Combined into one "You have ..." sentence (matches the natural spoken
-    # shape "You have 13 open tasks and 2 active goals").
-    try:
-        from datetime import timedelta
-
-        from apps.journal.models import Goal, Task
-
-        open_count = Task.objects.filter(tenant=tenant, status=Task.Status.OPEN).count()
-        in_progress_count = Task.objects.filter(tenant=tenant, status=Task.Status.IN_PROGRESS).count()
-        due_soon = (
-            Task.objects.filter(
-                tenant=tenant,
-                status=Task.Status.OPEN,
-                due_date__isnull=False,
-                due_date__lte=today + timedelta(days=7),
-            ).count()
-            if open_count
-            else 0
-        )
-        active_goals = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).count()
-
-        parts: list[str] = []
-        if open_count:
-            parts.append(_plural(open_count, "open task"))
-        if in_progress_count:
-            parts.append(f"{in_progress_count} in progress")
-        if active_goals:
-            parts.append(_plural(active_goals, "active goal"))
-        if parts:
-            sentences.append(f"You have {_join_clause(parts)}.")
-        if due_soon:
-            verb = "is" if due_soon == 1 else "are"
-            sentences.append(f"{due_soon} {verb} due this week.")
-    except Exception:
-        logger.warning("siri spoken: tasks/goals section failed", exc_info=True)
-
-    # ── Fuel — planned sessions coming up ──────────────────────────────────
-    if getattr(tenant, "fuel_enabled", False):
-        try:
-            from datetime import timedelta
-
-            from apps.fuel.models import Workout, WorkoutStatus
-
-            planned = Workout.objects.filter(
-                tenant=tenant,
-                status=WorkoutStatus.PLANNED,
-                date__gte=today,
-                date__lte=today + timedelta(days=7),
-            ).count()
-            if planned:
-                sentences.append(f"{_plural(planned, 'workout')} planned this week.")
-        except Exception:
-            logger.warning("siri spoken: fuel section failed", exc_info=True)
-
-    # ── Core — mindfulness sessions this week ──────────────────────────────
-    if getattr(tenant, "core_enabled", False):
-        try:
-            from datetime import timedelta
-
-            from django.db.models.functions import TruncDate
-
-            from apps.common.tenant_tz import tenant_tz
-            from apps.core.models import MeditationSession, MeditationStatus
-
-            count_7d = (
-                MeditationSession.objects.annotate(completion_date=TruncDate("completed_at", tzinfo=tenant_tz(tenant)))
-                .filter(
-                    tenant=tenant,
-                    status=MeditationStatus.DONE,
-                    completion_date__gte=today - timedelta(days=6),
-                    completion_date__lte=today,
-                )
-                .count()
-            )
-            if count_7d:
-                sentences.append(f"{_plural(count_7d, 'meditation')} this week.")
-        except Exception:
-            logger.warning("siri spoken: core section failed", exc_info=True)
-
-    # ── Finance — payoff plan active (no dollar amounts spoken) ────────────
-    if getattr(tenant, "finance_active", False):
-        try:
-            from apps.finance.models import PayoffPlan
-
-            if PayoffPlan.objects.filter(tenant=tenant, is_active=True).exists():
-                sentences.append("Your payoff plan is active.")
-        except Exception:
-            logger.warning("siri spoken: finance section failed", exc_info=True)
-
-    # ── North Star — a confirmed purpose is set (statement not spoken) ─────
-    try:
-        from apps.journal.models import Purpose
-
-        has_north_star = Purpose.objects.filter(
-            tenant=tenant,
-            status__in=[Purpose.Status.CONFIRMED, Purpose.Status.EVOLVING],
-        ).exists()
-        if has_north_star:
-            sentences.append("Your North Star is set.")
-    except Exception:
-        logger.warning("siri spoken: north-star section failed", exc_info=True)
+    for (name, _plan), result in zip(pillars, results):
+        if isinstance(result, Exception):
+            logger.warning("siri spoken: %s section failed", name, exc_info=result)
+        else:
+            sentences.extend(result)
 
     if not sentences:
         return _ALL_CLEAR

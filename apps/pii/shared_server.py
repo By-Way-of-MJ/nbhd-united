@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ import stat
 import struct
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from errno import ECONNREFUSED, ENOENT
@@ -29,12 +30,21 @@ from apps.pii.shared_client import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
     MAX_SPANS,
+    PREPARE_MAX_CHARS,
+    PREPARE_MAX_TEXTS,
     PROTOCOL_VERSION,
     _length_bucket,
 )
 
 logger = logging.getLogger(__name__)
 DEFAULT_QUEUE_MAX = 64
+DEFAULT_CACHE_MAX = 4096
+DEFAULT_BATCH_MAX = 15
+# Count times longest text, in bytes. Reading together pays off for short texts;
+# this keeps one run to about a second, since a chat message may be waiting.
+_BATCH_MAX_BYTES = 640
+_MAX_CACHED_SPANS = 64
+_MAX_SCOPE_CHARS = 64
 _READ_TIMEOUT_S = 5.0
 
 
@@ -53,6 +63,9 @@ class _Job:
     received_at: float
     queue_depth: int
     background: bool = False
+    scope: str | None = None
+    texts: list[str] | None = None
+    prepared: int = 0
     done: threading.Event = field(default_factory=threading.Event)
     response: dict[str, Any] | None = None
     cancelled: bool = False
@@ -73,6 +86,73 @@ class _PriorityJobs(queue.Queue):
 
     def _get(self):
         return (self.queue[0] or self.queue[1]).popleft()
+
+
+class _AnswerCache:
+    """Remember complete detector answers, keyed by a fingerprint of the text.
+
+    The model is deterministic, so the same text always gets the same spans and
+    a remembered answer is exactly what a fresh run would return. Answers read in
+    a batch are only stored when rounding could not have changed a label (see
+    ``MIN_BATCH_LABEL_MARGIN``). Callers still apply thresholds, name lists and
+    policy to it on every use.
+
+    No text is kept: the key is a BLAKE2b digest keyed with a random secret that
+    lives only in this process, and the value is labels, scores and offsets. The
+    tenant scope is part of the digest, so one tenant's response time can never
+    reveal that another tenant wrote the same words.
+    """
+
+    def __init__(self, max_entries: int):
+        self._max_entries = max_entries
+        self._secret = os.urandom(32)
+        self._entries: OrderedDict[bytes, tuple[tuple[str, float, int, int], ...]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def _key(self, scope: str, text: str) -> bytes:
+        scope_digest = hashlib.blake2b(scope.encode("utf-8", "surrogatepass"), key=self._secret).digest()
+        return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), key=scope_digest, digest_size=32).digest()
+
+    def get(self, scope: str | None, text: str) -> list[dict[str, Any]] | None:
+        if not scope or not self._max_entries:
+            return None
+        key = self._key(scope, text)
+        with self._lock:
+            spans = self._entries.get(key)
+            if spans is None:
+                return None
+            self._entries.move_to_end(key)
+        return [
+            {"entity_group": group, "score": score, "start": start, "end": end} for group, score, start, end in spans
+        ]
+
+    @property
+    def enabled(self) -> bool:
+        return self._max_entries > 0
+
+    def put(self, scope: str | None, text: str, spans: list[dict[str, Any]]) -> None:
+        if not scope or not self._max_entries or len(spans) > _MAX_CACHED_SPANS:
+            return
+        key = self._key(scope, text)
+        value = tuple((span["entity_group"], span["score"], span["start"], span["end"]) for span in spans)
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+
+
+def _env_limit(name: str, default: int) -> int:
+    """A limit where ``0`` is allowed, and turns the feature off without a code change."""
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _utf8_length(text: str) -> int:
+    """Closer to the model's own token count than characters are, in any script."""
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 def _env_int(name: str, default: int) -> int:
@@ -184,12 +264,17 @@ class SharedDetectorServer:
         socket_path: str | None = None,
         engine: str | None = None,
         queue_max: int | None = None,
+        cache_max: int | None = None,
         pipeline_loader: Callable[[str], Callable[[str], list[dict[str, Any]]]] | None = None,
         configure_runtime: bool = True,
     ):
         self.socket_path = socket_path or os.environ.get("PII_SHARED_SOCKET", DEFAULT_SOCKET_PATH)
         self.engine = resolve_detector_engine(engine or os.environ.get("PII_DETECTOR_ENGINE", DEFAULT_DETECTOR_ENGINE))
         self.queue_max = queue_max or _env_int("PII_SHARED_QUEUE_MAX", DEFAULT_QUEUE_MAX)
+        self._answers = _AnswerCache(
+            _env_limit("PII_SHARED_CACHE_MAX", DEFAULT_CACHE_MAX) if cache_max is None else cache_max
+        )
+        self._batch_max = _env_limit("PII_SHARED_BATCH_MAX", DEFAULT_BATCH_MAX)
         self.pipeline_loader = pipeline_loader or _local_pipeline_loader
         self.configure_runtime = configure_runtime
         self.ready = threading.Event()
@@ -362,9 +447,34 @@ class SharedDetectorServer:
                     queue_depth=job.queue_depth,
                 )
                 continue
+            if job.texts is not None:
+                self._prepare(job, queue_ms)
+                continue
+            # A concurrent save may have had the same text answered while this
+            # job waited in the queue.
+            remembered = self._answers.get(job.scope, job.text)
+            if remembered is not None:
+                job.response = {"v": PROTOCOL_VERSION, "engine": self.engine, "spans": remembered}
+                job.done.set()
+                self._log_event(
+                    outcome="cached",
+                    text_length=len(job.text),
+                    queue_ms=queue_ms,
+                    total_ms=(time.monotonic() - job.received_at) * 1000,
+                    span_count=len(remembered),
+                    queue_depth=job.queue_depth,
+                )
+                continue
             outcome = "ok"
             span_count = 0
             exception_name = None
+            cut_short = False
+
+            def window_deadline(completed: int, total: int) -> None:
+                nonlocal cut_short
+                cut_short = True
+                self._log_window_deadline(completed, total)
+
             try:
                 assert self._pipeline is not None
                 if isinstance(self._pipeline, _LiquidPiiPipeline):
@@ -375,7 +485,7 @@ class SharedDetectorServer:
                             # per-window merge/reply reserve. Keep the handler's
                             # hard TTL for an already-running baseline inference.
                             deadline=job.deadline - REPLY_MARGIN_S,
-                            on_window_deadline=self._log_window_deadline,
+                            on_window_deadline=window_deadline,
                         )
                     )
                 else:
@@ -386,6 +496,10 @@ class SharedDetectorServer:
                 response = {"v": PROTOCOL_VERSION, "engine": self.engine, "spans": spans}
                 if len(_encode_response(response)) - 4 > MAX_RESPONSE_BYTES:
                     response = {"v": PROTOCOL_VERSION, "error": "too_large"}
+                elif not cut_short:
+                    # Long text that ran out of time has unchecked windows, so
+                    # its answer is never remembered.
+                    self._answers.put(job.scope, job.text, spans)
                 job.response = response
                 span_count = len(spans)
             except Exception as exc:
@@ -408,6 +522,64 @@ class SharedDetectorServer:
                     exception_name=exception_name,
                 )
                 job.done.set()
+
+    def _run_size(self, texts: list[str]) -> int:
+        """How many of these texts (shortest first) to read in the next run; 0 for none."""
+        if not self._answers.enabled or not isinstance(self._pipeline, _LiquidPiiPipeline):
+            return 0
+        size = 0
+        for text in texts[: self._batch_max]:
+            if (size + 1) * _utf8_length(text) > _BATCH_MAX_BYTES:
+                break
+            size += 1
+        return size if size > 1 else 0
+
+    def _prepare(self, job: _Job, queue_ms: float) -> None:
+        """Read some of a save's short texts in one model run and remember the answers.
+
+        Best effort: a text left out for any reason is simply checked on its own
+        when its request arrives. Only one run happens per turn, and the rest goes
+        to the back of the queue, so a big save cannot hold up a waiting chat
+        message for longer than one run.
+        """
+        started = time.monotonic()
+        assert job.texts is not None
+        # A save may have had some of these answered while this job waited.
+        texts = [text for text in job.texts if self._answers.get(job.scope, text) is None]
+        size = self._run_size(texts)
+        batch, rest = texts[:size], texts[size:]
+        prepared = 0
+        exception_name = None
+        try:
+            answers = self._pipeline.predict_batch(batch) if batch else []
+            for text, raw_spans in zip(batch, answers, strict=True):
+                if raw_spans is not None and len(raw_spans) <= MAX_SPANS:
+                    self._answers.put(job.scope, text, [self._normalize_span(span, len(text)) for span in raw_spans])
+                    prepared += 1
+        except Exception as exc:
+            exception_name = type(exc).__name__
+        logger.log(
+            logging.ERROR if exception_name else logging.INFO,
+            "pii_detector_server engine=%s outcome=%s queue_ms=%.3f inference_ms=%.3f texts=%d prepared=%d%s",
+            self.engine,
+            "prepare_failed" if exception_name else "prepared",
+            queue_ms,
+            (time.monotonic() - started) * 1000,
+            len(batch),
+            prepared,
+            f" exception={exception_name}" if exception_name else "",
+        )
+        job.prepared += prepared
+        if self._run_size(rest) and not exception_name:
+            job.texts = rest
+            job.queued_at = time.monotonic()
+            try:
+                self._jobs.put_nowait(job)
+                return
+            except queue.Full:
+                pass
+        job.response = {"v": PROTOCOL_VERSION, "engine": self.engine, "prepared": job.prepared}
+        job.done.set()
 
     @staticmethod
     def _log_window_deadline(completed: int, total: int) -> None:
@@ -503,15 +675,36 @@ class SharedDetectorServer:
                     total_ms=(time.monotonic() - received_at) * 1000,
                 )
                 return
+            scope = request.get("scope")
+            texts = request.get("texts")
+            text = request.get("text", "")
+            remembered = self._answers.get(scope, text) if texts is None else None
+            if remembered is not None:
+                self._send(connection, {"v": PROTOCOL_VERSION, "engine": self.engine, "spans": remembered})
+                self._log_event(
+                    outcome="cached",
+                    text_length=text_length,
+                    total_ms=(time.monotonic() - received_at) * 1000,
+                    span_count=len(remembered),
+                )
+                return
+            if texts is not None:
+                # Shortest first, so texts read together need little padding.
+                texts = sorted((text for text in texts if self._answers.get(scope, text) is None), key=_utf8_length)
+                if not self._run_size(texts):
+                    self._send(connection, {"v": PROTOCOL_VERSION, "engine": self.engine, "prepared": 0})
+                    return
             queued_at = time.monotonic()
             job = _Job(
                 connection=connection,
-                text=request["text"],
+                text=text,
+                texts=texts,
                 deadline=deadline,
                 queued_at=queued_at,
                 received_at=received_at,
                 queue_depth=self._jobs.qsize(),
                 background=request.get("priority", "foreground") == "background",
+                scope=scope,
             )
             try:
                 self._jobs.put_nowait(job)
@@ -545,13 +738,27 @@ class SharedDetectorServer:
     def _validate_request(self, request: dict[str, Any]) -> str | None:
         if type(request.get("v")) is not int or request["v"] != PROTOCOL_VERSION:
             return "bad_request"
-        if set(request) not in ({"v", "engine", "text", "ttl_ms"}, {"v", "engine", "text", "ttl_ms", "priority"}):
+        preparing = "texts" in request
+        if preparing:
+            if set(request) - {"priority"} != {"v", "engine", "texts", "ttl_ms", "scope"}:
+                return "bad_request"
+        elif set(request) - {"priority", "scope"} != {"v", "engine", "text", "ttl_ms"}:
+            return "bad_request"
+        if "scope" in request and not (
+            isinstance(request["scope"], str) and 0 < len(request["scope"]) <= _MAX_SCOPE_CHARS
+        ):
             return "bad_request"
         if request.get("priority", "foreground") not in ("foreground", "background"):
             return "bad_request"
         if request["engine"] != self.engine:
             return "engine_mismatch"
-        if not isinstance(request["text"], str):
+        if preparing:
+            texts = request["texts"]
+            if not isinstance(texts, list) or not 0 < len(texts) <= PREPARE_MAX_TEXTS:
+                return "bad_request"
+            if not all(isinstance(text, str) and len(text) <= PREPARE_MAX_CHARS for text in texts):
+                return "bad_request"
+        elif not isinstance(request["text"], str):
             return "bad_request"
         ttl_ms = request["ttl_ms"]
         if type(ttl_ms) is not int or not 0 < ttl_ms <= 600_000:
