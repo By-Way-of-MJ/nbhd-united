@@ -28,6 +28,13 @@ Two green-theater traps this closes (docs/evals-wave-b-plan.md):
     if it is engaged. A personal cap stays soft (own case id, no page); a global
     cap is the exact outage a canary must catch.
 
+Two SLOs, chosen by whether the turn woke the container. Until 2026-10-02 this
+probe ran every 30 minutes, which kept its tenant awake, so one 45s SLO fitted.
+Daily runs always find it hibernated, and the wake alone costs more than 45s: the
+probe then failed on every run, and a real slowdown looked the same as a normal
+day. ``waking_at`` tells the two apart. A turn that never reported a wake is still
+held to the warm SLO, so a slow reply cannot borrow the cold allowance.
+
 INVARIANT #1: this suite records status codes, an error CODE (``budget_exhausted``
 is a 64-char machine reason, never content), round-trip ms, and poll counts —
 never the reply text or any user data.
@@ -66,6 +73,13 @@ CASE_GLOBAL_CAP = "chat_roundtrip_global_cap"
 
 SLO_SECONDS = DEFAULT_SLO_SECONDS
 SLO_MS = int(SLO_SECONDS * 1000)
+# SLO for a turn that woke the hibernated container. In the first 85 daily runs
+# (2026-10-03 to 2026-12-26), 60 replies took 53-103s and the other 25 took
+# 129-160s, with nothing in between. In the slow run traced in the QStash logs, two
+# failed deliveries left the message waiting for a late retry, while a 72s run had
+# only one. 120s passes the first group and fails the second.
+COLD_SLO_SECONDS = 120
+COLD_SLO_MS = int(COLD_SLO_SECONDS * 1000)
 
 # A minimal, benign prompt. Its content is irrelevant — only the turn's terminal
 # metadata is observed — and it is cheap to keep the synthetic tenant's spend low.
@@ -75,7 +89,7 @@ PROBE_TEXT = "eval ping — please reply with a short acknowledgement."
 class ChatOutcome:
     """Classification of one observed round trip. Distinct, greppable statuses."""
 
-    PASS = "pass"  # ready + tenant + within SLO — the only clean green
+    PASS = "pass"  # ready + tenant + within its warm/cold SLO — the only clean green
     SLO_BREACH = "slo_breach"  # replied correctly but too slow
     WRONG_SOURCE = "wrong_source"  # ready but source != tenant (fabricated/on-device)
     BUDGET_EXHAUSTED = "budget_exhausted"  # SOFT — the tenant's own PERSONAL cap tripped
@@ -106,7 +120,12 @@ def _global_budget_capped() -> bool:
     return bool(gb.is_capped or (gb.remaining is not None and gb.remaining <= 0))
 
 
-def classify_roundtrip(observed: ObservedTurn, *, slo_ms: int = SLO_MS) -> str:
+def slo_ms_for(observed: ObservedTurn) -> int:
+    """The SLO this turn is judged against: cold only if it reported a wake."""
+    return COLD_SLO_MS if observed.waking_at_seen else SLO_MS
+
+
+def classify_roundtrip(observed: ObservedTurn) -> str:
     """Pure classification of an observed turn into a ``ChatOutcome``.
 
     This is the whole point of the probe, isolated for direct testing. The pass
@@ -139,7 +158,7 @@ def classify_roundtrip(observed: ObservedTurn, *, slo_ms: int = SLO_MS) -> str:
         if observed.round_trip_ms is None:
             # Ready but no created_at/replied_at to time it — malformed. Not a pass.
             return ChatOutcome.PIPELINE_ERROR
-        if observed.round_trip_ms > slo_ms:
+        if observed.round_trip_ms > slo_ms_for(observed):
             return ChatOutcome.SLO_BREACH
         return ChatOutcome.PASS
     # Any other terminal status is unexpected.
@@ -154,7 +173,7 @@ def _details(outcome: str, observed: ObservedTurn) -> dict:
         "source": observed.source,
         "error": observed.error,  # a bounded machine code (<=64 chars), never content
         "round_trip_ms": observed.round_trip_ms,
-        "slo_ms": SLO_MS,
+        "slo_ms": slo_ms_for(observed),  # the warm or cold SLO that was applied
         "polls": observed.polls,
         "elapsed_ms": observed.elapsed_ms,
         "http_status": observed.http_status,
@@ -183,7 +202,8 @@ def run_chat_roundtrip_suite(*, trigger: str = EvalRun.Trigger.MANUAL) -> EvalRu
             deadline_seconds=DEFAULT_DEADLINE_SECONDS,
             poll_interval_seconds=DEFAULT_POLL_INTERVAL_SECONDS,
         )
-        outcome = classify_roundtrip(observed, slo_ms=SLO_MS)
+        slo_ms = slo_ms_for(observed)
+        outcome = classify_roundtrip(observed)
         # RE-DERIVE the collapsed budget reason: a budget_exhausted turn under an
         # engaged GLOBAL cap is a fleet-wide outage (every tenant silent), not the
         # synthetic tenant's own self-cap — upgrade it to a hard failure.
@@ -206,7 +226,7 @@ def run_chat_roundtrip_suite(*, trigger: str = EvalRun.Trigger.MANUAL) -> EvalRu
                 EvalResult.Kind.JOURNEY,
                 passed=True,
                 score=observed.round_trip_ms,
-                threshold=SLO_MS,
+                threshold=slo_ms,
                 details=details,
             )
         else:
@@ -224,7 +244,7 @@ def run_chat_roundtrip_suite(*, trigger: str = EvalRun.Trigger.MANUAL) -> EvalRu
                 EvalResult.Kind.JOURNEY,
                 passed=False,
                 score=observed.round_trip_ms if is_slo else None,
-                threshold=SLO_MS if is_slo else None,
+                threshold=slo_ms if is_slo else None,
                 details=details,
             )
     return run

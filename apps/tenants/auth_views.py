@@ -328,13 +328,12 @@ class MeView(APIView):
     @tenant_cache(ttl=60, tag="tenant", key_extra=telegram_inbound_enabled)
     def get(self, request):
         user = request.user
-        user_data = UserSerializer(user).data
-
         try:
             tenant = user.tenant
-            # subscription: no `paywall` here; only `/tenants/me/` computes it; clients default to false.
-            user_data["tenant"] = TenantSerializer(tenant).data
         except Tenant.DoesNotExist:
-            user_data["tenant"] = None
+            return Response({**UserSerializer(user).data, "tenant": None})
 
-        return Response(user_data)
+        # subscription: no `paywall` here; only `/tenants/me/` computes it; clients default to false.
+        tenant_data = TenantSerializer(tenant).data
+        # The account's own fields are the same ones the tenant payload nests as "user".
+        return Response({**tenant_data["user"], "tenant": tenant_data})

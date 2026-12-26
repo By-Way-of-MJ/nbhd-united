@@ -118,7 +118,7 @@ class ProjectAPITests(TestCase):
         step = self.step()
         self.ask(step)
         self.accept(step)
-        with self.assertNumQueries(8):
+        with self.assertNumQueries(3):
             plan = projects.get_plan(self.a, self.goal.id)
         self.assertEqual(plan["my_membership_id"], str(self.member_a.id))
         self.assertEqual(plan["my_role"], "owner")

@@ -93,6 +93,26 @@ class AzureContainerAppsSdkContractTest(SimpleTestCase):
         self.assertEqual(probe.http_get.path, "/ready")
         self.assertEqual(probe.type, "Readiness")
 
+    def test_light_revision_read_matches_the_sdk(self):
+        """``_current_revision_is_active`` skips the SDK, so pin its paths, version and field names to it."""
+        from azure.mgmt.appcontainers.models import ContainerApp, Revision
+        from azure.mgmt.appcontainers.operations import _container_apps_operations as app_operations
+        from azure.mgmt.appcontainers.operations import _container_apps_revisions_operations as revision_operations
+
+        from apps.orchestrator.azure_client import _ARM_ENDPOINT, _CONTAINER_APPS_API_VERSION
+
+        app_path = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.App/containerApps/app"
+        query = f"?api-version={_CONTAINER_APPS_API_VERSION}"
+        self.assertEqual(app_operations.build_get_request("rg", "app", "sub").url, app_path + query)
+        self.assertEqual(
+            revision_operations.build_get_revision_request("rg", "app", "r1", "sub").url,
+            f"{app_path}/revisions/r1{query}",
+        )
+        self.assertEqual(self.client._client._base_url.rstrip("/"), _ARM_ENDPOINT)
+        app = ContainerApp.deserialize({"properties": {"configuration": {"activeRevisionsMode": "Single"}}})
+        self.assertEqual(app.configuration.active_revisions_mode, "Single")
+        self.assertTrue(Revision.deserialize({"properties": {"active": True}}).active)
+
     def test_caught_revision_exception_still_exists(self):
         self.assertTrue(issubclass(ResourceExistsError, Exception))
 

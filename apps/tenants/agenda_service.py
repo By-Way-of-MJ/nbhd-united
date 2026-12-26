@@ -15,6 +15,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from apps.common.db_batch import ReadPlan, planned
+
 from .agenda_models import AgendaEngagement
 
 if TYPE_CHECKING:
@@ -299,14 +301,17 @@ def _has_recent_pushback(engagement: AgendaEngagement, now: datetime) -> bool:
     return False
 
 
+@planned
 def engagements_by_item(
     tenant: Tenant,
     *,
     kind: str,
-) -> dict[str, AgendaEngagement]:
-    """Bulk fetch engagement rows for a tenant + kind, keyed by ``item_id``.
+) -> ReadPlan:
+    """``{item_id: AgendaEngagement}``. Bulk fetch engagement rows for a tenant + kind, keyed by ``item_id``.
 
     Renderer pre-fetches once per kind to avoid N+1 queries when the
     section iterates over the underlying primitives.
     """
-    return {e.item_id: e for e in AgendaEngagement.objects.filter(tenant=tenant, kind=kind)}
+    rows = AgendaEngagement.objects.filter(tenant=tenant, kind=kind)
+    yield [rows]
+    return {e.item_id: e for e in rows}

@@ -18,6 +18,7 @@ from apps.common.cache import tenant_cache
 from apps.common.llm_contracts import today_in_tenant_tz
 from apps.common.tenant_tz import tenant_today
 from apps.integrations import sautai_client
+from apps.pii.store_authoring import check_store_ahead
 
 
 def _safe_int(value, default):
@@ -436,7 +437,10 @@ class WorkoutDetailView(APIView):
         workout, err = self._get_workout(request, workout_id)
         if err:
             return err
-        return Response(WorkoutSerializer(workout, context={"tenant": workout.tenant, "rehydrate": True}).data)
+        data = WorkoutSerializer(workout, context={"tenant": workout.tenant, "rehydrate": True}).data
+        # Opening a workout is usually followed by logging sets and saving it.
+        check_store_ahead(workout.tenant, workout, model_label="fuel.Workout")
+        return Response(data)
 
     def patch(self, request, workout_id):
         from django.db import transaction
