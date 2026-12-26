@@ -313,13 +313,18 @@ def _refresh_on_friend_message(sender, instance, **kwargs) -> None:
     """Refresh the OTHER participants' USER.md when a friend message lands (the
     sender doesn't need a refresh for their own message). Same two-party gap as
     grants: FriendMessage has ``sender_tenant`` but the party who needs the
-    refresh is the recipient. Defensive: never raises."""
+    refresh is the recipient. Only assistant thread kinds refresh, so other
+    kinds stay private. Defensive: never raises."""
     try:
         with transaction.atomic():
             from .models import FriendThreadMembership
 
             recipient_ids = (
-                FriendThreadMembership.objects.filter(thread_id=instance.thread_id, left_at__isnull=True)
+                FriendThreadMembership.objects.filter(
+                    thread_id=instance.thread_id,
+                    left_at__isnull=True,
+                    thread__kind__in=access.ASSISTANT_THREAD_KINDS,
+                )
                 .exclude(tenant_id=instance.sender_tenant_id)
                 .values_list("tenant_id", flat=True)
             )
