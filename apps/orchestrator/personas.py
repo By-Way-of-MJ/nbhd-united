@@ -826,7 +826,10 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
     # be the silently-truncated tail if AGENTS.md exceeds the bootstrap budget
     # (same reasoning as the site-publish gate above). Mission tools land in PR6.
     if tenant is not None and getattr(tenant, "friends_enabled", False):
-        propose_enabled = getattr(tenant, "friends_agent_propose_enabled", False)
+        from apps.friends.project_flags import friends_tools_ready
+
+        # Never name the propose tools before the running image can load them.
+        propose_enabled = getattr(tenant, "friends_agent_propose_enabled", False) and friends_tools_ready(tenant)
         gate_parts = [
             "## Neighborhood — you are BACKSTAGE (only if the user has neighbors)\n\n"
             "You are INVISIBLE in the Neighborhood: NEVER post to a neighbor, chat, Circle, or Mission, "

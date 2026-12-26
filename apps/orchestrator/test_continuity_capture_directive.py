@@ -213,7 +213,10 @@ class ContinuityCaptureBudgetTest(TestCase):
         tenant.finance_enabled = True
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
-        tenant.save(update_fields=["finance_enabled", "friends_enabled", "friends_agent_propose_enabled"])
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
+        tenant.save(
+            update_fields=["finance_enabled", "friends_enabled", "friends_agent_propose_enabled", "image_plugin_ids"]
+        )
         call_command(
             "set_prompt_extras",
             tenant_id=str(tenant.id),
@@ -270,11 +273,13 @@ class ContinuityCaptureBudgetTest(TestCase):
         tenant = create_tenant(display_name="Mirrored Canary", telegram_chat_id=912008)
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.save(
             update_fields=[
                 "friends_enabled",
                 "friends_agent_propose_enabled",
+                "image_plugin_ids",
                 "document_ingestion_enabled",
             ]
         )

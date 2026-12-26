@@ -231,8 +231,8 @@ class RuntimeSurfaceTests(DatebookB2aMixin, TestCase):
         )
 
     def test_runtime_and_envelope_still_require_manifest_readiness(self):
-        self.tenant.datebook_manifest_ok = False
-        self.tenant.save(update_fields=["datebook_manifest_ok"])
+        self.tenant.image_plugin_ids = []
+        self.tenant.save(update_fields=["image_plugin_ids"])
         response = self.client.get(
             f"/api/v1/datebook/runtime/{self.tenant.id}/datebook/agenda",
             **self.headers,
@@ -500,8 +500,8 @@ class EnvelopeAndPushTests(DatebookB2aMixin, TestCase):
         self.assertIn(_CHAT_PING_EXCEPTION, rendered)
 
     def test_non_ready_envelope_omits_reminder_routing_contract(self):
-        self.tenant.datebook_manifest_ok = False
-        self.tenant.save(update_fields=["datebook_manifest_ok"])
+        self.tenant.image_plugin_ids = []
+        self.tenant.save(update_fields=["image_plugin_ids"])
 
         rendered = render_managed_region(self.tenant)
 

@@ -220,7 +220,7 @@ class EnvelopeSectionTest(TestCase):
     def test_disabled_when_flag_off_and_renders_empty(self):
         section = self._section()
         tenant = _make_tenant("env_off")
-        self.assertFalse(tenant.friends_enabled)
+        tenant.friends_enabled = False
         self.assertFalse(section.enabled(tenant))
         self.assertEqual(section.render(tenant), "")
 

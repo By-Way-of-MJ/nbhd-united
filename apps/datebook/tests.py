@@ -37,7 +37,7 @@ def _source_key(seed: str) -> str:
 def _ready_tenant(chat_id: int, *, timezone_name="UTC"):
     tenant = create_tenant(display_name="Datebook Test", telegram_chat_id=chat_id)
     tenant.status = Tenant.Status.ACTIVE
-    tenant.datebook_manifest_ok = True
+    tenant.image_plugin_ids = ["nbhd-datebook-tools"]
     tenant.datebook_enabled = True
     tenant.datebook_events_consent_at = timezone.now()
     tenant.datebook_reminders_consent_at = timezone.now()
@@ -46,7 +46,7 @@ def _ready_tenant(chat_id: int, *, timezone_name="UTC"):
     tenant.save(
         update_fields=[
             "status",
-            "datebook_manifest_ok",
+            "image_plugin_ids",
             "datebook_enabled",
             "datebook_events_consent_at",
             "datebook_reminders_consent_at",
@@ -252,7 +252,7 @@ class DatebookGateAndGatewayTests(TestCase):
 
     def test_readiness_requires_manifest_enablement_and_one_consent(self):
         self.assertFalse(datebook_delivery_ready(self.tenant))
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_enabled = True
         self.assertFalse(datebook_delivery_ready(self.tenant))
         self.tenant.datebook_events_consent_at = timezone.now()
@@ -263,9 +263,9 @@ class DatebookGateAndGatewayTests(TestCase):
 
     def test_consent_writes_bump_pending_config_on_each_readiness_flip(self):
         self.tenant.status = Tenant.Status.ACTIVE
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_enabled = True
-        self.tenant.save(update_fields=["status", "datebook_manifest_ok", "datebook_enabled"])
+        self.tenant.save(update_fields=["status", "image_plugin_ids", "datebook_enabled"])
         initial_version = self.tenant.pending_config_version
 
         granted = self.client.post(
@@ -295,6 +295,8 @@ class DatebookGateAndGatewayTests(TestCase):
         self.assertEqual(self.tenant.pending_config_version, initial_version + 2)
 
     def test_feature_off_is_409_and_no_store(self):
+        self.tenant.datebook_enabled = False
+        self.tenant.save(update_fields=["datebook_enabled"])
         response = self.client.post(
             "/api/v1/datebook/register/",
             {
@@ -352,13 +354,13 @@ class DatebookGateAndGatewayTests(TestCase):
 
     def test_register_takeover_advances_epoch_and_stale_device_is_409(self):
         self.tenant.status = Tenant.Status.ACTIVE
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_enabled = True
         self.tenant.datebook_events_consent_at = timezone.now()
         self.tenant.save(
             update_fields=[
                 "status",
-                "datebook_manifest_ok",
+                "image_plugin_ids",
                 "datebook_enabled",
                 "datebook_events_consent_at",
             ]
@@ -426,8 +428,8 @@ class DatebookGateAndGatewayTests(TestCase):
     def test_first_consent_bootstrap_works_without_manifest(self):
         self.tenant.status = Tenant.Status.ACTIVE
         self.tenant.datebook_enabled = True
-        self.tenant.datebook_manifest_ok = False
-        self.tenant.save(update_fields=["status", "datebook_enabled", "datebook_manifest_ok"])
+        self.tenant.image_plugin_ids = []
+        self.tenant.save(update_fields=["status", "datebook_enabled", "image_plugin_ids"])
 
         registered = self.client.post(
             "/api/v1/datebook/register/",
@@ -519,8 +521,8 @@ class DatebookGateAndGatewayTests(TestCase):
     def test_scope_revocation_cascades_and_reenable_requires_full_snapshot(self):
         self.tenant.status = Tenant.Status.ACTIVE
         self.tenant.datebook_enabled = True
-        self.tenant.datebook_manifest_ok = True
-        self.tenant.save(update_fields=["status", "datebook_enabled", "datebook_manifest_ok"])
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
+        self.tenant.save(update_fields=["status", "datebook_enabled", "image_plugin_ids"])
         payload = {
             "installation_id": "install-a",
             "events_consent": True,

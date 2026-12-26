@@ -835,18 +835,18 @@ class Tenant(models.Model):
         ),
     )
 
-    # Calendar & Reminders mirror / device-command capability. All three
-    # rollout dimensions default closed; consent is recorded per EventKit scope.
+    # Calendar & Reminders mirror / device-command capability. On for everyone:
+    # the app shows its switches to every account, so it must work for every
+    # account (App Review 2.5.19). Nothing syncs until the person turns a scope
+    # on; that consent is recorded per EventKit scope. The assistant's tools also
+    # wait for the running image to report the plugin (apps/datebook/readiness.py).
     datebook_manifest_ok = models.BooleanField(
         default=False,
-        help_text=(
-            "Runtime image carries the verified datebook plugin manifest. "
-            "Set only after image verification; nothing reconciles this field."
-        ),
+        help_text="Unused: the image's own plugin report decides (apps/datebook/readiness.py).",
     )
     datebook_enabled = models.BooleanField(
-        default=False,
-        help_text="Enable the server-side Calendar & Reminders capability for this tenant.",
+        default=True,
+        help_text="Server-side Calendar & Reminders capability. On for everyone; off only for moderation.",
     )
     datebook_events_consent_at = models.DateTimeField(
         null=True,
@@ -972,15 +972,16 @@ class Tenant(models.Model):
         help_text="Person can use the Neighborhood — waves, neighbor chat, circles, shared sparks",
     )
     # Whether the ASSISTANT participates in the Neighborhood (friends plugin +
-    # tools, the Neighborhood AGENTS.md section, neighbor persona). Opt-in and
-    # dark by default — kept separate from neighborhood_enabled so opening the
-    # human surface never changes anyone's AI config.
+    # tools, the Neighborhood AGENTS.md section, neighbor persona). On for
+    # everyone: the app shows the assistant's suggestions to anyone who gets one,
+    # so every account must be able to (App Review 2.5.19). Kept separate from
+    # neighborhood_enabled so either can be switched off for moderation.
     friends_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text="Assistant participates in the Neighborhood (friends plugin, tools, AGENTS.md section)",
     )
     friends_agent_propose_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text=(
             "Let the assistant PROPOSE shares/mission-tasks (human still approves every one). "
             "Off + friends_enabled = an absorb-only agent: it reads neighbors' sparks but never "
