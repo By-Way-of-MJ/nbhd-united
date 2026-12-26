@@ -11,6 +11,7 @@ from datetime import timedelta
 
 from django.utils import timezone
 
+from apps.common.db_batch import ReadPlan, first_of, first_row, planned
 from apps.common.tenant_tz import tenant_tz
 from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.attention import active_holds, attention_holds_enabled
@@ -40,7 +41,8 @@ _DELIVERY_CHANNEL_LABELS = {
 }
 
 
-def _resolve_delivery_channel_label(user) -> str:
+@planned
+def _resolve_delivery_channel_label(user) -> ReadPlan:
     """Human label for the channel outbound messages actually go to, or ``""``.
 
     Fail-open: any resolver error degrades to omitting the line rather than
@@ -49,8 +51,11 @@ def _resolve_delivery_channel_label(user) -> str:
     """
     try:
         from apps.router.cron_delivery import resolve_user_channel
+        from apps.router.push_views import eligible_device_tokens
 
-        channel = resolve_user_channel(user)
+        devices = first_row(eligible_device_tokens(user))
+        yield [devices]
+        channel = resolve_user_channel(user, has_device=bool(devices))
     except Exception:
         return ""
     return _DELIVERY_CHANNEL_LABELS.get(channel or "", "")
@@ -63,7 +68,8 @@ def _resolve_delivery_channel_label(user) -> str:
     refresh_on=(User,),
     order=10,
 )
-def render_profile(tenant: Tenant) -> str:
+@planned
+def render_profile(tenant: Tenant) -> ReadPlan:
     """Compact profile block — lines for fields the user has actually set.
 
     Default values (``display_name="Friend"``, ``timezone="UTC"``,
@@ -99,7 +105,7 @@ def render_profile(tenant: Tenant) -> str:
     if user_tz and user_tz != "UTC":
         lines.append(f"- Timezone: {user_tz}")
 
-    delivery_channel = _resolve_delivery_channel_label(user)
+    delivery_channel = yield from _resolve_delivery_channel_label.plan(user)
     if delivery_channel:
         lines.append(f"- Delivery channel: {delivery_channel}")
 
@@ -246,10 +252,11 @@ def _cap_situation_lines(
     refresh_on=(AttentionHold,),
     order=14,
 )
-def render_attention_holds(tenant: Tenant) -> str:
+@planned
+def render_attention_holds(tenant: Tenant) -> ReadPlan:
     if not attention_holds_enabled(tenant):
         return ""
-    holds = active_holds(tenant)
+    holds = yield from active_holds.plan(tenant)
     if not holds:
         return ""
     rule = (
@@ -272,11 +279,13 @@ def render_attention_holds(tenant: Tenant) -> str:
     refresh_on=(UserSituation,),
     order=13,
 )
-def render_situation(tenant: Tenant) -> str:
+@planned
+def render_situation(tenant: Tenant) -> ReadPlan:
     """Render fresh signals plus a re-confirmation nudge for stale trips."""
-    try:
-        situation = tenant.situation
-    except UserSituation.DoesNotExist:
+    situations = first_row(UserSituation.objects.filter(tenant=tenant))
+    yield [situations]
+    situation = first_of(situations)
+    if situation is None:
         return ""
 
     now = timezone.now()

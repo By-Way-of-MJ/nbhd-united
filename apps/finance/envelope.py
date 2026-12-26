@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import timedelta as _timedelta
 from decimal import Decimal
 
+from apps.common.db_batch import ReadPlan, first_of, first_row, planned
 from apps.common.tenant_tz import tenant_today
 from apps.finance.models import FinanceAccount, FinanceTransaction, PayoffPlan
 from apps.orchestrator.envelope_registry import register_section
@@ -32,10 +33,22 @@ from apps.tenants.models import Tenant
     refresh_on=(FinanceAccount, FinanceTransaction, PayoffPlan),
     order=50,
 )
-def render_finance(tenant: Tenant, *, max_chars: int = 1000) -> str:
+@planned
+def render_finance(tenant: Tenant, *, max_chars: int = 1000) -> ReadPlan:
     sections: list[str] = []
+    # Tenant-local day — bare ``date.today()`` is UTC, so a tenant east/west of
+    # UTC could window due dates (and the recent-tx lookback below) against the
+    # wrong calendar day. Anchors on ``tenant_today`` like the Fuel/Core sections.
+    today = tenant_today(tenant)
 
-    active_accounts = list(FinanceAccount.objects.filter(tenant=tenant, is_active=True))
+    active_accounts = FinanceAccount.objects.filter(tenant=tenant, is_active=True)
+    plans = first_row(PayoffPlan.objects.filter(tenant=tenant, is_active=True).order_by("-created_at"))
+    recent_tx = (
+        FinanceTransaction.objects.filter(tenant=tenant, date__gte=today - _timedelta(days=14))
+        .select_related("account")
+        .order_by("-date", "-created_at")[:3]
+    )
+    yield [active_accounts, plans, recent_tx]
     if not active_accounts:
         return ""
 
@@ -47,7 +60,7 @@ def render_finance(tenant: Tenant, *, max_chars: int = 1000) -> str:
         summary_line += f", total debt **${total_debt:,.2f}**"
     sections.append(summary_line)
 
-    plan = PayoffPlan.objects.filter(tenant=tenant, is_active=True).order_by("-created_at").first()
+    plan = first_of(plans)
     if plan:
         plan_line = (
             f"- **Active plan**: {plan.strategy} — {plan.payoff_months} months, "
@@ -73,10 +86,6 @@ def render_finance(tenant: Tenant, *, max_chars: int = 1000) -> str:
                 priority_line += f", min ${priority.minimum_payment:,.2f}/mo"
         sections.append(priority_line)
 
-    # Tenant-local day — bare ``date.today()`` is UTC, so a tenant east/west of
-    # UTC could window due dates (and the recent-tx lookback below) against the
-    # wrong calendar day. Anchors on ``tenant_today`` like the Fuel/Core sections.
-    today = tenant_today(tenant)
     # The ``% 31`` window only means anything for a real day-of-month. A legacy
     # row with due_day=0 (or 45) wraps into the next-7-days bucket and prints an
     # invented due date; the writer now rejects those values, this skips the ones
@@ -92,15 +101,9 @@ def render_finance(tenant: Tenant, *, max_chars: int = 1000) -> str:
             due_lines.append(f"- {a.nickname} — ${a.minimum_payment:,.2f} on day {a.due_day}")
         sections.append("\n".join(due_lines))
 
-    recent_tx = (
-        FinanceTransaction.objects.filter(tenant=tenant, date__gte=today - _timedelta(days=14))
-        .select_related("account")
-        .order_by("-date", "-created_at")[:3]
-    )
-    recent_list = list(recent_tx)
-    if recent_list:
+    if recent_tx:
         tx_lines = ["**Recent transactions**:"]
-        for t in recent_list:
+        for t in recent_tx:
             tx_lines.append(f"- {t.date.isoformat()} — {t.transaction_type} ${t.amount:,.2f} → {t.account.nickname}")
         sections.append("\n".join(tx_lines))
 

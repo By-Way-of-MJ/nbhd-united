@@ -39,7 +39,7 @@ from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied as Forbidden
 from rest_framework.exceptions import ValidationError as BadRequest
 
-from apps.common.db_batch import ReadPlan, fetch_together, run_together
+from apps.common.db_batch import ReadPlan, RowCount, fetch_together, planned, run_together
 from apps.tenants.models import Tenant
 
 from .mission_actions import FINISHED_ACTIONS, MIXED_ACTIONS, OWNER_ACTIONS, PROJECT_READS, STEP_ACTIONS, TASK_ACTIONS
@@ -935,34 +935,37 @@ def _thread_other_party_id(thread, viewer_id):
     return edge.addressee_id if edge.requester_id == viewer_id else edge.requester_id
 
 
-def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
+@planned
+def chat_absorb_pending_counts(viewer_tenant) -> ReadPlan:
     """Read-only (no cursor advance) — [{thread_id, from_handle, count}] for
     absorb-enabled threads with un-absorbed messages from the OTHER party. Feeds
     the envelope POINTER (never message text; USER.md is on the share)."""
     viewer_id = _tenant_id(viewer_tenant)
-    blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: skip blocked counterparts + self
-    out: list[dict] = []
+    blocked_ids = blocked_counterpart_ids(viewer_id, as_subquery=True)
     memberships = FriendThreadMembership.objects.filter(
         tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
     ).select_related("thread", "thread__friendship")
-    for membership in memberships:
-        count = (
+    yield [blocked_ids, memberships]
+    blocked = set(blocked_ids) | {viewer_id}  # PR10: skip blocked counterparts + self
+    counts = [
+        RowCount(
             FriendMessage.objects.filter(
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
             .exclude(seq__in=_reported_message_seqs(viewer_id))
-            .count()
         )
-        if count:
-            out.append(
-                {
-                    "thread_id": str(membership.thread_id),
-                    "from_handle": _owner_handle(_thread_other_party_id(membership.thread, viewer_id)),
-                    "count": count,
-                }
-            )
-    return out
+        for membership in memberships
+    ]
+    others = [_thread_other_party_id(membership.thread, viewer_id) for membership in memberships]
+    profiles = NeighborProfile.objects.filter(tenant_id__in=[o for o in others if o]).values_list("tenant_id", "handle")
+    yield [*counts, profiles]
+    handles = dict(profiles)
+    return [
+        {"thread_id": str(membership.thread_id), "from_handle": handles.get(other), "count": int(count)}
+        for membership, other, count in zip(memberships, others, counts)
+        if int(count)
+    ]
 
 
 def absorb_pending_chat(viewer_tenant) -> list[dict]:
@@ -2330,7 +2333,8 @@ def _step_snapshot_fields(row):
     return fields
 
 
-def project_snapshot(goal, *, viewer):
+@planned
+def project_snapshot(goal, *, viewer) -> ReadPlan:
     """Eager control-plane data; mute and archive preferences are private to the viewer.
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
@@ -2362,7 +2366,7 @@ def project_snapshot(goal, *, viewer):
         )
     )
     edges = project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)
-    fetch_together(members, assignments, milestone_rows, profile_rows, own_goal_titles, step_rows, edges)
+    yield [members, assignments, milestone_rows, profile_rows, own_goal_titles, step_rows, edges]
 
     members, assignments = list(members), list(assignments)
     viewer_member = next((m for m in members if m["tenant_id"] == viewer_id and m["status"] == "active"), None)
