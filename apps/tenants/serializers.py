@@ -8,6 +8,8 @@ from rest_framework import serializers
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 
+from apps.common.db_batch import fetch_together
+
 from .models import Tenant, User
 
 _VALID_TIMEZONES = available_timezones()
@@ -91,6 +93,8 @@ class UserSerializer(serializers.ModelSerializer):
         return super().update(instance, validated_data)
 
     def get_apple_linked(self, obj):
+        if "external_identities" in getattr(obj, "_prefetched_objects_cache", {}):
+            return any(identity.provider == "apple" for identity in obj.external_identities.all())
         return obj.external_identities.filter(provider="apple").exists()
 
     def validate_location_lat(self, value):
@@ -102,6 +106,43 @@ class UserSerializer(serializers.ModelSerializer):
         if value is not None and not (-180 <= value <= 180):
             raise serializers.ValidationError("Longitude must be between -180 and 180.")
         return value
+
+
+class _AccountReads:
+    """Everything the account payload needs from the database, in one round trip.
+
+    The subscription and sign-in rows are lent to ``tenant`` and its user as prefetched
+    relations, which ``entitlement`` and ``UserSerializer`` look for. They are taken
+    back on exit, so later code using the same objects never sees an old answer."""
+
+    def __init__(self, tenant):
+        from datetime import date
+
+        from apps.billing.entitlement import app_store_subscriptions
+        from apps.billing.model_offers import offer_health
+        from apps.billing.models import FreeModelOffer, MonthlyBudget
+
+        offers = FreeModelOffer.objects.filter(pk=1)
+        self.budgets = MonthlyBudget.objects.filter(month=date.today().replace(day=1))
+        health = offer_health(offers.values("model_id"))
+        subscriptions = app_store_subscriptions(tenant)
+        identities = tenant.user.external_identities.all()
+        fetch_together(offers, health, self.budgets, subscriptions, identities)
+        self.offer = next(iter(offers), None)  # None: the offer helpers create the row and look up its health
+        self.offer_health = health if self.offer else None
+        self._lent = [
+            (tenant, "app_store_subscriptions", subscriptions),
+            (tenant.user, "external_identities", identities),
+        ]
+
+    def __enter__(self):
+        for instance, relation, rows in self._lent:
+            instance.__dict__.setdefault("_prefetched_objects_cache", {})[relation] = rows
+        return self
+
+    def __exit__(self, *exc_info):
+        for instance, relation, _rows in self._lent:
+            instance._prefetched_objects_cache.pop(relation, None)
 
 
 class TenantSerializer(serializers.ModelSerializer):
@@ -175,6 +216,10 @@ class TenantSerializer(serializers.ModelSerializer):
         )
         read_only_fields = fields
 
+    def to_representation(self, instance):
+        with _AccountReads(instance) as self._reads:
+            return super().to_representation(instance)
+
     def get_projects_v2_enabled(self, obj):
         from apps.friends.project_flags import projects_v2_enabled
 
@@ -216,7 +261,7 @@ class TenantSerializer(serializers.ModelSerializer):
         from apps.orchestrator.config_generator import effective_primary_model
 
         try:
-            return effective_primary_model(obj)
+            return effective_primary_model(obj, self._reads.offer)
         except Exception:  # noqa: BLE001 — never break the settings payload over this
             return obj.preferred_model or ""
 
@@ -226,7 +271,7 @@ class TenantSerializer(serializers.ModelSerializer):
         from apps.billing.model_offers import offer_state
 
         try:
-            return offer_state()
+            return offer_state(self._reads.offer, self._reads.offer_health)
         except Exception:  # noqa: BLE001
             return {"active": False}
 
@@ -254,16 +299,7 @@ class TenantSerializer(serializers.ModelSerializer):
         return max(0, days)
 
     def get_platform_budget_exceeded(self, obj):
-        from datetime import date
-
-        from apps.billing.models import MonthlyBudget
-
-        first_of_month = date.today().replace(day=1)
-        try:
-            budget = MonthlyBudget.objects.get(month=first_of_month)
-            return budget.is_over_budget
-        except MonthlyBudget.DoesNotExist:
-            return False
+        return any(budget.is_over_budget for budget in self._reads.budgets)
 
 
 class TenantRegistrationSerializer(serializers.Serializer):

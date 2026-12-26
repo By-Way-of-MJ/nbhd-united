@@ -10,16 +10,34 @@ from __future__ import annotations
 
 import uuid
 
-from django.db.models import Q
+from django.db.models import F, Q
 
 STRIPE = "stripe"
 APPLE = "apple"
+
+
+def app_store_subscriptions(tenant):
+    """This tenant's App Store subscriptions, the one to show the person first."""
+    from .models import AppStoreSubscription
+
+    return AppStoreSubscription.objects.filter(tenant_id=tenant.pk).order_by(
+        "-entitles", F("expires_at").desc(nulls_last=True)
+    )
+
+
+def preloaded_app_store_subscriptions(tenant):
+    """The rows a caller has already prefetched onto ``tenant``, else ``None``."""
+    prefetched = getattr(tenant, "_prefetched_objects_cache", None)
+    return prefetched.get("app_store_subscriptions") if isinstance(prefetched, dict) else None
 
 
 def has_apple_subscription(tenant) -> bool:
     pk = getattr(tenant, "pk", None)
     if not isinstance(pk, (uuid.UUID, str)):  # unsaved, or a test double
         return False
+    preloaded = preloaded_app_store_subscriptions(tenant)
+    if preloaded is not None:
+        return any(subscription.entitles for subscription in preloaded)
     from .models import AppStoreSubscription
 
     return AppStoreSubscription.objects.filter(tenant_id=tenant.pk, entitles=True).exists()

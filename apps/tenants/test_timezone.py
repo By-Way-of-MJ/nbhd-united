@@ -136,8 +136,8 @@ class ProfileTimezoneAPITest(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-    @patch("apps.orchestrator.services.update_tenant_config")
-    def test_timezone_change_refreshes_active_tenant_config(self, mock_update_tenant_config):
+    @patch("apps.tenants.views.publish_task")
+    def test_timezone_change_refreshes_active_tenant_config(self, publish_task):
         tenant = Tenant.objects.create(user=self.user, status=Tenant.Status.ACTIVE, container_id="oc-test")
         response = self.client.patch(
             "/api/v1/tenants/profile/",
@@ -145,10 +145,10 @@ class ProfileTimezoneAPITest(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 200)
-        mock_update_tenant_config.assert_called_once_with(str(tenant.id))
+        publish_task.assert_called_once_with("update_tenant_config", str(tenant.id))
 
     @patch("apps.cron.gateway_client.invoke_gateway_tool")
-    @patch("apps.orchestrator.services.update_tenant_config")
+    @patch("apps.tenants.views.publish_task")
     def test_9_4_timezone_change_moves_recurring_cron_rows(self, _mock_update, mock_invoke):
         """9.4 gates the gateway cron.* sweep; the canonical rows move instead."""
         from apps.cron.models import CronJob
@@ -174,8 +174,8 @@ class ProfileTimezoneAPITest(TestCase):
         self.assertNotIn("tz", one_shot.data["schedule"])
         mock_invoke.assert_not_called()
 
-    @patch("apps.orchestrator.services.update_tenant_config")
-    def test_non_timezone_patch_does_not_refresh_tenant_config(self, mock_update_tenant_config):
+    @patch("apps.tenants.views.publish_task")
+    def test_non_timezone_patch_does_not_refresh_tenant_config(self, publish_task):
         Tenant.objects.create(user=self.user, status=Tenant.Status.ACTIVE, container_id="oc-test")
         response = self.client.patch(
             "/api/v1/tenants/profile/",
@@ -183,7 +183,7 @@ class ProfileTimezoneAPITest(TestCase):
             format="json",
         )
         self.assertEqual(response.status_code, 200)
-        mock_update_tenant_config.assert_not_called()
+        publish_task.assert_not_called()
 
 
 class ProfileLocationAPITest(TestCase):
@@ -228,16 +228,16 @@ class ProfileLocationAPITest(TestCase):
         self.assertAlmostEqual(self.user.location_lat, 34.69)
         self.assertAlmostEqual(self.user.location_lon, 135.50)
 
-    @patch("apps.orchestrator.services.update_tenant_config")
-    def test_location_change_refreshes_config(self, mock_update):
-        Tenant.objects.create(user=self.user, status=Tenant.Status.ACTIVE, container_id="oc-test")
+    @patch("apps.tenants.views.publish_task")
+    def test_location_change_refreshes_config(self, publish_task):
+        tenant = Tenant.objects.create(user=self.user, status=Tenant.Status.ACTIVE, container_id="oc-test")
         response = self.client.patch(
             "/api/v1/tenants/profile/",
             {"location_city": "Tokyo"},
             format="json",
         )
         self.assertEqual(response.status_code, 200)
-        mock_update.assert_called_once()
+        publish_task.assert_called_once_with("update_tenant_config", str(tenant.id))
 
 
 class OnboardTimezoneTest(TestCase):

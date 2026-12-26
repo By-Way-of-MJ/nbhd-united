@@ -25,6 +25,7 @@ from apps.integrations.confirmation_tokens import (
 from apps.integrations.internal_auth import InternalAuthError, validate_internal_runtime_request
 from apps.orchestrator.migration_cron_fence import cron_edits_fenced, cron_fenced_response
 from apps.pii.egress import KnownValueResponseGuardMixin
+from apps.pii.store_authoring import check_store_ahead
 from apps.router.document_write_guard import (
     assert_write_allowed_for_document_turn,
     record_runtime_write_activity,
@@ -796,6 +797,7 @@ class RuntimeLogWorkoutView(_FuelResponseGuard, APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
+        check_store_ahead(tenant, workout, model_label="fuel.Workout")
         record_runtime_write_event(tenant, kind="fuel", ref={"workout_id": workout.id}, verb="created")
         _emit_workout_written(tenant, tool_name="runtime-fuel-log", workout=workout, op="create")
 

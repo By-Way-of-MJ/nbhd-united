@@ -17,6 +17,7 @@ from datetime import date as _date
 
 from django.db.models import Q
 
+from apps.common.db_batch import ReadPlan, RowCount, first_of, first_row, planned
 from apps.journal.models import Document, JournalEntry
 from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.models import Tenant
@@ -35,16 +36,18 @@ _STARTER_CACHE: dict[str, str] = {}
     refresh_on=(JournalEntry,),
     order=15,
 )
-def render_mood(tenant: Tenant) -> str:
+@planned
+def render_mood(tenant: Tenant) -> ReadPlan:
     """Latest self-report, one line with a UTF-8 byte cap on the feeling."""
     from apps.pii.redactor import rehydrate_for_tenant
 
-    entry = (
+    entries = first_row(
         JournalEntry.objects.filter(tenant=tenant)
         .filter(Q(energy_score__isnull=False) | Q(energy__in=JournalEntry.Energy.values))
         .order_by("-date", "-created_at", "-pk")
-        .first()
     )
+    yield [entries]
+    entry = first_of(entries)
     if entry is None:
         return ""
     feeling = " ".join(rehydrate_for_tenant(tenant, entry.mood or "").split())
@@ -55,7 +58,8 @@ def render_mood(tenant: Tenant) -> str:
     return f"Latest: {energy}{feeling_suffix} — {entry.date.isoformat()}."
 
 
-def render_client_conversation_digest(tenant: Tenant) -> str:
+@planned
+def render_client_conversation_digest(tenant: Tenant) -> ReadPlan:
     """Conversation history for client snapshots.
 
     Recent proactive sends are injected independently by the device from its
@@ -63,7 +67,7 @@ def render_client_conversation_digest(tenant: Tenant) -> str:
     """
     from apps.router.conversation_capture import build_conversation_digest
 
-    return build_conversation_digest(tenant, include_proactive_sends=False)
+    return (yield from build_conversation_digest.plan(tenant, include_proactive_sends=False))
 
 
 def _starter_markdown(slug: str) -> str:
@@ -187,7 +191,8 @@ def render_open_tasks(tenant: Tenant, *, max_items: int = 25) -> str:
     refresh_on=(Document,),
     order=20,
 )
-def render_goals_summary(tenant: Tenant) -> str:
+@planned
+def render_goals_summary(tenant: Tenant) -> ReadPlan:
     """One-line summary + retrieval pointer — for USER.md only.
 
     Previously USER.md rendered the full active-goal list inline (1–4 KB
@@ -210,14 +215,15 @@ def render_goals_summary(tenant: Tenant) -> str:
     """
     from .models import Goal
 
-    active_count = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).count()
+    active_goals = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE)
+    count = RowCount(active_goals)
+    edits = first_row(active_goals.order_by("-updated_at").values_list("updated_at", flat=True))
+    docs = first_row(Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL, slug="goals"))
+    yield [count, edits, docs]
+
+    active_count = int(count)
     if active_count:
-        last = (
-            Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE)
-            .order_by("-updated_at")
-            .values_list("updated_at", flat=True)
-            .first()
-        )
+        last = first_of(edits)
         when = last.date().isoformat() if last else "unknown"
         return (
             f"_{active_count} active goal(s). Last edit: {when}. "
@@ -226,7 +232,7 @@ def render_goals_summary(tenant: Tenant) -> str:
         )
 
     # Legacy Document fallback — surface a pointer, not the doc body.
-    doc = Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL, slug="goals").first()
+    doc = first_of(docs)
     from apps.journal.services import is_pristine_goals_scaffold
 
     if doc and (doc.markdown or "").strip() and not is_pristine_goals_scaffold(doc.markdown or ""):
@@ -245,28 +251,31 @@ def render_goals_summary(tenant: Tenant) -> str:
     refresh_on=(),  # Document already triggers via the goals section
     order=30,
 )
-def render_open_tasks_summary(tenant: Tenant) -> str:
+@planned
+def render_open_tasks_summary(tenant: Tenant) -> ReadPlan:
     """One-line summary + retrieval pointer — for USER.md only.
 
     Same rationale as :func:`render_goals_summary`. Full inline content
     for session-start + backbone-fetch lives in :func:`render_open_tasks`.
     """
+    from datetime import timedelta
+
+    from django.utils import timezone as tz
+
     from .models import Task
 
-    open_count = Task.objects.filter(tenant=tenant, status=Task.Status.OPEN).count()
-    in_progress_count = Task.objects.filter(tenant=tenant, status=Task.Status.IN_PROGRESS).count()
+    tasks = Task.objects.filter(tenant=tenant)
+    open_tasks = tasks.filter(status=Task.Status.OPEN)
+    counts = [
+        RowCount(open_tasks),
+        RowCount(tasks.filter(status=Task.Status.IN_PROGRESS)),
+        RowCount(open_tasks.filter(due_date__lte=(tz.now().date() + timedelta(days=7)), due_date__isnull=False)),
+    ]
+    docs = first_row(Document.objects.filter(tenant=tenant, kind=Document.Kind.TASKS, slug="tasks"))
+    yield [*counts, docs]
 
+    open_count, in_progress_count, due_soon = map(int, counts)
     if open_count or in_progress_count:
-        from datetime import timedelta
-
-        from django.utils import timezone as tz
-
-        due_soon = Task.objects.filter(
-            tenant=tenant,
-            status=Task.Status.OPEN,
-            due_date__lte=(tz.now().date() + timedelta(days=7)),
-            due_date__isnull=False,
-        ).count()
         due_phrase = f", {due_soon} due this week" if due_soon else ""
         return (
             f"_{open_count} open, {in_progress_count} in-progress{due_phrase}. "
@@ -275,7 +284,7 @@ def render_open_tasks_summary(tenant: Tenant) -> str:
         )
 
     # Legacy Document fallback — surface a pointer, not the doc body.
-    doc = Document.objects.filter(tenant=tenant, kind=Document.Kind.TASKS, slug="tasks").first()
+    doc = first_of(docs)
     if not doc:
         return ""
     starter_lines = _starter_task_lines()
@@ -305,7 +314,8 @@ def render_open_tasks_summary(tenant: Tenant) -> str:
     order=65,  # just above Recent journal (70)
     client_render=render_client_conversation_digest,
 )
-def render_conversation_digest(tenant: Tenant) -> str:
+@planned
+def render_conversation_digest(tenant: Tenant) -> ReadPlan:
     """Deterministic 'what the user actually discussed today + recent days'.
 
     Sourced from captured chat turns so ISOLATED cron sessions (Evening
@@ -316,7 +326,7 @@ def render_conversation_digest(tenant: Tenant) -> str:
     """
     from apps.router.conversation_capture import build_conversation_digest
 
-    return build_conversation_digest(tenant)
+    return (yield from build_conversation_digest.plan(tenant))
 
 
 @register_section(
@@ -326,10 +336,11 @@ def render_conversation_digest(tenant: Tenant) -> str:
     refresh_on=(),  # Document covered above
     order=70,
 )
-def render_recent_journal(tenant: Tenant, *, limit: int = 3, preview_chars: int = 250) -> str:
+@planned
+def render_recent_journal(tenant: Tenant, *, limit: int = 3, preview_chars: int = 250) -> ReadPlan:
     """Last few daily-note Documents, excluding today (volatile within a day)."""
     today_iso = _date.today().isoformat()
-    docs = list(
+    docs = (
         Document.objects.filter(tenant=tenant, kind=Document.Kind.DAILY)
         # Real ISO-date dailies only — a pre-guard garbage slug like
         # "NaN-NaN-NaN" or a mis-kinded "2026-03-29-debt-chart" isn't a daily
@@ -338,6 +349,7 @@ def render_recent_journal(tenant: Tenant, *, limit: int = 3, preview_chars: int 
         .exclude(slug=today_iso)
         .order_by("-updated_at")[:limit]
     )
+    yield [docs]
     if not docs:
         return ""
 
@@ -373,7 +385,8 @@ from apps.journal.models import Purpose
     refresh_on=(Purpose,),
     order=11,
 )
-def render_north_star(tenant: Tenant, *, max_chars: int = 600) -> str:
+@planned
+def render_north_star(tenant: Tenant, *, max_chars: int = 600) -> ReadPlan:
     """CONFIRMED (+evolving) purposes only — one line each, hard-capped.
 
     A *proposed* purpose is a question the user hasn't answered yet, so it never
@@ -381,12 +394,11 @@ def render_north_star(tenant: Tenant, *, max_chars: int = 600) -> str:
     assistant's reasoning. Returns ``""`` when the tenant has no confirmed North
     Star so the render loop emits no empty heading.
     """
-    purposes = list(
-        Purpose.objects.filter(
-            tenant=tenant,
-            status__in=[Purpose.Status.CONFIRMED, Purpose.Status.EVOLVING],
-        ).order_by("-updated_at")
-    )
+    purposes = Purpose.objects.filter(
+        tenant=tenant,
+        status__in=[Purpose.Status.CONFIRMED, Purpose.Status.EVOLVING],
+    ).order_by("-updated_at")
+    yield [purposes]
     if not purposes:
         return ""
 

@@ -1341,6 +1341,45 @@ def smoke_external_deps(request):
 
 
 @csrf_exempt
+def check_zdr_routes(request):
+    """Run the OpenRouter zero data retention route check behind the deploy secret.
+
+    CI cannot run it with ``az containerapp exec``, which needs a terminal, and
+    the OpenRouter key must stay in the app.
+    """
+    if request.method != "POST":
+        return JsonResponse({"error": "POST required"}, status=405)
+
+    deploy_secret = getattr(settings, "DEPLOY_SECRET", None)
+    if not deploy_secret:
+        logger.error("DEPLOY_SECRET not configured")
+        return JsonResponse({"error": "Not configured"}, status=503)
+
+    provided = request.headers.get("X-Deploy-Secret", "")
+    if not provided or provided != deploy_secret:
+        logger.warning("Unauthorized check_zdr_routes attempt")
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+
+    from io import StringIO
+
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    stdout = StringIO()
+    error = ""
+    try:
+        call_command("check_zdr_routes", stdout=stdout, no_color=True)
+    except CommandError as exc:
+        # The command's own messages name models and providers only.
+        error = str(exc)
+        logger.error("check_zdr_routes FAILED: %s", error)
+    return JsonResponse(
+        {"ok": not error, "error": error, "output": stdout.getvalue().splitlines()},
+        status=503 if error else 200,
+    )
+
+
+@csrf_exempt
 def run_update_cron_prompts(request):
     """Refresh system cron rows from seed for all active tenants.
 

@@ -8,6 +8,8 @@ from datetime import date as _date
 from datetime import timedelta
 from typing import Any
 
+from apps.common.db_batch import ReadPlan, planned
+
 from .cardio import emit_prescription_shape, materialize_prescription
 from .set_contract import METRIC_HOLD_TIME, set_metric
 
@@ -932,59 +934,78 @@ def aggregate_calisthenics_progress(workouts) -> dict:
 
 def detect_prs(tenant, workout) -> list[dict]:
     """Detect personal records from a workout. Returns list of new PRs created."""
+    from django.db.models import Max
+
     from .models import PersonalRecord
 
     if workout.status != "done":
         return []
 
-    new_prs = []
+    if workout.category != "strength":
+        return []
 
-    if workout.category == "strength":
-        for ex in (workout.detail_json or {}).get("exercises", []):
-            name = ex.get("name", "").strip()
-            if not name:
-                continue
-            top_1rm = max(
-                (est_1rm(s.get("weight", 0), s.get("reps", 0)) for s in ex.get("sets", [])),
-                default=0,
-            )
-            if top_1rm <= 0:
-                continue
+    from decimal import Decimal
 
-            from decimal import Decimal
+    # Estimates first, so every exercise's previous best is read in one trip and
+    # every new record is written in another, however long the workout is.
+    estimates: list[tuple[str, Decimal]] = []
+    for ex in (workout.detail_json or {}).get("exercises", []):
+        name = ex.get("name", "").strip()
+        if not name:
+            continue
+        top_1rm = max(
+            (est_1rm(s.get("weight", 0), s.get("reps", 0)) for s in ex.get("sets", [])),
+            default=0,
+        )
+        if top_1rm > 0:
+            estimates.append((name, Decimal(str(top_1rm))))
+    if not estimates:
+        return []
 
-            top_decimal = Decimal(str(top_1rm))
-
-            # Check previous best
-            prev = (
-                PersonalRecord.objects.filter(tenant=tenant, exercise_name=name, metric="est_1rm")
-                .order_by("-value")
-                .first()
-            )
-            prev_value = prev.value if prev else None
-
-            if prev_value is None or top_decimal > prev_value:
-                pr = PersonalRecord.objects.create(
+    best: dict[str, Decimal] = dict(
+        PersonalRecord.objects.filter(
+            tenant=tenant, exercise_name__in={name for name, _ in estimates}, metric="est_1rm"
+        )
+        .order_by()
+        .values("exercise_name")
+        .annotate(best=Max("value"))
+        .values_list("exercise_name", "best")
+    )
+    records = []
+    for name, value in estimates:
+        previous = best.get(name)
+        if previous is None or value > previous:
+            records.append(
+                PersonalRecord(
                     tenant=tenant,
                     workout=workout,
                     exercise_name=name,
                     category="strength",
-                    value=top_decimal,
-                    previous_value=prev_value,
+                    value=value,
+                    previous_value=previous,
                     metric="est_1rm",
                     date=workout.date,
                 )
-                new_prs.append(
-                    {
-                        "exercise": name,
-                        "value": float(pr.value),
-                        "previous": float(prev_value) if prev_value else None,
-                        "metric": pr.metric,
-                        "display": format_pr_display(pr),
-                    }
-                )
+            )
+            # The same exercise can appear twice in one session.
+            best[name] = value
+    if records:
+        from apps.common.cache import bump_tags
 
-    return new_prs
+        PersonalRecord.objects.bulk_create(records)
+        # bulk_create sends no post_save, which is what normally refreshes these reads.
+        bump_tags(tenant.id, ["fuel"])
+
+    return [
+        {
+            "exercise": pr.exercise_name,
+            "value": float(pr.value),
+            "previous": float(pr.previous_value) if pr.previous_value else None,
+            "metric": pr.metric,
+            "display": format_pr_display(pr),
+        }
+        for pr in records
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -1004,7 +1025,8 @@ _TRENDS_WINDOW_DAYS = 28
 _PR_UNIT = {"est_1rm": " kg", "distance": " km", "hold_s": " s", "reps": " reps"}
 
 
-def weekly_trends(tenant) -> dict:
+@planned
+def weekly_trends(tenant) -> ReadPlan:
     """Structured workout aggregates over the last 4 weeks, or ``{}`` if none.
 
     Returns volume (7d + 28d sessions/minutes), frequency-by-category,
@@ -1014,7 +1036,7 @@ def weekly_trends(tenant) -> dict:
     """
     from datetime import timedelta
 
-    from django.db.models import Count, Max, Sum
+    from django.db.models import Count, Max, Q, Sum
 
     from apps.common.tenant_tz import tenant_today
 
@@ -1028,34 +1050,39 @@ def weekly_trends(tenant) -> dict:
 
     done = Workout.objects.filter(tenant=tenant, status=WorkoutStatus.DONE, date__gte=start_28, date__lte=today)
 
-    def _vol(qs) -> tuple[int, int]:
-        agg = qs.aggregate(n=Count("id"), mins=Sum("duration_minutes"))
-        return agg["n"] or 0, agg["mins"] or 0
-
-    sessions_28, minutes_28 = _vol(done)
-    if sessions_28 == 0:
-        return {}
-
-    sessions_7, minutes_7 = _vol(done.filter(date__gte=start_7))
-    minutes_prior_7 = (
-        done.filter(date__gte=prior_7_start, date__lte=prior_7_end).aggregate(mins=Sum("duration_minutes"))["mins"] or 0
-    )
-
-    by_category = list(
+    # One row per category; the totals are sums over them.
+    last_7 = Q(date__gte=start_7)
+    prior_7 = Q(date__gte=prior_7_start, date__lte=prior_7_end)
+    categories = (
         done.values("category")
-        .annotate(count=Count("id"), minutes=Sum("duration_minutes"))
+        .annotate(
+            count=Count("id"),
+            minutes=Sum("duration_minutes"),
+            last=Max("date"),
+            sessions_7=Count("id", filter=last_7),
+            minutes_7=Sum("duration_minutes", filter=last_7),
+            minutes_prior_7=Sum("duration_minutes", filter=prior_7),
+        )
         .order_by("-count", "-minutes")
     )
-
-    recency_days = {
-        row["category"]: (today - row["last"]).days for row in done.values("category").annotate(last=Max("date"))
-    }
-
-    recent_pr_rows = list(
+    recent_pr_rows = (
         PersonalRecord.objects.filter(tenant=tenant, date__gte=start_28)
         .select_related("workout")
         .order_by("-date", "-value")[:3]
     )
+    yield [categories, recent_pr_rows]
+
+    def _total(field: str) -> int:
+        return sum(row[field] or 0 for row in categories)
+
+    sessions_28, minutes_28 = _total("count"), _total("minutes")
+    if sessions_28 == 0:
+        return {}
+
+    sessions_7, minutes_7 = _total("sessions_7"), _total("minutes_7")
+    minutes_prior_7 = _total("minutes_prior_7")
+    by_category = [{key: row[key] for key in ("category", "count", "minutes")} for row in categories]
+    recency_days = {row["category"]: (today - row["last"]).days for row in categories}
     recent_prs = [
         {
             "exercise_name": pr.exercise_name,
@@ -1088,13 +1115,14 @@ def weekly_trends(tenant) -> dict:
     }
 
 
-def weekly_trends_digest(tenant) -> str:
+@planned
+def weekly_trends_digest(tenant) -> ReadPlan:
     """Terse markdown rendering of :func:`weekly_trends` for USER.md, or "".
 
     Kept to ~4 lines — this rides inside the char-capped ``fuel`` envelope
     section, so it must out-earn the raw session rows it replaces.
     """
-    t = weekly_trends(tenant)
+    t = yield from weekly_trends.plan(tenant)
     if not t:
         return ""
 
