@@ -2,7 +2,7 @@ import { LegalPage } from "@/components/legal-page";
 
 export default function PrivacyPage() {
   return (
-    <LegalPage title="Privacy Policy" lastUpdated="December 25, 2026">
+    <LegalPage title="Privacy Policy" lastUpdated="December 26, 2026">
       <h2>1. Our Commitment to Privacy</h2>
       <p>
         A personal AI assistant should know enough about you to be useful, and
