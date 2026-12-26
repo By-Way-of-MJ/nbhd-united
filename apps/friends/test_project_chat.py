@@ -559,7 +559,7 @@ class ProjectChatPlanTests(_Base):
             on = client.get(plan_url)
         self.assertEqual(on.status_code, 200)
         self.assertIn("chat", on.json())
-        self.assertEqual(len(on_queries.captured_queries), 13)
+        self.assertEqual(len(on_queries.captured_queries), 8)
 
     def test_join_while_switch_empty_reads_existing_messages(self):
         owner, joiner = self.person("f_owner"), self.person("f_joiner")
