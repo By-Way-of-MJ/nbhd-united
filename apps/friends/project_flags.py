@@ -2,11 +2,16 @@
 
 from django.conf import settings
 
-from apps.router.chat_gates import _tenant_allowed
+from apps.router.chat_gates import _tenant_allowed, _tenant_id_allowed
 
 
 def projects_v2_enabled(tenant):
     return _tenant_allowed(tenant, "PROJECTS_V2_TENANT_IDS")
+
+
+def project_chat_enabled(goal):
+    """Checked against the creator so a project is on or off for everyone in it."""
+    return _tenant_id_allowed(goal.created_by_id, "PROJECT_CHAT_TENANT_IDS")
 
 
 def project_tools_ready(tenant):

@@ -17,8 +17,9 @@ from rest_framework.exceptions import APIException, NotFound, ValidationError
 
 from apps.common.db_batch import ReadPlan, planned
 
-from . import access, plan_projection, services
+from . import access, plan_projection, public_contracts, services
 from .mission_actions import MissionAction as A
+from .models import FriendThread
 from .project_hygiene import clean_text
 from .project_permissions import can_edit_project
 
@@ -104,8 +105,7 @@ def project_plan(tenant, goal) -> ReadPlan:
     return plan_projection.build_plan(snapshot, today=timezone.now().astimezone(tenant_tz(tenant)).date())
 
 
-def get_plan(tenant, mission_id):
-    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+def _plan_for_grant(tenant, grant):
     goal, member = grant.goal, grant.member
     plan = project_plan(tenant, goal)
     plan.update(
@@ -118,6 +118,24 @@ def get_plan(tenant, mission_id):
         can_reopen=goal.status == "achieved" and can_edit_project(member.role),
     )
     return plan
+
+
+def get_plan(tenant, mission_id):
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    return _plan_for_grant(tenant, grant)
+
+
+def get_plan_and_chat(tenant, mission_id):
+    from .project_flags import project_chat_enabled
+
+    grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
+    plan = _plan_for_grant(tenant, grant)
+    chat = None
+    if project_chat_enabled(grant.goal):
+        active_members = sum(member["status"] == "active" for member in plan["members"])
+        if active_members > 1 or access.project_chat_has_messages(grant.goal):
+            chat = public_contracts.project_chat(access.project_chat_state(grant.goal, tenant))
+    return plan, chat
 
 
 @transaction.atomic
@@ -219,6 +237,17 @@ def delete_project(tenant, mission_id):
     access.set_mission_status(goal, "abandoned")
     access.retire_step_preps(goal, None)
     access.expire_project_proposals(goal)
+    access.sync_project_chat(goal)
+
+
+@transaction.atomic
+def open_project_chat(tenant, mission_id):
+    grant = access.authorize_mission(tenant, A.CHAT_OPEN, {"mission_id": mission_id})
+    thread, _created = FriendThread.objects.get_or_create(
+        shared_goal=grant.goal,
+        defaults={"kind": FriendThread.Kind.PROJECT, "created_by": tenant},
+    )
+    return access.sync_project_chat(grant.goal)
 
 
 def linked_projects(tenant):
@@ -955,6 +984,7 @@ def change_member(tenant, user, mission_id, membership_id, data, *, cancel=False
     target.status = "declined" if cancel else "removed"
     target.left_at = timezone.now()
     target.save(update_fields=["status", "left_at"])
+    access.sync_project_chat(goal)
     goal.version += 1
     goal.save(update_fields=["version"])
     return {

@@ -28,6 +28,7 @@ ASSIGNMENT_FIELDS = (
     "suggested_membership_id",
 )
 EDGE_FIELDS = ("id", "blocker_id", "blocked_id")
+PROJECT_CHAT_FIELDS = ("thread_id", "unread", "muted")
 MILESTONE_COLUMNS = ("id", "title", "target_date", "order", "reached_at")
 STEP_COLUMNS = (
     "notes_count",
@@ -92,6 +93,10 @@ def _scalars(row, fields):
         for key in fields
         if key in row and isinstance(row[key], (str, int, float, date, UUID, type(None)))
     }
+
+
+def project_chat(row):
+    return _scalars(row, PROJECT_CHAT_FIELDS)
 
 
 def public_plan(data):

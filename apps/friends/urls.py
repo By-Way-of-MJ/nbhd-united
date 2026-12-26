@@ -147,6 +147,7 @@ urlpatterns += [
     path("missions/<uuid:mission_id>/notes/photos/<uuid:photo_id>/", project_views.StepNotePhotoView.as_view()),
     path("missions/<uuid:mission_id>/plan/", project_views.PlanView.as_view()),
     path("missions/<uuid:mission_id>/membership/", project_views.MembershipView.as_view()),
+    path("missions/<uuid:mission_id>/chat/", project_views.ProjectChatView.as_view()),
     path("missions/<uuid:mission_id>/members/", project_views.MembersView.as_view()),
     path(
         "missions/<uuid:mission_id>/members/<uuid:membership_id>/remove/",
