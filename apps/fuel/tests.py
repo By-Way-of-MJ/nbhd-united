@@ -8,7 +8,9 @@ from decimal import Decimal
 from unittest import TestCase as UnitTestCase
 from unittest.mock import patch
 
+from django.db import connection
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from rest_framework.renderers import JSONRenderer
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -2651,6 +2653,52 @@ class PRDetectionTests(TestCase):
         self.assertEqual(prs.count(), 2)
         latest = prs.last()
         self.assertIsNotNone(latest.previous_value)
+
+    def test_many_exercises_take_one_read_and_one_write(self):
+        from .models import PersonalRecord
+        from .services import detect_prs
+
+        def workout(exercises):
+            return Workout.objects.create(
+                tenant=self.tenant,
+                date=date(2026, 4, 21),
+                status="done",
+                category="strength",
+                activity="Full body",
+                detail_json={"exercises": exercises},
+            )
+
+        def exercise(name, *weights):
+            return {"name": name, "sets": [{"reps": 1, "weight": weight} for weight in weights]}
+
+        detect_prs(self.tenant, workout([exercise("Move 0", 50), exercise("Move 1", 90)]))
+        session = workout(
+            [exercise(f"Move {n}", 60 + n) for n in range(30)]
+            # Repeats compare with the record set earlier in the same session.
+            + [exercise("Move 2", 61), exercise(" Move 3 ", 99), exercise("", 500), exercise("Plank", 0)]
+        )
+        with (
+            CaptureQueriesContext(connection) as queries,
+            patch("apps.common.cache.bump_tags") as refresh,
+        ):
+            created = detect_prs(self.tenant, session)
+
+        sql = [q["sql"] for q in queries if "fuel_personal_records" in q["sql"]]
+        self.assertEqual([statement.split()[0] for statement in sql], ["SELECT", "INSERT"])
+        refresh.assert_called_once_with(self.tenant.id, ["fuel"])
+        by_name = {}
+        for record in created:
+            by_name.setdefault(record["exercise"], []).append((record["previous"], record["value"]))
+        self.assertEqual(len(created), 30)
+        self.assertEqual(by_name["Move 0"], [(50.0, 60.0)])
+        self.assertNotIn("Move 1", by_name)
+        self.assertEqual(by_name["Move 2"], [(None, 62.0)])
+        self.assertEqual(by_name["Move 3"], [(None, 63.0), (63.0, 99.0)])
+        self.assertEqual(PersonalRecord.objects.filter(workout=session).count(), 30)
+
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(detect_prs(self.tenant, session), [])
+        self.assertEqual(len(queries), 1)
 
     def test_pr_feed(self):
         from .models import PersonalRecord

@@ -36,6 +36,7 @@ After deploy: verify per `docs/agents/debugging.md` §post-deploy. OpenClaw flee
 The backend deploy runs a real-call external dependency smoke after deploy housekeeping and before successful Steward evidence.
 It checks Azure Storage keys and dedicated-share I/O, Key Vault metadata, Gemini TTS, Stripe, QStash, Postgres, and cache.
 Run it by hand with `python manage.py smoke_external_deps` (add `--json` or `--only name,name`).
+The "Alert on OpenRouter ZDR route drift" step calls `/api/internal/deploy/zdr-routes/`, which runs `check_zdr_routes` in the app. It warns but never fails the deploy, so read its result after a release.
 A red step means the serving build cannot complete at least one production dependency call; inspect its sanitized JSON and Sentry error.
 The smoke may write only to the dedicated `ws-smoke-deploy` share, using a fresh UUID file that it deletes after read-back.
 

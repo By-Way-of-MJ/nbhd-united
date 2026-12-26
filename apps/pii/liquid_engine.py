@@ -30,6 +30,10 @@ MODEL_TOKEN_LIMIT = 2048
 WINDOW_OVERLAP_TOKENS = 256
 WINDOW_DURATION_FACTOR = 1.25
 REPLY_MARGIN_S = 0.25
+# Reading several texts together shifts the model's raw numbers by about 0.0001
+# (float rounding). A text is only answered from a batch when its closest call
+# between two labels is far wider than that, so batching cannot flip a label.
+MIN_BATCH_LABEL_MARGIN = 0.01
 
 
 class _PreparedTokenizer:
@@ -52,6 +56,22 @@ class _PreparedTokenizer:
         import torch
 
         return {key: torch.tensor([value]) for key, value in self.encoding.items()}
+
+
+class _PrecomputedModel:
+    """Give the pinned decoder logits that a batch run already produced."""
+
+    def __init__(self, model, logits):
+        self.config = model.config
+        self.device = getattr(model, "device", None)
+        self._logits = logits
+
+    def __call__(self, input_ids=None, **_kwargs):
+        from types import SimpleNamespace
+
+        if tuple(input_ids.shape) != (1, self._logits.shape[0]):
+            raise ValueError("Unexpected pinned Liquid model request")
+        return SimpleNamespace(logits=self._logits[None])
 
 
 def _token_windows(text, encoded, *, overlap=WINDOW_OVERLAP_TOKENS):
@@ -174,8 +194,46 @@ class _LiquidPiiPipeline:
                 on_window_deadline(completed, len(windows))
         return result
 
-    def _predict(self, text, encoded):
-        spans = self._decoder.predict(text, _PreparedTokenizer(text, encoded), self._model, hybrid=True)
+    def predict_batch(self, texts: list[str]) -> list[list[dict[str, Any]] | None]:
+        """Answer several short texts from one model run.
+
+        A run costs nearly the same for one short text as for many, because most
+        of it is reading the weights. Each text is then decoded on its own, by the
+        same rules as a single check. ``None`` means "check this one by itself":
+        the text is too long, or two labels were too close to call.
+        """
+        answers: list[list[dict[str, Any]] | None] = [None] * len(texts)
+        encodings = []
+        for index, text in enumerate(texts):
+            encoded = self._tokenizer(
+                text, return_offsets_mapping=True, return_special_tokens_mask=True, truncation=False
+            )
+            if len(encoded["input_ids"]) <= MODEL_TOKEN_LIMIT:
+                encodings.append((index, {k: v for k, v in encoded.items() if k != "special_tokens_mask"}))
+        for (index, encoded), logits in zip(encodings, self._batch_logits([e for _, e in encodings]), strict=True):
+            best_two = logits.topk(2, dim=-1).values
+            if float((best_two[:, 0] - best_two[:, 1]).min()) >= MIN_BATCH_LABEL_MARGIN:
+                answers[index] = self._predict(texts[index], encoded, model=_PrecomputedModel(self._model, logits))
+        return answers
+
+    def _batch_logits(self, encodings):
+        import torch
+
+        if not encodings:
+            return []
+        lengths = [len(encoded["input_ids"]) for encoded in encodings]
+        width = max(lengths)
+        # Padding is masked out by the model, except that transformers skips part
+        # of that masking for a batch of one. A lone text is its own widest, so it
+        # never gets padding here.
+        ids = torch.tensor([e["input_ids"] + [0] * (width - n) for e, n in zip(encodings, lengths, strict=True)])
+        mask = torch.tensor([[1] * n + [0] * (width - n) for n in lengths])
+        with torch.no_grad():
+            logits = self._model(input_ids=ids, attention_mask=mask).logits
+        return [logits[row, :length] for row, length in enumerate(lengths)]
+
+    def _predict(self, text, encoded, *, model=None):
+        spans = self._decoder.predict(text, _PreparedTokenizer(text, encoded), model or self._model, hybrid=True)
         return [
             {
                 "entity_group": str(span["type"]),

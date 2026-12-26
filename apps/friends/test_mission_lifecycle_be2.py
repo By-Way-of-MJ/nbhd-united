@@ -350,8 +350,8 @@ class MissionLifecycleTests(TestCase):
         remaining = SharedGoalStepNote.objects.get(id=self.note["id"])
 
         def metadata(actor):
-            # The existing plan uses eight queries, including step aggregates.
-            with self.assertNumQueries(8):
+            # The project, the actor's membership, then everything else in one trip.
+            with self.assertNumQueries(3):
                 plan = projects.get_plan(actor, self.goal.id)
             row = next(s for s in plan["steps"] if s["id"] == str(self.step.id))
             return row["notes_count"], row["last_note_at"]
