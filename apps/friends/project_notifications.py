@@ -42,6 +42,7 @@ _DIRECT_ROUTE_TYPES = {
 _ATTENTION_PUSH_TYPES = {
     "prep_result",
     "project_invite",
+    "project_message",
     "step_ask",
     "step_changed",
     "step_cancelled",
@@ -146,6 +147,34 @@ def _members(goal, *, ids=None, statuses=("active",)):
 
 
 # ── Events ───────────────────────────────────────────────────────────────────
+
+
+def notify_project_message(message) -> None:
+    """Push a project chat message without ever carrying its text."""
+    seq = message.seq
+
+    def fn():
+        from apps.common.apns import apns_configured
+
+        if not apns_configured():
+            return
+        from . import access
+
+        with access.backstop_service_context():
+            claimed = access.claim_project_message_push(seq)
+        if claimed is None:
+            return
+        claimed_message, goal, recipients = claimed
+        sender_id = claimed_message.sender_tenant_id
+        _deliver(
+            recipients,
+            ptype="project_message",
+            body=f"New message from {_name(sender_id)} in “{_short(goal.title)}”",
+            mission_id=goal.id,
+            actor_tenant_id=sender_id,
+        )
+
+    _dispatch(fn)
 
 
 def notify_prep_result(prep) -> None:
