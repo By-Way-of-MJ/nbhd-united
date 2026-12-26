@@ -2,7 +2,7 @@ import { LegalPage } from "@/components/legal-page";
 
 export default function PrivacyPage() {
   return (
-    <LegalPage title="Privacy Policy" lastUpdated="November 11, 2026">
+    <LegalPage title="Privacy Policy" lastUpdated="December 26, 2026">
       <h2>1. Our Commitment to Privacy</h2>
       <p>
         A personal AI assistant should know enough about you to be useful, and
@@ -66,13 +66,22 @@ export default function PrivacyPage() {
           your assistant&apos;s responses.
         </li>
         <li>
-          <strong>AI model providers</strong> (Anthropic, OpenRouter, and others)
-          — receive prompts composed from your direct messages and relevant
-          workspace context (notes, tasks, calendar events, tool results)
-          needed to generate useful responses. Personally identifiable
-          information is automatically redacted from the workspace context
-          portion before sending — see Section 5 below. Each provider
-          processes received data according to its own usage policies.
+          <strong>AI model providers</strong> (OpenRouter, Anthropic, and
+          others) — receive prompts composed from your messages, files you send,
+          and relevant workspace context (notes, tasks, calendar events, tool
+          results) needed to generate useful responses. Many personal details
+          are replaced with placeholders before sending, but not all of them —
+          see Section 5 below. Each provider processes received data according
+          to its own usage policies.
+        </li>
+        <li>
+          <strong>Google</strong> — if you use guided meditations, Google&apos;s
+          Gemini service receives the meditation text to turn it into speech.
+          Google may keep that text for a limited time.
+        </li>
+        <li>
+          <strong>Brave Search</strong> — when your assistant searches the web,
+          Brave receives the search terms and may keep them for a limited time.
         </li>
         <li>
           <strong>Apple</strong> — if you subscribe through the App Store in our
@@ -90,66 +99,93 @@ export default function PrivacyPage() {
         We do not sell your personal data to advertisers or other third parties.
       </p>
 
-      <h2>5. PII Redaction Before AI Processing</h2>
+      <h3>Zero data retention with OpenRouter</h3>
       <p>
-        Before our servers send prompts to AI providers, we run an automated
-        detection step that replaces personally identifiable information in the
-        prompt&apos;s workspace context and tool-result portions with typed
-        placeholders (e.g. <code>[PERSON_1]</code>, <code>[EMAIL_2]</code>).
-        The categories we redact include names, email addresses, phone numbers,
-        postal addresses, dates of birth, payment card numbers, IBAN account
-        numbers, government ID numbers, IP addresses, passwords, and account,
-        tax, and social security numbers.
+        We reach most AI models through OpenRouter. The text requests we send
+        through it, for chat, background tasks and search over your notes,
+        require zero data retention (ZDR). This means OpenRouter may only pass
+        them to AI providers that do not store your prompts or the responses,
+        and that do not train on them. Two cases work differently:
       </p>
-
-      <h3>What gets redacted vs. what doesn&apos;t</h3>
-      <p>Each prompt sent to an AI provider is composed from two sources:</p>
       <ul>
         <li>
-          <strong>Background context</strong> — your journal entries, tasks,
-          calendar events, email tool results, and other workspace data the
-          assistant reads to be useful. This is where most third-party PII
-          lives (your contacts&apos; names and addresses, calendar attendees,
-          correspondence content) and is the primary target of our redaction
-          layer.
+          <strong>Voice messages</strong> are turned into text by a separate
+          OpenRouter service that this setting does not control.
         </li>
         <li>
-          <strong>Your direct messages</strong> to your assistant. These are
-          sent to the provider unmodified, because the assistant needs your
-          literal words to respond meaningfully — replacing names and contact
-          details in your own message with placeholders degrades responses.
+          <strong>Your own AI account.</strong> If you connect one, such as
+          Anthropic, that provider&apos;s terms with you apply instead.
+        </li>
+      </ul>
+
+      <h2>5. PII Redaction Before AI Processing</h2>
+      <p>
+        Before our servers send text to AI model providers, we run an automated
+        detection step that replaces personal details with typed placeholders
+        (e.g. <code>[PERSON_1]</code>, <code>[EMAIL_ADDRESS_2]</code>). It
+        applies to the messages you send your assistant and to the workspace
+        context it reads, such as your journal entries, tasks and calendar
+        events. The categories we look for include names, email addresses, phone
+        numbers, postal addresses, dates of birth, payment card numbers, bank
+        account and IBAN numbers, government ID, tax and social security
+        numbers, health plan and medical record numbers, IP addresses, and
+        passwords.
+      </p>
+
+      <h3>What is not replaced</h3>
+      <ul>
+        <li>
+          <strong>Files, photos and voice messages.</strong> When you send your
+          assistant a document, a photo or a voice message, the AI provider
+          receives its contents as they are. Please don&apos;t send a file with
+          details you would not want an AI provider to process.
+        </li>
+        <li>
+          <strong>Some details in email and calendar results.</strong> If you
+          connect an email or calendar account, names and street addresses that
+          are new to your assistant may be sent as they appear.
+        </li>
+        <li>
+          <strong>Your own name</strong>, so your assistant can address you.
+        </li>
+        <li>
+          <strong>Details your assistant needs to understand you</strong>, such
+          as employers, health conditions, and amounts of money.
         </li>
       </ul>
 
       <h3>How detection works</h3>
       <p>
         Detection runs entirely on our servers — no third-party redaction
-        service receives your data. We combine two methods: an{" "}
+        service receives your data. We combine two methods: a{" "}
         <a
-          href="https://huggingface.co/onbekend/nbhd-pii-model"
+          href="https://huggingface.co/LiquidAI/LFM2.5-Encoder-350M-PII-Detector"
           target="_blank"
           rel="noopener noreferrer"
         >
-          open-source machine learning model
+          publicly available machine learning model
         </a>{" "}
-        (released under Apache 2.0) that reads context to distinguish PII from
-        coincidental matches (e.g. &ldquo;Jordan&rdquo; the country vs. a
-        person), and deterministic checksum and format validation that catches
-        credit card and IBAN numbers regardless of surrounding text.
+        that reads context to distinguish personal details from coincidental
+        matches (e.g. &ldquo;Jordan&rdquo; the country vs. a person), and fixed
+        rules that catch payment card numbers, IBANs, email addresses, phone
+        numbers, and ID or account numbers that are named in the text (e.g.
+        &ldquo;account number&rdquo; followed by the number).
       </p>
 
       <h3>Limitations</h3>
       <p>
         No automated PII detector is perfect. Our model performs well on common
         PII formats but may miss unusual formats, transliterated names, niche
-        identifier schemes, or PII embedded in code or structured data. The
+        identifier schemes, or PII embedded in code or structured data. If the
+        model is temporarily unavailable, your message is still sent with only
+        the fixed rules applied, so names and addresses may not be replaced. The
         redaction layer is a meaningful reduction in third-party data
         exposure, not a guarantee that no PII will ever reach an AI provider.
       </p>
 
       <h3>Rehydration of responses</h3>
       <p>
-        Because workspace context is redacted with placeholders before reaching
+        Because personal details are replaced with placeholders before reaching
         the model, the model&apos;s responses come back with those same
         placeholders. To restore responses to readable form (your contacts&apos;
         real names instead of <code>[PERSON_1]</code>) before they&apos;re

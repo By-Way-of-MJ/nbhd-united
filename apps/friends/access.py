@@ -39,7 +39,7 @@ from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied as Forbidden
 from rest_framework.exceptions import ValidationError as BadRequest
 
-from apps.common.db_batch import ReadPlan, fetch_together, run_together
+from apps.common.db_batch import ReadPlan, RowCount, fetch_together, planned, run_together
 from apps.tenants.models import Tenant
 
 from .mission_actions import (
@@ -1035,32 +1035,35 @@ def _assistant_chat_memberships(viewer_id):
     )
 
 
-def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
+@planned
+def chat_absorb_pending_counts(viewer_tenant) -> ReadPlan:
     """Read-only (no cursor advance) — [{thread_id, from_handle, count}] for
     absorb-enabled threads with un-absorbed messages from the OTHER party. Feeds
     the envelope POINTER (never message text; USER.md is on the share)."""
     viewer_id = _tenant_id(viewer_tenant)
-    blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: skip blocked counterparts + self
-    out: list[dict] = []
+    blocked_ids = blocked_counterpart_ids(viewer_id, as_subquery=True)
     memberships = _assistant_chat_memberships(viewer_id).select_related("thread", "thread__friendship")
-    for membership in memberships:
-        count = (
+    yield [blocked_ids, memberships]
+    blocked = set(blocked_ids) | {viewer_id}  # PR10: skip blocked counterparts + self
+    counts = [
+        RowCount(
             FriendMessage.objects.filter(
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
             .exclude(seq__in=_reported_message_seqs(viewer_id))
-            .count()
         )
-        if count:
-            out.append(
-                {
-                    "thread_id": str(membership.thread_id),
-                    "from_handle": _owner_handle(_thread_other_party_id(membership.thread, viewer_id)),
-                    "count": count,
-                }
-            )
-    return out
+        for membership in memberships
+    ]
+    others = [_thread_other_party_id(membership.thread, viewer_id) for membership in memberships]
+    profiles = NeighborProfile.objects.filter(tenant_id__in=[o for o in others if o]).values_list("tenant_id", "handle")
+    yield [*counts, profiles]
+    handles = dict(profiles)
+    return [
+        {"thread_id": str(membership.thread_id), "from_handle": handles.get(other), "count": int(count)}
+        for membership, other, count in zip(memberships, others, counts)
+        if int(count)
+    ]
 
 
 def absorb_pending_chat(viewer_tenant) -> list[dict]:
@@ -2415,13 +2418,11 @@ def project_dependencies(goal):
     return SharedGoalStepDependency.objects.filter(blocker__shared_goal=goal, blocked__shared_goal=goal)
 
 
-def _own_goal_title(viewer, goal_id):
-    """Title of the VIEWER's own journal Goal (never another tenant's)."""
-    if not goal_id:
-        return None
+def _own_goal_titles(viewer, goal_ids):
+    """``(id, title)`` of the VIEWER's own journal Goals (never another tenant's)."""
     from apps.journal.models import Goal
 
-    return Goal.objects.filter(id=goal_id, tenant_id=_tenant_id(viewer)).values_list("title", flat=True).first()
+    return Goal.objects.filter(id__in=goal_ids, tenant_id=_tenant_id(viewer)).values_list("id", "title")
 
 
 def _step_snapshot_fields(row):
@@ -2431,26 +2432,46 @@ def _step_snapshot_fields(row):
     return fields
 
 
-def project_snapshot(goal, *, viewer):
+@planned
+def project_snapshot(goal, *, viewer) -> ReadPlan:
     """Eager control-plane data; mute and archive preferences are private to the viewer.
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
     """
     viewer_id = _tenant_id(viewer)
-    members = list(
-        mission_memberships()
-        .filter(shared_goal=goal)
-        .annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id)))
-        .values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked")
+    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
+    visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
+    memberships = mission_memberships().filter(shared_goal=goal)
+    members = memberships.annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id))).values(
+        "id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked"
     )
+    assignments = project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
+    milestone_rows = project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
+    profile_rows = NeighborProfile.objects.filter(tenant_id__in=memberships.values("tenant_id"))
+    own_goal_titles = _own_goal_titles(viewer, memberships.filter(tenant_id=viewer_id).values("linked_goal_id"))
+    step_rows = (
+        project_steps(goal)
+        .annotate(
+            notes_count=Count("notes", filter=visible_notes),
+            last_note_at=Max("notes__created_at", filter=visible_notes),
+        )
+        .values(
+            *STEP_COLUMNS,
+            "created_by_id",
+            "completed_by_id",
+            "review_set_by_id",
+            "reviewed_by_id",
+            hide_proof=Q(completed_by_id__in=blocked),
+        )
+    )
+    edges = project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)
+    yield [members, assignments, milestone_rows, profile_rows, own_goal_titles, step_rows, edges]
+
+    members, assignments = list(members), list(assignments)
     viewer_member = next((m for m in members if m["tenant_id"] == viewer_id and m["status"] == "active"), None)
     if viewer_member is None:
         raise NotFound("No such mission.")
     viewer_role, viewer_membership_id = viewer_member["role"], viewer_member["id"]
-    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
-    assignments = list(
-        project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
-    )
     assignments_by_step = {}
     for assignment in assignments:
         if assignment.pop("hide_note"):
@@ -2461,9 +2482,10 @@ def project_snapshot(goal, *, viewer):
             **{key: row[key] for key in MILESTONE_COLUMNS},
             "can_edit": goal.status != "achieved" and can_edit_milestone(viewer_role, viewer_id, row["created_by_id"]),
         }
-        for row in project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
+        for row in milestone_rows
     ]
-    profiles = {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in=[m["tenant_id"] for m in members])}
+    profiles = {p.tenant_id: p for p in profile_rows}
+    linked_goal_titles = dict(own_goal_titles)
     membership_by_tenant = {m["tenant_id"]: m["id"] for m in members}
     roster = []
     for member in members:
@@ -2486,10 +2508,9 @@ def project_snapshot(goal, *, viewer):
                 archived=member["archived_at"] is not None,
                 finish_asked=bool(member["finish_asked"]),
                 linked_goal_id=member["linked_goal_id"],
-                linked_goal_title=_own_goal_title(viewer, member["linked_goal_id"]),
+                linked_goal_title=linked_goal_titles.get(member["linked_goal_id"]),
             )
         roster.append(person)
-    visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     return {
         "mission_id": goal.id,
         "title": goal.title,
@@ -2512,19 +2533,7 @@ def project_snapshot(goal, *, viewer):
                 "reviewed_by_membership_id": membership_by_tenant.get(row["reviewed_by_id"]),
                 "review_set_by_membership_id": membership_by_tenant.get(row["review_set_by_id"]),
             }
-            for row in project_steps(goal)
-            .annotate(
-                notes_count=Count("notes", filter=visible_notes),
-                last_note_at=Max("notes__created_at", filter=visible_notes),
-            )
-            .values(
-                *STEP_COLUMNS,
-                "created_by_id",
-                "completed_by_id",
-                "review_set_by_id",
-                "reviewed_by_id",
-                hide_proof=Q(completed_by_id__in=blocked),
-            )
+            for row in step_rows
             for editable in [
                 goal.status != "achieved"
                 and can_edit_step(
@@ -2537,7 +2546,7 @@ def project_snapshot(goal, *, viewer):
             ]
         ],
         "assignments": assignments,
-        "edges": list(project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)),
+        "edges": list(edges),
     }
 
 
