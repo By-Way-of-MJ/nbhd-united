@@ -17,6 +17,7 @@ from .models import (
     FriendThread,
     FriendThreadMembership,
     NeighborProfile,
+    SharedGoal,
 )
 
 PROJECT_TEXT = "PROJECT_ONLY_TEXT_9f3a"
@@ -46,7 +47,8 @@ def _message(thread, sender, client_msg_id, text):
 
 
 def _other_kind_thread(sender, reader, kind, *, text):
-    thread = FriendThread.objects.create(kind=kind, created_by=sender)
+    shared_goal = SharedGoal.objects.create(title="Garden", created_by=sender) if kind == "project" else None
+    thread = FriendThread.objects.create(kind=kind, created_by=sender, shared_goal=shared_goal)
     FriendThreadMembership.objects.create(thread=thread, tenant=sender, user=sender.user, agent_absorb_enabled=True)
     reader_membership = FriendThreadMembership.objects.create(
         thread=thread, tenant=reader, user=reader.user, agent_absorb_enabled=True
@@ -176,7 +178,10 @@ class ProjectOnlyEnvelopeTest(TestCase):
         _profile(self.sender, "sender")
         _profile(self.reader, "reader")
         self.edge = _edge(self.sender, self.reader)
-        self.project_thread = FriendThread.objects.create(kind="project", created_by=self.sender)
+        shared_goal = SharedGoal.objects.create(title="Garden", created_by=self.sender)
+        self.project_thread = FriendThread.objects.create(
+            kind="project", created_by=self.sender, shared_goal=shared_goal
+        )
         FriendThreadMembership.objects.create(
             thread=self.project_thread, tenant=self.sender, user=self.sender.user, agent_absorb_enabled=True
         )
