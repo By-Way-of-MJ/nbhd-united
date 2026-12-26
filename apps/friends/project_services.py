@@ -15,6 +15,8 @@ from django.db.models import Max
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
+from apps.common.db_batch import ReadPlan, planned
+
 from . import access, plan_projection, public_contracts, services
 from .mission_actions import MissionAction as A
 from .models import FriendThread
@@ -94,13 +96,18 @@ def _check_step_version(step, data):
         raise Conflict({"detail": Conflict.default_detail, "version": step.version})
 
 
-def _plan_for_grant(tenant, grant):
+@planned
+def project_plan(tenant, goal) -> ReadPlan:
+    """The plan of a project the caller has already authorized ``tenant`` to read."""
     from apps.common.tenant_tz import tenant_tz
 
+    snapshot = yield from access.project_snapshot.plan(goal, viewer=tenant)
+    return plan_projection.build_plan(snapshot, today=timezone.now().astimezone(tenant_tz(tenant)).date())
+
+
+def _plan_for_grant(tenant, grant):
     goal, member = grant.goal, grant.member
-    plan = plan_projection.build_plan(
-        access.project_snapshot(goal, viewer=tenant), today=timezone.now().astimezone(tenant_tz(tenant)).date()
-    )
+    plan = project_plan(tenant, goal)
     plan.update(
         my_membership_id=str(member.id),
         my_role=member.role,

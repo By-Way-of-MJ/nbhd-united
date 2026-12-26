@@ -18,7 +18,8 @@ from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
 from apps.common.tenant_tz import tenant_tz
 from apps.orchestrator.envelope_registry import suppress_refresh
-from apps.pii.store_authoring import author_store_fields
+from apps.pii.alerts import batch_live_write_outcomes
+from apps.pii.store_authoring import author_store_fields, prepare_store_checks
 from apps.tenants.models import Tenant
 
 from .hashing import (
@@ -471,20 +472,23 @@ def replace_calendar_contexts(
         _assert_calendar_context_consents(snapshot, normalized)
 
         authored_by_key = {}
-        for row in normalized:
-            # Included + un-noted is the implicit default and therefore acts as
-            # a deletion marker when it appears in a replacement payload.
-            if row["included"] and not row["context_note"]:
-                continue
-            authored, receipts = author_store_fields(
-                snapshot,
-                row,
-                model_label="datebook.CalendarContext",
-                seam="datebook.owner.calendar_context.ingress",
-                writer="owner",
-            )
-            authored["pii_receipts"] = receipts
-            authored_by_key[(authored["entity_scope"], authored["calendar_fingerprint"])] = authored
+        authorable = [row for row in normalized if not (row["included"] and not row["context_note"])]
+        prepare_store_checks(snapshot, authorable, model_label="datebook.CalendarContext")
+        with batch_live_write_outcomes():
+            for row in normalized:
+                # Included + un-noted is the implicit default and therefore acts as
+                # a deletion marker when it appears in a replacement payload.
+                if row["included"] and not row["context_note"]:
+                    continue
+                authored, receipts = author_store_fields(
+                    snapshot,
+                    row,
+                    model_label="datebook.CalendarContext",
+                    seam="datebook.owner.calendar_context.ingress",
+                    writer="owner",
+                )
+                authored["pii_receipts"] = receipts
+                authored_by_key[(authored["entity_scope"], authored["calendar_fingerprint"])] = authored
 
     with suppress_refresh(), transaction.atomic():
         locked_tenant = _locked_tenant(tenant)
