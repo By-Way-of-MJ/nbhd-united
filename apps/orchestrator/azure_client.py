@@ -2619,6 +2619,61 @@ def list_tenant_container_app_names() -> list[str]:
     return names
 
 
+_ARM_ENDPOINT = "https://management.azure.com"
+_CONTAINER_APPS_API_VERSION = "2025-07-01"
+
+
+def _current_revision_is_active(container_name: str, *, timeout_seconds: float) -> bool:
+    """Ask Azure only about the app's current revision, not its whole history.
+
+    Listing revisions returns up to 100+ retained ones with full templates
+    (~120 MB per hourly drift sweep, measured 2026-12-25), which the web worker
+    then holds in memory. In single-revision mode only the newest revision, or
+    the last ready one while a newer one is failing, can be active, so reading
+    those answers the same question.
+
+    Safe to call from several threads: each call owns its login and connection
+    and closes both. Raises on any failed or unexpected reply, so an unreadable
+    app is never reported as asleep.
+    """
+    from urllib.parse import quote
+
+    import requests
+    from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
+
+    options = dict(connection_timeout=timeout_seconds, read_timeout=timeout_seconds, retry_total=0)
+    client_id = str(getattr(settings, "AZURE_PROVISIONER_CLIENT_ID", "") or "").strip()
+    credential = (
+        ManagedIdentityCredential(client_id=client_id, **options) if client_id else DefaultAzureCredential(**options)
+    )
+    app_url = (
+        f"{_ARM_ENDPOINT}/subscriptions/{settings.AZURE_SUBSCRIPTION_ID}"
+        f"/resourceGroups/{settings.AZURE_RESOURCE_GROUP}/providers/Microsoft.App/containerApps/{container_name}"
+    )
+    with credential, requests.Session() as session:
+        token = credential.get_token(f"{_ARM_ENDPOINT}/.default").token
+
+        def read(url: str) -> dict[str, Any]:
+            response = session.get(
+                url,
+                params={"api-version": _CONTAINER_APPS_API_VERSION},
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=timeout_seconds,
+                allow_redirects=False,
+            )
+            if response.status_code != 200:
+                raise RuntimeError(f"Azure container read failed with HTTP {response.status_code}")
+            return response.json()["properties"]
+
+        app = read(app_url)
+        if app["configuration"]["activeRevisionsMode"].lower() != "single":
+            raise RuntimeError("Container app is not in single-revision mode")
+        names = dict.fromkeys(name for name in (app["latestRevisionName"], app.get("latestReadyRevisionName")) if name)
+        if not names:
+            raise RuntimeError("Container app has no current revision")
+        return any(read(f"{app_url}/revisions/{quote(name, safe='')}")["active"] for name in names)
+
+
 def container_app_has_active_revision(container_name: str, *, timeout_seconds: float | None = None) -> bool:
     """Return True if the container app has at least one active revision.
 
@@ -2626,31 +2681,15 @@ def container_app_has_active_revision(container_name: str, *, timeout_seconds: f
     orphan reaper uses this to report which orphans were awake before
     hibernating them. Returns False in mock mode.
 
-    timeout_seconds opts into an isolated client with bounded per-page socket
-    waits and no retries; it is not a hard wall-clock deadline for the iterator.
+    timeout_seconds opts into a light read of the current revision only, with its
+    own login and connection, bounded socket waits per request and no retries; it
+    is not a hard wall-clock deadline for the whole check.
     """
     if _is_mock():
         return False
 
     if timeout_seconds is not None:
-        # The default RequestsTransport is explicitly NOT thread-safe. Bounded
-        # concurrent reads own both SDK and credential transports, then close
-        # them. Leave cached-client behavior unchanged for existing callers.
-        from azure.identity import DefaultAzureCredential, ManagedIdentityCredential
-        from azure.mgmt.appcontainers import ContainerAppsAPIClient
-
-        options = dict(connection_timeout=timeout_seconds, read_timeout=timeout_seconds, retry_total=0)
-        client_id = str(getattr(settings, "AZURE_PROVISIONER_CLIENT_ID", "") or "").strip()
-        credential = (
-            ManagedIdentityCredential(client_id=client_id, **options)
-            if client_id
-            else DefaultAzureCredential(**options)
-        )
-        with credential, ContainerAppsAPIClient(credential, settings.AZURE_SUBSCRIPTION_ID) as client:
-            revisions = client.container_apps_revisions.list_revisions(
-                settings.AZURE_RESOURCE_GROUP, container_name, timeout=timeout_seconds, **options
-            )
-            return any(getattr(rev, "active", False) for rev in revisions)
+        return _current_revision_is_active(container_name, timeout_seconds=timeout_seconds)
 
     client = get_container_client()
     revisions = client.container_apps_revisions.list_revisions(

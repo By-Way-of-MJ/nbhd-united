@@ -153,7 +153,7 @@ class EngineIndependentPresidioTests(SimpleTestCase):
         self.assertIs(liquid_patterns, deberta_patterns)
         self.assertEqual(
             set(liquid_patterns),
-            {"CREDIT_CARD", "IBAN_CODE", "EMAIL_ADDRESS", "PHONE_NUMBER"},
+            {"CREDIT_CARD", "IBAN_CODE", "EMAIL_ADDRESS", "PHONE_NUMBER", "ID_DOCUMENT", "ACCOUNT"},
         )
 
     def test_liquid_no_space_japanese_email_uses_engine_independent_presidio(self):

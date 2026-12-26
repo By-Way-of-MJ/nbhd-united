@@ -2319,6 +2319,24 @@ def reuse_detections():
         _detection_cache.reset(token)
 
 
+def _trim_to_number(text: str, start: int, end: int) -> tuple[int, int]:
+    """Drop digit-free words from the front of an ID/account span.
+
+    The model often reports the naming words too ("is D1234567", "MRN
+    00482913"). The shape check rejects a span holding prose, so without this a
+    number the model DID find was thrown away and sent to the provider. Amounts
+    ("is 500000 yen") and spans with under six digits ("photo 35x45mm") are
+    returned as they came, so the shape check still drops them.
+    """
+    from apps.pii.identifier_rules import is_followed_by_amount_word
+
+    span = text[start:end]
+    first = re.search(r"\S*\d", span)
+    if first is None or sum(ch.isdigit() for ch in span) < 6 or is_followed_by_amount_word(text, end):
+        return start, end
+    return start + first.start(), end
+
+
 def _detect_pii(
     text: str,
     entities: list[str],
@@ -2442,6 +2460,8 @@ def _detect_pii(
             # expansion could grab an adjacent digit.
             if snap_to_word_boundaries is not None and entity_type in ("PERSON", "LOCATION"):
                 start, end = snap_to_word_boundaries(text, start, end)
+            elif entity_type in ("ID_DOCUMENT", "ACCOUNT"):
+                start, end = _trim_to_number(text, start, end)
             results.append(
                 DetectedEntity(
                     entity_type=entity_type,
@@ -2455,9 +2475,10 @@ def _detect_pii(
     # both map to PERSON — merge into a single span covering "Sarah Chen")
     results = _merge_adjacent_spans(results, text)
 
-    # 2. Presidio regex — credit cards (Luhn), IBANs (checksum), emails (regex
-    # fallback). Runs over the placeholder-masked copy too, so a numeric
-    # recognizer can never latch onto a placeholder's counter digits.
+    # 2. Pattern rules — credit cards (Luhn), IBANs (checksum), emails (regex
+    # fallback), phones, and named ID/account numbers. Runs over the
+    # placeholder-masked copy too, so a numeric recognizer can never latch onto
+    # a placeholder's counter digits.
     pattern_recognizers = get_pattern_recognizers()
     for entity_type, recognizer in pattern_recognizers.items():
         if entity_type in entities:
@@ -2770,7 +2791,9 @@ def _filter_results(
     return filtered
 
 
-_PRESIDIO_STRUCTURED_TYPES = frozenset({"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IBAN_CODE"})
+_PRESIDIO_STRUCTURED_TYPES = frozenset(
+    {"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IBAN_CODE", "ID_DOCUMENT", "ACCOUNT"}
+)
 
 
 def _is_validated_presidio_span(result: DetectedEntity) -> bool:
