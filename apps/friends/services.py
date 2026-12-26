@@ -50,7 +50,7 @@ from .models import (
     compute_pair_key,
 )
 from .project_hygiene import UNTRUSTED_RULE, clean_payload, clean_text, fence
-from .public_contracts import mission_target
+from .public_contracts import mission_target, people_chat
 from .scrub import _content_hash
 
 if TYPE_CHECKING:
@@ -1637,15 +1637,20 @@ def _get_or_create_direct_thread(tenant, edge) -> FriendThread:
 
 def list_threads(tenant) -> list[dict]:
     # Old screens would show a project chat with no name.
-    memberships = FriendThreadMembership.objects.filter(
-        tenant=tenant, left_at__isnull=True, thread__kind__in=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
-    ).select_related("thread", "thread__friendship")
+    memberships = access.chat_memberships_with_preview(
+        tenant, kinds=(FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+    )
+    other_ids = set()
+    for membership in memberships:
+        membership.other_id = access._thread_other_party_id(membership.thread, tenant.id)
+        if membership.other_id:
+            other_ids.add(membership.other_id)
+    profiles = {profile.tenant_id: profile for profile in NeighborProfile.objects.filter(tenant_id__in=other_ids)}
     out: list[dict] = []
     for membership in memberships:
         thread = membership.thread
-        other_id = access._thread_other_party_id(thread, tenant.id)
-        profile = NeighborProfile.objects.filter(tenant_id=other_id).first() if other_id else None
-        last = access.latest_visible_message(thread, tenant.id)
+        profile = profiles.get(membership.other_id)
+        last = membership.last_visible
         out.append(
             {
                 "thread_id": str(thread.id),
@@ -1654,7 +1659,7 @@ def list_threads(tenant) -> list[dict]:
                 "handle": profile.handle if profile else None,
                 "avatar_hue": profile.avatar_hue if profile else 210,
                 "photo_url": access.photo_url(profile),
-                "unread": access.unread_count(thread, membership.last_read_seq, tenant.id),
+                "unread": membership.unread_total,
                 "last_message": (last.text[:80] if last else ""),
                 "last_message_at": last.created_at if last else None,
                 "muted": membership.muted,
@@ -1666,6 +1671,161 @@ def list_threads(tenant) -> list[dict]:
     epoch = datetime.min.replace(tzinfo=UTC)
     out.sort(key=lambda t: t["last_message_at"] or epoch, reverse=True)
     return out
+
+
+def list_people_chats(tenant, *, include_projects) -> list[dict]:
+    """Every direct, circle and project chat this person has with people."""
+    from .project_flags import project_chat_enabled
+
+    viewer_id = tenant.id
+    kinds = (FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+    if include_projects:
+        kinds = (*kinds, FriendThread.Kind.PROJECT)
+    memberships = access.chat_memberships_with_preview(tenant, kinds=kinds)
+    project_threads = {}
+    if include_projects:
+        project_threads = {
+            membership.thread.shared_goal_id: membership
+            for membership in memberships
+            if membership.thread.kind == FriendThread.Kind.PROJECT
+        }
+    projects = []
+    if include_projects:
+        projects = [
+            membership
+            for membership in access.projects_with_open_chat(
+                access.my_active_project_memberships(tenant, include_finished=True)
+            )
+            if project_chat_enabled(membership.shared_goal)
+        ]
+
+    entries = []
+    profile_ids = set()
+    for membership in memberships:
+        thread = membership.thread
+        if thread.kind == FriendThread.Kind.DIRECT:
+            edge = thread.friendship
+            if edge is None or edge.status != Friendship.Status.ACCEPTED:
+                continue
+            other_id = access._thread_other_party_id(thread, viewer_id)
+            if other_id:
+                profile_ids.add(other_id)
+            last = membership.last_visible
+            if last is not None:
+                profile_ids.add(last.sender_tenant_id)
+            entries.append(
+                (
+                    {
+                        "thread_id": str(thread.id),
+                        "kind": FriendThread.Kind.DIRECT,
+                        "title": "",
+                        "friendship_id": str(thread.friendship_id),
+                        "handle": None,
+                        "avatar_hue": None,
+                        "photo_url": None,
+                        "mission_id": None,
+                        "circle_id": None,
+                        "last_message": "",
+                        "last_author": None,
+                        "last_mine": False,
+                        "last_message_at": None,
+                        "created_at": thread.created_at,
+                        "unread": membership.unread_total,
+                        "muted": membership.muted,
+                        "archived": False,
+                    },
+                    other_id,
+                    last,
+                )
+            )
+        elif thread.kind == FriendThread.Kind.CIRCLE:
+            circle = thread.circle
+            last = membership.last_visible
+            if last is not None:
+                profile_ids.add(last.sender_tenant_id)
+            entries.append(
+                (
+                    {
+                        "thread_id": str(thread.id),
+                        "kind": FriendThread.Kind.CIRCLE,
+                        "title": circle.name,
+                        "friendship_id": None,
+                        "handle": None,
+                        "avatar_hue": circle.hue,
+                        "photo_url": None,
+                        "mission_id": None,
+                        "circle_id": str(circle.id),
+                        "last_message": "",
+                        "last_author": None,
+                        "last_mine": False,
+                        "last_message_at": None,
+                        "created_at": thread.created_at,
+                        "unread": membership.unread_total,
+                        "muted": membership.muted,
+                        "archived": False,
+                    },
+                    None,
+                    last,
+                )
+            )
+
+    for project_membership in projects:
+        goal = project_membership.shared_goal
+        thread_membership = project_threads.get(goal.id)
+        thread = thread_membership.thread if thread_membership is not None else None
+        last = thread_membership.last_visible if thread_membership is not None else None
+        if last is not None:
+            profile_ids.add(last.sender_tenant_id)
+        entries.append(
+            (
+                {
+                    "thread_id": str(thread.id) if thread is not None else None,
+                    "kind": FriendThread.Kind.PROJECT,
+                    "title": goal.title,
+                    "friendship_id": None,
+                    "handle": None,
+                    "avatar_hue": None,
+                    "photo_url": None,
+                    "mission_id": str(goal.id),
+                    "circle_id": None,
+                    "last_message": "",
+                    "last_author": None,
+                    "last_mine": False,
+                    "last_message_at": None,
+                    "created_at": thread.created_at if thread is not None else goal.created_at,
+                    "unread": thread_membership.unread_total if thread_membership is not None else 0,
+                    "muted": bool(
+                        project_membership.muted or (thread_membership is not None and thread_membership.muted)
+                    ),
+                    "archived": project_membership.archived_at is not None,
+                },
+                None,
+                last,
+            )
+        )
+
+    profiles = {}
+    if profile_ids:
+        profiles = {profile.tenant_id: profile for profile in NeighborProfile.objects.filter(tenant_id__in=profile_ids)}
+
+    rows = []
+    for row, friend_id, last in entries:
+        if friend_id is not None:
+            profile = profiles.get(friend_id)
+            row["title"] = profile.display_name if profile else "Neighbor"
+            row["handle"] = profile.handle if profile else None
+            row["avatar_hue"] = profile.avatar_hue if profile else 210
+            row["photo_url"] = access.photo_url(profile)
+        if last is not None:
+            sender = profiles.get(last.sender_tenant_id)
+            row["last_message"] = last.text[:80]
+            row["last_author"] = sender.display_name if sender else "Neighbor"
+            row["last_mine"] = last.sender_tenant_id == viewer_id
+            row["last_message_at"] = last.created_at
+        rows.append(people_chat(row))
+
+    rows.sort(key=lambda row: row["last_message_at"] or row["created_at"], reverse=True)
+    return rows
 
 
 def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
