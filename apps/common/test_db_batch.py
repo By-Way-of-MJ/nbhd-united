@@ -6,7 +6,18 @@ from django.db import DatabaseError, connection, transaction
 from django.db.models import Count
 from django.test import TestCase, TransactionTestCase, override_settings
 
-from apps.common.db_batch import fetch_together, run_together
+from apps.common.db_batch import (
+    AsService,
+    RowCount,
+    as_service,
+    fetch_together,
+    first_of,
+    first_row,
+    plan_of,
+    planned,
+    run_together,
+    side_by_side,
+)
 from apps.friends.models import Friendship, SkyMembership
 from apps.insights.models import AssistantInsight, TopicRegistry
 from apps.journal.models import Document, Goal, Task
@@ -93,6 +104,35 @@ class FetchTogetherTests(TestCase):
         with self.assertNumQueries(2):
             self.assertEqual(run_together(titles("open"), one_step(), titles("done")), [2, 3, 0])
 
+    def test_counts_match_ordinary_counts(self):
+        tasks = Task.objects.filter(tenant=self.tenant)
+        querysets = [tasks, tasks.filter(parent_goal=self.goal), tasks.filter(id__in=[])]
+        counts = [RowCount(queryset) for queryset in querysets]
+        with self.assertNumQueries(1):
+            fetch_together(*counts)
+            self.assertEqual([int(count) for count in counts], [3, 2, 0])
+        self.assertEqual(int(RowCount(tasks)), 3)  # also works on its own
+
+    def test_first_row_matches_first(self):
+        tasks = Task.objects.filter(tenant=self.tenant)
+        for queryset in (tasks.order_by("title"), Tenant.objects.all(), tasks.filter(id__in=[])):
+            self.assertEqual(first_of(first_row(queryset)), queryset.first())
+
+    def test_planned_functions_combine_and_still_work_alone(self):
+        @planned
+        def tasks_under(goal):
+            tasks = Task.objects.filter(tenant=self.tenant, parent_goal=goal)
+            yield [tasks]
+            return len(tasks)
+
+        def both():
+            counts = yield from side_by_side(tasks_under.plan(self.goal), tasks_under.plan(None))
+            return sum(counts)
+
+        self.assertEqual(tasks_under(self.goal), 2)
+        with self.assertNumQueries(1):
+            self.assertEqual(run_together(both(), tasks_under.plan(None), plan_of(str, 5)), [3, 1, "5"])
+
 
 class FetchTogetherContextTests(TransactionTestCase):
     """No outer transaction: this is where the pooler makes stale context dangerous."""
@@ -159,3 +199,59 @@ class FetchTogetherContextTests(TransactionTestCase):
             fetch_together(goals, broken, as_tenant=self.mine)
         self.assertEqual((_guc("app.tenant_id"), _guc("app.service_role")), ("", ""))
         self.assertEqual(list(goals), [])  # the connection and the queryset still work
+
+    def test_only_service_reads_get_the_service_context(self):
+        self._check_service_reads()
+
+    @override_settings(DB_FETCH_TOGETHER=False)
+    def test_only_service_reads_get_the_service_context_when_switched_off(self):
+        self._check_service_reads()
+
+    def _check_service_reads(self):
+        self._as_app_role()
+        set_rls_context(tenant_id=self.mine.id)
+        everyone, service_count = SkyMembership.objects.all(), RowCount(SkyMembership.objects.all())
+        own = SkyMembership.objects.order_by("pk")
+        fetch_together(AsService(everyone, service_count), own)
+        self.assertEqual((len(everyone), int(service_count)), (2, 2))
+        self.assertEqual([row.viewer_tenant_id for row in own], [self.mine.id])
+        with transaction.atomic():
+            fetch_together(AsService(SkyMembership.objects.all()))
+            self.assertEqual(_guc("app.service_role"), "")
+
+        def plan():
+            rows = SkyMembership.objects.all()
+            yield [rows]
+            return len(rows)
+
+        self.assertEqual(run_together(as_service(plan()), plan()), [2, 1])
+
+    def test_one_failing_plan_does_not_spoil_the_others(self):
+        Document.objects.create(tenant=self.mine, kind=Document.Kind.GOAL, slug="g", title="G")
+
+        def count(queryset):
+            yield [queryset]
+            return len(queryset)
+
+        def recovers(queryset):
+            try:
+                yield [queryset]
+            except DatabaseError:
+                return "handled"
+
+        def broken():
+            return Document.objects.extra(select={"boom": "1/0"}).filter(tenant=self.mine)
+
+        def python_error():
+            yield []
+            raise ValueError("boom")
+
+        documents = Document.objects.filter(tenant=self.mine)
+        good, bad, handled, error = run_together(
+            count(documents), count(broken()), recovers(broken()), python_error(), return_exceptions=True
+        )
+        self.assertEqual((good, handled), (1, "handled"))
+        self.assertIsInstance(bad, DatabaseError)
+        self.assertIsInstance(error, ValueError)
+        with self.assertRaises(DatabaseError):
+            run_together(count(documents.all()), count(broken()))

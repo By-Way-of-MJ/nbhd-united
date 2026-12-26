@@ -8,6 +8,8 @@ from datetime import date as _date
 from datetime import timedelta
 from typing import Any
 
+from apps.common.db_batch import ReadPlan, planned
+
 from .cardio import emit_prescription_shape, materialize_prescription
 from .set_contract import METRIC_HOLD_TIME, set_metric
 
@@ -1004,7 +1006,8 @@ _TRENDS_WINDOW_DAYS = 28
 _PR_UNIT = {"est_1rm": " kg", "distance": " km", "hold_s": " s", "reps": " reps"}
 
 
-def weekly_trends(tenant) -> dict:
+@planned
+def weekly_trends(tenant) -> ReadPlan:
     """Structured workout aggregates over the last 4 weeks, or ``{}`` if none.
 
     Returns volume (7d + 28d sessions/minutes), frequency-by-category,
@@ -1014,7 +1017,7 @@ def weekly_trends(tenant) -> dict:
     """
     from datetime import timedelta
 
-    from django.db.models import Count, Max, Sum
+    from django.db.models import Count, Max, Q, Sum
 
     from apps.common.tenant_tz import tenant_today
 
@@ -1028,34 +1031,39 @@ def weekly_trends(tenant) -> dict:
 
     done = Workout.objects.filter(tenant=tenant, status=WorkoutStatus.DONE, date__gte=start_28, date__lte=today)
 
-    def _vol(qs) -> tuple[int, int]:
-        agg = qs.aggregate(n=Count("id"), mins=Sum("duration_minutes"))
-        return agg["n"] or 0, agg["mins"] or 0
-
-    sessions_28, minutes_28 = _vol(done)
-    if sessions_28 == 0:
-        return {}
-
-    sessions_7, minutes_7 = _vol(done.filter(date__gte=start_7))
-    minutes_prior_7 = (
-        done.filter(date__gte=prior_7_start, date__lte=prior_7_end).aggregate(mins=Sum("duration_minutes"))["mins"] or 0
-    )
-
-    by_category = list(
+    # One row per category; the totals are sums over them.
+    last_7 = Q(date__gte=start_7)
+    prior_7 = Q(date__gte=prior_7_start, date__lte=prior_7_end)
+    categories = (
         done.values("category")
-        .annotate(count=Count("id"), minutes=Sum("duration_minutes"))
+        .annotate(
+            count=Count("id"),
+            minutes=Sum("duration_minutes"),
+            last=Max("date"),
+            sessions_7=Count("id", filter=last_7),
+            minutes_7=Sum("duration_minutes", filter=last_7),
+            minutes_prior_7=Sum("duration_minutes", filter=prior_7),
+        )
         .order_by("-count", "-minutes")
     )
-
-    recency_days = {
-        row["category"]: (today - row["last"]).days for row in done.values("category").annotate(last=Max("date"))
-    }
-
-    recent_pr_rows = list(
+    recent_pr_rows = (
         PersonalRecord.objects.filter(tenant=tenant, date__gte=start_28)
         .select_related("workout")
         .order_by("-date", "-value")[:3]
     )
+    yield [categories, recent_pr_rows]
+
+    def _total(field: str) -> int:
+        return sum(row[field] or 0 for row in categories)
+
+    sessions_28, minutes_28 = _total("count"), _total("minutes")
+    if sessions_28 == 0:
+        return {}
+
+    sessions_7, minutes_7 = _total("sessions_7"), _total("minutes_7")
+    minutes_prior_7 = _total("minutes_prior_7")
+    by_category = [{key: row[key] for key in ("category", "count", "minutes")} for row in categories]
+    recency_days = {row["category"]: (today - row["last"]).days for row in categories}
     recent_prs = [
         {
             "exercise_name": pr.exercise_name,
@@ -1088,13 +1096,14 @@ def weekly_trends(tenant) -> dict:
     }
 
 
-def weekly_trends_digest(tenant) -> str:
+@planned
+def weekly_trends_digest(tenant) -> ReadPlan:
     """Terse markdown rendering of :func:`weekly_trends` for USER.md, or "".
 
     Kept to ~4 lines — this rides inside the char-capped ``fuel`` envelope
     section, so it must out-earn the raw session rows it replaces.
     """
-    t = weekly_trends(tenant)
+    t = yield from weekly_trends.plan(tenant)
     if not t:
         return ""
 

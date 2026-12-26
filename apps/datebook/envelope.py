@@ -6,6 +6,7 @@ from datetime import UTC, datetime, time, timedelta
 
 from django.db.models import Q
 
+from apps.common.db_batch import ReadPlan, RowCount, first_of, first_row, planned, side_by_side
 from apps.common.tenant_tz import tenant_today, tenant_tz
 from apps.orchestrator.envelope_registry import register_section
 
@@ -23,13 +24,14 @@ def _time_label(value: datetime, *, end_of_day: bool = False) -> str:
     return "24:00" if end_of_day and value.time() == time.min else value.strftime("%H:%M")
 
 
-def _busy_blocks(tenant) -> list[str]:
+@planned
+def _busy_blocks(tenant) -> ReadPlan:
     today = tenant_today(tenant)
     tz = tenant_tz(tenant)
     end_day = today + timedelta(days=_DAY_COUNT)
     start_at = datetime.combine(today, time.min, tzinfo=tz).astimezone(UTC)
     end_at = datetime.combine(end_day, time.min, tzinfo=tz).astimezone(UTC)
-    events = list(
+    events = (
         MirrorEvent.objects.filter(tenant=tenant, active=True)
         .filter(
             event_window_filter(
@@ -41,6 +43,7 @@ def _busy_blocks(tenant) -> list[str]:
         )
         .order_by("id")[:_QUERY_CAP]
     )
+    yield [events]
     by_day: dict = {today + timedelta(days=offset): [] for offset in range(_DAY_COUNT)}
     for event in events:
         for day, blocks in by_day.items():
@@ -83,27 +86,37 @@ def _busy_blocks(tenant) -> list[str]:
     return lines
 
 
-def _reminder_counts(tenant) -> tuple[int, int]:
+@planned
+def _reminder_counts(tenant) -> ReadPlan:
+    """``(overdue, due today)``."""
     today = tenant_today(tenant)
     tz = tenant_tz(tenant)
     day_start = datetime.combine(today, time.min, tzinfo=tz).astimezone(UTC)
     day_end = datetime.combine(today + timedelta(days=1), time.min, tzinfo=tz).astimezone(UTC)
     base = MirrorReminder.objects.filter(tenant=tenant, active=True, completed=False)
-    overdue = base.filter(
-        Q(due_kind=DueKind.ALL_DAY, due_date__lt=today)
-        | Q(due_kind=DueKind.ZONED, zoned_due_at__lt=day_start)
-        | Q(due_kind=DueKind.FLOATING, floating_due_date__lt=today)
-    ).count()
-    due_today = base.filter(
-        Q(due_kind=DueKind.ALL_DAY, due_date=today)
-        | Q(due_kind=DueKind.ZONED, zoned_due_at__gte=day_start, zoned_due_at__lt=day_end)
-        | Q(due_kind=DueKind.FLOATING, floating_due_date=today)
-    ).count()
-    return overdue, due_today
+    overdue = RowCount(
+        base.filter(
+            Q(due_kind=DueKind.ALL_DAY, due_date__lt=today)
+            | Q(due_kind=DueKind.ZONED, zoned_due_at__lt=day_start)
+            | Q(due_kind=DueKind.FLOATING, floating_due_date__lt=today)
+        )
+    )
+    due_today = RowCount(
+        base.filter(
+            Q(due_kind=DueKind.ALL_DAY, due_date=today)
+            | Q(due_kind=DueKind.ZONED, zoned_due_at__gte=day_start, zoned_due_at__lt=day_end)
+            | Q(due_kind=DueKind.FLOATING, floating_due_date=today)
+        )
+    )
+    yield [overdue, due_today]
+    return int(overdue), int(due_today)
 
 
-def _freshness_line(tenant) -> str:
-    gateway = DatebookGateway.objects.filter(tenant=tenant, status=DatebookGateway.Status.ACTIVE).first()
+@planned
+def _freshness_line(tenant) -> ReadPlan:
+    gateways = first_row(DatebookGateway.objects.filter(tenant=tenant, status=DatebookGateway.Status.ACTIVE))
+    yield [gateways]
+    gateway = first_of(gateways)
     if gateway is None:
         return "- Sync: gateway unavailable; Calendar unavailable, synced never; Reminders unavailable, synced never"
     event_sync = gateway.events_last_complete_sync_at.isoformat() if gateway.events_last_complete_sync_at else "never"
@@ -123,10 +136,13 @@ def _freshness_line(tenant) -> str:
     refresh_on=(MirrorEvent, MirrorReminder),
     order=45,
 )
-def render_datebook(tenant, *, max_chars: int = _HARD_BUDGET) -> str:
+@planned
+def render_datebook(tenant, *, max_chars: int = _HARD_BUDGET) -> ReadPlan:
     """Render no content fields: only busy metadata, counts, and absolute freshness."""
 
-    overdue, due_today = _reminder_counts(tenant)
+    (overdue, due_today), freshness_line, busy_lines = yield from side_by_side(
+        _reminder_counts.plan(tenant), _freshness_line.plan(tenant), _busy_blocks.plan(tenant)
+    )
     prefix = [
         "These blocks are availability metadata only — no titles, not answerable content.",
         "For ANY question about calendar, schedule, events, availability, birthdays, reminders, "
@@ -142,9 +158,8 @@ def render_datebook(tenant, *, max_chars: int = _HARD_BUDGET) -> str:
     ]
     suffix = [
         f"- Reminders: {overdue} overdue; {due_today} due today",
-        _freshness_line(tenant),
+        freshness_line,
     ]
-    busy_lines = _busy_blocks(tenant)
     budget = max(0, min(max_chars, _HARD_BUDGET))
 
     body = "\n".join([*prefix, *busy_lines, *suffix])
