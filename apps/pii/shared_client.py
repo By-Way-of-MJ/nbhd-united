@@ -263,7 +263,7 @@ class SharedPiiPipeline:
         self._log_call(outcome="ok", started=started, text_length=text_length, span_count=len(spans))
         return spans
 
-    def prepare(self, texts: list[str], *, scope: str) -> int:
+    def prepare(self, texts: list[str], *, scope: str, background: bool = False) -> int:
         """Ask the server to read short texts together, ahead of their own checks.
 
         This only warms the server's remembered answers. Every text still gets its
@@ -278,8 +278,13 @@ class SharedPiiPipeline:
         prepared = 0
         outcome = "ok"
         try:
+            fields: dict[str, Any] = {"texts": wanted, "scope": scope}
             deadline = started + min(self.deadline_s, _PREPARE_DEADLINE_S)
-            response = self._exchange({"texts": wanted, "scope": scope}, "prepared", deadline)
+            if background:
+                # Nobody is waiting, so let every chat message and save go first.
+                fields["priority"] = "background"
+                deadline = started + _env_float("PII_BACKGROUND_DEADLINE_S", 30.0)
+            response = self._exchange(fields, "prepared", deadline)
             prepared = response["prepared"]
             if type(prepared) is not int or not 0 <= prepared <= len(wanted):
                 raise SharedPiiError("shared detector returned an invalid count", outcome="bad_response")

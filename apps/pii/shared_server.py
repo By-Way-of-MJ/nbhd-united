@@ -544,12 +544,15 @@ class SharedDetectorServer:
         """
         started = time.monotonic()
         assert job.texts is not None
-        size = self._run_size(job.texts)
-        batch, rest = job.texts[:size], job.texts[size:]
+        # A save may have had some of these answered while this job waited.
+        texts = [text for text in job.texts if self._answers.get(job.scope, text) is None]
+        size = self._run_size(texts)
+        batch, rest = texts[:size], texts[size:]
         prepared = 0
         exception_name = None
         try:
-            for text, raw_spans in zip(batch, self._pipeline.predict_batch(batch), strict=True):
+            answers = self._pipeline.predict_batch(batch) if batch else []
+            for text, raw_spans in zip(batch, answers, strict=True):
                 if raw_spans is not None and len(raw_spans) <= MAX_SPANS:
                     self._answers.put(job.scope, text, [self._normalize_span(span, len(text)) for span in raw_spans])
                     prepared += 1
@@ -737,7 +740,7 @@ class SharedDetectorServer:
             return "bad_request"
         preparing = "texts" in request
         if preparing:
-            if set(request) != {"v", "engine", "texts", "ttl_ms", "scope"}:
+            if set(request) - {"priority"} != {"v", "engine", "texts", "ttl_ms", "scope"}:
                 return "bad_request"
         elif set(request) - {"priority", "scope"} != {"v", "engine", "text", "ttl_ms"}:
             return "bad_request"

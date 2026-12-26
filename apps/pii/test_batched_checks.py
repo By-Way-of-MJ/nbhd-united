@@ -5,14 +5,15 @@ from __future__ import annotations
 import os
 import re
 import threading
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
+from rest_framework.test import APIClient
 
 from apps.datebook import services as datebook_services
 from apps.datebook.models import DatebookGateway
@@ -20,7 +21,7 @@ from apps.datebook.test_calendar_context import _context, _ready_tenant
 from apps.fuel.models import Workout
 from apps.fuel.serializers import WorkoutSerializer
 from apps.fuel.test_workout_save_authoring import live_detail
-from apps.pii import shared_server
+from apps.pii import shared_server, store_authoring
 from apps.pii.golden_check import run_batch_parity_check
 from apps.pii.liquid_engine import _LiquidPiiPipeline
 from apps.pii.shared_client import PREPARE_MAX_CHARS, PREPARE_MAX_TEXTS, SharedPiiPipeline
@@ -28,6 +29,7 @@ from apps.pii.store_authoring import prepare_store_checks
 from apps.pii.test_answer_cache import running_detector
 from apps.pii.test_shared_detector import _raw_request
 from apps.tenants.models import Tenant, User
+from apps.tenants.test_utils import seed_internal_key
 
 UNSURE = "?"
 
@@ -194,7 +196,7 @@ class PrepareRequestTests(SimpleTestCase):
         bad = [
             {k: v for k, v in good.items() if k != "scope"},
             {**good, "text": "one"},
-            {**good, "priority": "background"},
+            {**good, "priority": "urgent"},
             {**good, "texts": []},
             {**good, "texts": "one"},
             {**good, "texts": ["one", 2]},
@@ -203,6 +205,8 @@ class PrepareRequestTests(SimpleTestCase):
         ]
         with running_detector(liquid(), engine="liquid") as (client, _server):
             self.assertEqual(_raw_request(client.socket_path, good)["prepared"], 2)
+            background = {**good, "texts": ["three", "four"], "priority": "background"}
+            self.assertEqual(_raw_request(client.socket_path, background)["prepared"], 2)
             for request in bad:
                 with self.subTest(request=str(request)[:80]):
                     self.assertEqual(_raw_request(client.socket_path, request), {"v": 1, "error": "bad_request"})
@@ -330,3 +334,131 @@ class PreparedSaveTests(TestCase):
         self.assertEqual(len(rows), 4)
         # Four titles, four notes and one shared source name, in a single run.
         self.assertEqual([shape[0] for shape in model.shapes], [9])
+
+
+class CheckAheadTests(TestCase):
+    """The assistant's text is read before its owner saves it."""
+
+    def setUp(self):
+        store_authoring._ahead_started.clear()
+        self.tenant = Tenant.objects.create(
+            user=User.objects.create_user(username="check-ahead", password="x"),
+            layer1_placeholder_writes=True,
+            pii_entity_map={"[PERSON_1]": {"name": "Anna Field"}},
+        )
+        detail = live_detail()
+        detail["notes"] = "train with [PERSON_1] today"
+        self.workout = Workout.objects.create(
+            tenant=self.tenant,
+            date="2026-12-26",
+            category="strength",
+            status="planned",
+            activity="Full body",
+            notes="n" * 600,
+            detail_json=detail,
+        )
+        self.api = APIClient()
+        self.api.force_authenticate(self.tenant.user)
+        self.url = f"/api/v1/fuel/workouts/{self.workout.pk}/"
+
+    def detector(self, model):
+        @contextmanager
+        def running():
+            with (
+                running_detector(liquid(model), engine="liquid") as (client, server),
+                patch("apps.pii.engine.get_pii_pipeline", return_value=client),
+            ):
+                yield client, server
+
+        return running()
+
+    def test_saving_an_opened_workout_needs_no_model_run(self):
+        model = FakeModel()
+        with self.detector(model):
+            opened = self.api.get(self.url)
+            self.assertEqual(opened.status_code, 200)
+            self.assertEqual(opened.data["detail_json"]["notes"], "train with Anna Field today")
+            runs = len(model.shapes)
+            self.assertGreater(runs, 0)
+            fields = {key: opened.data[key] for key in ("activity", "notes", "detail_json")}
+            saved = self.api.patch(self.url, fields, format="json")
+            self.assertEqual(saved.status_code, 200, saved.data)
+            self.assertEqual(len(model.shapes), runs)
+            # New words are still checked.
+            fields["activity"] = "Full body with a new friend"
+            self.api.patch(self.url, fields, format="json")
+            self.assertEqual(len(model.shapes), runs + 1)
+        self.workout.refresh_from_db()
+        self.assertEqual(self.workout.detail_json["notes"], "train with [PERSON_1] today")
+        self.assertEqual(self.workout.pii_receipts["activity"]["state"], "placeholder")
+
+    def test_opening_never_changes_the_row(self):
+        before = Workout.objects.filter(pk=self.workout.pk).values().get()
+        with self.detector(FakeModel()):
+            self.api.get(self.url)
+        self.assertEqual(Workout.objects.filter(pk=self.workout.pk).values().get(), before)
+
+    def test_background_thread_needs_no_database(self):
+        with self.detector(FakeModel()) as (_client, server), self.assertNumQueries(0):
+            store_authoring.check_store_ahead(self.tenant, self.workout, model_label="fuel.Workout")
+            self.assertIsNotNone(server._answers.get(str(self.tenant.pk), "Full body"))
+
+    def test_runs_once_per_version_and_at_background_priority(self):
+        with self.detector(FakeModel()) as (client, _server), patch.object(client, "_exchange") as exchange:
+            exchange.return_value = {"prepared": 0, "spans": []}
+            self.api.get(self.url)
+            calls = exchange.call_count
+            self.assertGreater(calls, 0)
+            self.assertTrue(all(call.args[0]["priority"] == "background" for call in exchange.call_args_list))
+            self.api.get(self.url)
+            self.assertEqual(exchange.call_count, calls)
+            self.workout.save()
+            self.api.get(self.url)
+            self.assertGreater(exchange.call_count, calls)
+
+    def test_very_long_text_waits_for_the_save(self):
+        self.workout.notes = "n" * 1001
+        self.workout.save()
+        with self.detector(FakeModel()) as (client, _server), patch.object(client, "_exchange") as exchange:
+            exchange.return_value = {"prepared": 0, "spans": []}
+            self.api.get(self.url)
+        sent = [call.args[0].get("text", "") for call in exchange.call_args_list]
+        self.assertGreater(len(sent), 1)
+        self.assertLessEqual(max(map(len, sent)), 1000)
+
+    def test_off_switches_and_failures_leave_opening_untouched(self):
+        for name in ("PII_CHECK_AHEAD", "PII_SHARED_CACHE_MAX"):
+            with (
+                self.subTest(name=name),
+                patch.dict(os.environ, {name: "0"}),
+                patch("apps.pii.engine.get_pii_pipeline") as pipeline,
+            ):
+                store_authoring.check_store_ahead(self.tenant, self.workout, model_label="fuel.Workout")
+                pipeline.assert_not_called()
+        with (
+            patch("apps.pii.engine.get_pii_pipeline", side_effect=RuntimeError("Anna Field")),
+            self.assertLogs("apps.pii.store_authoring", "WARNING") as logs,
+        ):
+            self.assertEqual(self.api.get(self.url).status_code, 200)
+        self.assertNotIn("Anna", "".join(logs.output))
+        with patch("apps.pii.store_authoring.registered_store", side_effect=RuntimeError("Anna Field")):
+            self.workout.save()
+            store_authoring.check_store_ahead(self.tenant, self.workout, model_label="fuel.Workout")
+        # Every path gave its slot back.
+        self.assertTrue(store_authoring._ahead_slots.acquire(blocking=False))
+        self.assertTrue(store_authoring._ahead_slots.acquire(blocking=False))
+        store_authoring._ahead_slots.release(2)
+
+    @override_settings(NBHD_INTERNAL_API_KEY="shared-key")
+    def test_assistant_logged_workout_is_read_ahead(self):
+        seed_internal_key(self.tenant, key="shared-key")
+        with patch("apps.fuel.runtime_views.check_store_ahead") as ahead:
+            response = APIClient().post(
+                f"/api/v1/fuel/runtime/{self.tenant.pk}/log/",
+                {"category": "run", "status": "done", "activity": "Easy run"},
+                format="json",
+                HTTP_X_NBHD_INTERNAL_KEY="shared-key",
+                HTTP_X_NBHD_TENANT_ID=str(self.tenant.pk),
+            )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(ahead.call_args.kwargs, {"model_label": "fuel.Workout"})

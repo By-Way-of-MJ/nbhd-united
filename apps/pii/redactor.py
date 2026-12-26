@@ -972,8 +972,12 @@ def _is_common_word_span(matched_lower: str, at_sentence_start: bool) -> bool:
     return all(token in _COMMON_WORD_STOPLIST or token in _NAME_COLLISION_STOPLIST for token in tokens)
 
 
+@lru_cache(maxsize=4096)
 def _is_degenerate_span(text: str) -> bool:
     """True for spans too short or too featureless to be real PII.
+
+    Cached because every authored field asks this about the tenant's whole name
+    list, and the answer depends on nothing but the text.
 
     A stripped span under 3 chars, or one with no letter and no digit, is
     almost always a mis-detected fragment (a single letter, ``_``, ``[``,

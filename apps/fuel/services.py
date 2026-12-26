@@ -934,59 +934,78 @@ def aggregate_calisthenics_progress(workouts) -> dict:
 
 def detect_prs(tenant, workout) -> list[dict]:
     """Detect personal records from a workout. Returns list of new PRs created."""
+    from django.db.models import Max
+
     from .models import PersonalRecord
 
     if workout.status != "done":
         return []
 
-    new_prs = []
+    if workout.category != "strength":
+        return []
 
-    if workout.category == "strength":
-        for ex in (workout.detail_json or {}).get("exercises", []):
-            name = ex.get("name", "").strip()
-            if not name:
-                continue
-            top_1rm = max(
-                (est_1rm(s.get("weight", 0), s.get("reps", 0)) for s in ex.get("sets", [])),
-                default=0,
-            )
-            if top_1rm <= 0:
-                continue
+    from decimal import Decimal
 
-            from decimal import Decimal
+    # Estimates first, so every exercise's previous best is read in one trip and
+    # every new record is written in another, however long the workout is.
+    estimates: list[tuple[str, Decimal]] = []
+    for ex in (workout.detail_json or {}).get("exercises", []):
+        name = ex.get("name", "").strip()
+        if not name:
+            continue
+        top_1rm = max(
+            (est_1rm(s.get("weight", 0), s.get("reps", 0)) for s in ex.get("sets", [])),
+            default=0,
+        )
+        if top_1rm > 0:
+            estimates.append((name, Decimal(str(top_1rm))))
+    if not estimates:
+        return []
 
-            top_decimal = Decimal(str(top_1rm))
-
-            # Check previous best
-            prev = (
-                PersonalRecord.objects.filter(tenant=tenant, exercise_name=name, metric="est_1rm")
-                .order_by("-value")
-                .first()
-            )
-            prev_value = prev.value if prev else None
-
-            if prev_value is None or top_decimal > prev_value:
-                pr = PersonalRecord.objects.create(
+    best: dict[str, Decimal] = dict(
+        PersonalRecord.objects.filter(
+            tenant=tenant, exercise_name__in={name for name, _ in estimates}, metric="est_1rm"
+        )
+        .order_by()
+        .values("exercise_name")
+        .annotate(best=Max("value"))
+        .values_list("exercise_name", "best")
+    )
+    records = []
+    for name, value in estimates:
+        previous = best.get(name)
+        if previous is None or value > previous:
+            records.append(
+                PersonalRecord(
                     tenant=tenant,
                     workout=workout,
                     exercise_name=name,
                     category="strength",
-                    value=top_decimal,
-                    previous_value=prev_value,
+                    value=value,
+                    previous_value=previous,
                     metric="est_1rm",
                     date=workout.date,
                 )
-                new_prs.append(
-                    {
-                        "exercise": name,
-                        "value": float(pr.value),
-                        "previous": float(prev_value) if prev_value else None,
-                        "metric": pr.metric,
-                        "display": format_pr_display(pr),
-                    }
-                )
+            )
+            # The same exercise can appear twice in one session.
+            best[name] = value
+    if records:
+        from apps.common.cache import bump_tags
 
-    return new_prs
+        PersonalRecord.objects.bulk_create(records)
+        # bulk_create sends no post_save, which is what normally refreshes these reads.
+        bump_tags(tenant.id, ["fuel"])
+
+    return [
+        {
+            "exercise": pr.exercise_name,
+            "value": float(pr.value),
+            "previous": float(pr.previous_value) if pr.previous_value else None,
+            "metric": pr.metric,
+            "display": format_pr_display(pr),
+        }
+        for pr in records
+    ]
 
 
 # --------------------------------------------------------------------------

@@ -133,6 +133,15 @@ chat waits for one run at most. `golden_check` proves batched and single answers
 match on the built image before every deploy. `PII_SHARED_BATCH_MAX=0` turns
 batching off.
 
+Text the assistant writes is stored without a model check (the hourly sweep does
+that later), so the owner's first save of it would wait for all of it.
+`check_store_ahead` therefore reads a workout when the assistant logs it and when
+its owner opens it: in a thread, at background priority, filling only the
+remembered answers. The save still checks everything itself. Texts over 1,000
+characters are left for the save, since a running check cannot be interrupted.
+Answers live in one replica's sidecar, so a save that lands on another replica
+gets no head start. `PII_CHECK_AHEAD=0` turns this off.
+
 The sidecar still has ONE inference worker and the same `PII_SHARED_QUEUE_MAX`
 capacity. Requests may include `priority="foreground"` or `"background"`; omitted
 priority means foreground for old clients. At each dequeue, the oldest foreground
