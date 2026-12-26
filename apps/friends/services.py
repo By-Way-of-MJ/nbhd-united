@@ -72,6 +72,7 @@ DEFAULT_INVITE_DAYS = 14
 # way (and caps the fan-out of any one account). Checked when an action would
 # GROW the actor's accepted-edge count (wave send / invite claim).
 MAX_NEIGHBORS = 150
+PROJECT_CHAT_TEXT_LIMIT = 4000
 _AT_MAX_NEIGHBORS_MSG = (
     "You've reached the maximum of 150 neighbors. Your Neighborhood is meant to be people you "
     "actually know — remove a neighbor to make room for a new one."
@@ -1679,6 +1680,8 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     text = (text or "").strip()
     if not text:
         raise ValidationError("Message text is required.")
+    if thread.kind == FriendThread.Kind.PROJECT and len(text) > PROJECT_CHAT_TEXT_LIMIT:
+        raise ValidationError("Messages can be up to 4,000 characters.")
     if not (client_msg_id or "").strip():
         raise ValidationError("client_msg_id is required.")
 
@@ -1695,12 +1698,23 @@ def send_friend_message(tenant, user, thread_id, client_msg_id, text) -> tuple:
     return message, created
 
 
-def get_thread_messages(tenant, thread_id, cursor, limit) -> dict:
+def delete_friend_message(tenant, thread_id, public_id):
+    """Delete the caller's own message in a project chat."""
+    thread = access.assert_participant(tenant, thread_id, A.CHAT_DELETE)
+    if thread.kind != FriendThread.Kind.PROJECT:
+        raise NotFound("No such message.")
+    return access.delete_own_project_message(tenant, thread, public_id)
+
+
+def get_thread_messages(tenant, thread_id, cursor, limit, window=False) -> dict:
     from . import feed
 
     thread = access.assert_participant(tenant, thread_id)
     items, next_cursor = feed.build_thread_page(tenant, thread, cursor=cursor, limit=limit)
-    return {"messages": items, "next_cursor": next_cursor}
+    response = {"messages": items, "next_cursor": next_cursor}
+    if window and thread.kind == FriendThread.Kind.PROJECT:
+        response["window"] = access.visible_message_window(thread, tenant)
+    return response
 
 
 def mark_thread_read(tenant, thread_id) -> dict:

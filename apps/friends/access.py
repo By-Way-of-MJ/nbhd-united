@@ -811,6 +811,38 @@ def assert_participant(viewer_tenant, thread_id, action=A.CHAT) -> FriendThread:
     return thread
 
 
+def live_thread_kind(tenant, thread_id):
+    """Kind of a thread the caller is a live member of, else None."""
+    try:
+        return (
+            FriendThreadMembership.objects.filter(
+                thread_id=thread_id,
+                tenant_id=_tenant_id(tenant),
+                left_at__isnull=True,
+            )
+            .values_list("thread__kind", flat=True)
+            .first()
+        )
+    except (ValueError, ValidationError):
+        return None
+
+
+def live_message_thread_kind(tenant, public_id):
+    """Kind of the thread holding a message the caller is a live member of, else None."""
+    try:
+        return (
+            FriendThreadMembership.objects.filter(
+                tenant_id=_tenant_id(tenant),
+                left_at__isnull=True,
+                thread__messages__public_id=public_id,
+            )
+            .values_list("thread__kind", flat=True)
+            .first()
+        )
+    except (ValueError, ValidationError):
+        return None
+
+
 def project_chat_has_messages(goal):
     """Whether the project thread has any message row, including deleted ones."""
     return FriendMessage.objects.filter(thread__shared_goal=goal).exists()
@@ -907,6 +939,20 @@ def visible_messages(thread, viewer_tenant) -> QuerySet[FriendMessage]:
     return qs
 
 
+def visible_message_window(thread, viewer_tenant, size=200) -> dict:
+    """The newest visible messages as public ids, oldest first, plus the seq
+    below which older visible rows exist (0 when the window is the whole chat)."""
+    size = max(1, int(size))
+    rows = list(visible_messages(thread, viewer_tenant).order_by("-seq").values_list("seq", "public_id")[: size + 1])
+    has_earlier = len(rows) > size
+    rows = rows[:size]
+    rows.reverse()
+    return {
+        "ids": [str(public_id) for _seq, public_id in rows],
+        "from_seq": rows[0][0] if has_earlier else 0,
+    }
+
+
 def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id) -> list[FriendMessage]:
     """Ascending page of live messages with ``seq > after_seq`` (the caller has
     already run :func:`assert_participant`). Messages the viewer has reported and
@@ -914,11 +960,56 @@ def thread_messages_page(thread, after_seq: int, limit: int, viewer_tenant_id) -
     return list(visible_messages(thread, viewer_tenant_id).filter(seq__gt=after_seq).order_by("seq")[:limit])
 
 
-def get_friend_message_by_public_id(public_id) -> FriendMessage | None:
+def delete_own_project_message(tenant, thread, public_id):
+    """Soft-delete the caller's own message. Text stays if it was reported."""
+    with transaction.atomic():
+        try:
+            message = (
+                FriendMessage.objects.select_for_update(of=("self",))
+                .filter(thread=thread, public_id=public_id, sender_tenant_id=_tenant_id(tenant))
+                .first()
+            )
+        except (ValueError, ValidationError) as exc:
+            raise NotFound("No such message.") from exc
+        if message is None:
+            raise NotFound("No such message.")
+        if message.deleted_at is not None:
+            return message
+        fields = ["deleted_at"]
+        message.deleted_at = timezone.now()
+        if not ContentReport.objects.filter(friend_message=message).exists():
+            message.text = ""
+            fields.append("text")
+        message.save(update_fields=fields)
+        return message
+
+
+def reportable_message(tenant, public_id) -> FriendMessage:
+    """The message if the reporter is or was in its chat, else NotFound.
+
+    Project chats need active participation; direct and circle chats check any
+    thread membership row, even after leaving. In production the live database
+    row rule for messages stops a former circle member from reaching the row,
+    so the membership-row allowance holds only where that rule is absent.
+    """
     try:
-        return FriendMessage.objects.get(public_id=public_id)
-    except (FriendMessage.DoesNotExist, ValueError, ValidationError):
-        return None
+        message = (
+            FriendMessage.objects.select_for_update(of=("self",))
+            .filter(public_id=public_id, deleted_at__isnull=True)
+            .first()
+        )
+    except (ValueError, ValidationError) as exc:
+        raise NotFound("No such message.") from exc
+    if message is None:
+        raise NotFound("No such message.")
+    if message.thread.kind == FriendThread.Kind.PROJECT:
+        try:
+            assert_participant(tenant, message.thread_id)
+        except NotFound as exc:
+            raise NotFound("No such message.") from exc
+    elif not FriendThreadMembership.objects.filter(thread_id=message.thread_id, tenant_id=_tenant_id(tenant)).exists():
+        raise NotFound("No such message.")
+    return message
 
 
 def create_friend_message(thread, sender_tenant, sender_user, client_msg_id, text) -> tuple[FriendMessage, bool]:
@@ -1712,6 +1803,11 @@ def _project_grant(actor, action, mission_id, *, lock, missing="No such mission.
         from .project_services import Conflict
 
         raise Conflict("This project is finished, so it can't be joined.")
+    if action in CHAT_ACTIONS:
+        from .project_flags import project_chat_enabled
+
+        if not project_chat_enabled(goal):
+            raise NotFound(missing)
     if action not in FINISHED_ACTIONS:
         assert_project_writable(goal)
     return MissionGrant(goal, member)
@@ -2076,11 +2172,6 @@ def authorize_mission(actor: Tenant, action: A, scope: dict):
         mission_id = Subquery(target.values("shared_goal_id")[:1])
     missing = "No such preparation." if action in {A.STOP, A.CHOOSE} else "No such mission."
     grant = _project_grant(actor, action, mission_id, lock=lock, missing=missing)
-    if action in CHAT_ACTIONS:
-        from .project_flags import project_chat_enabled
-
-        if not project_chat_enabled(grant.goal):
-            raise NotFound("No such mission.")
     if action == A.NBHD_PROJECT_PROPOSE_CHANGE:
         for change in scope.get("changes", ()):
             bind_project_change(actor, grant.goal, change)
