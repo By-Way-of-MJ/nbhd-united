@@ -9,7 +9,7 @@ from django.db import migrations
 class Migration(migrations.Migration):
     dependencies = [
         ("friends", "0027_project_chat"),
-        ("tenants", "0198_relock_after_chat_steps"),
+        ("tenants", "0202_backfill_meals_and_walks_for_everyone"),
     ]
 
     operations = [
