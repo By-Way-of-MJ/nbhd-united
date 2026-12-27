@@ -4,7 +4,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("friends", "0025_circle_outlives_creator"),
+        ("friends", "0026_sharedgoalmembership_archived_at"),
         ("tenants", "0195_relock_after_day_digest"),
     ]
 
