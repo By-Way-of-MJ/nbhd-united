@@ -44,13 +44,15 @@ from apps.evals.journey.targets import JourneyConfigError
 
 logger = logging.getLogger(__name__)
 
-# Round-trip probe defaults. SLO ~45s (a healthy warm turn replies well inside
-# this); poll deadline ~90s, comfortably under the 300s gunicorn worker ceiling
-# (docs/evals-wave-b-plan.md fact #2 — a task that brushes 300s is SIGKILL'd
-# mid-run). PR-B4 (wake) passes its own larger values (cold start ~180s SLO /
-# ~240s deadline).
+# Round-trip probe defaults. SLO ~45s for a WARM turn (a healthy one replies well
+# inside this); the chat suite holds a turn that woke the container to its own
+# cold SLO. The poll deadline sits above that cold SLO, so a slow reply is timed
+# instead of being cut off as "silent", and well under the 300s gunicorn worker
+# ceiling (docs/evals-wave-b-plan.md fact #2 — a task that brushes 300s is
+# SIGKILL'd mid-run). PR-B4 (wake) passes its own larger values (cold start ~180s
+# SLO / ~240s deadline).
 DEFAULT_SLO_SECONDS = 45
-DEFAULT_DEADLINE_SECONDS = 90
+DEFAULT_DEADLINE_SECONDS = 150
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
 # Per-request HTTP timeout — bounds a single POST/GET so one wedged request
 # can't consume the whole deadline. The DEADLINE governs how long we keep

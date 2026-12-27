@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
+from apps.common.db_batch import planned
 from apps.common.tenant_tz import tenant_today
 from apps.router.chat_gates import _tenant_allowed
 from apps.tenants.models import AttentionHold, Tenant
@@ -13,13 +14,18 @@ def attention_holds_enabled(tenant):
     return _tenant_allowed(tenant, "ATTENTION_HOLD_TENANT_IDS")
 
 
+@planned
 def active_holds(tenant):
     """Expire at the start of resume_on in the person's timezone, even after sleep."""
+    today = tenant_today(tenant)
     rows = AttentionHold.objects.filter(tenant=tenant, released_at__isnull=True)
-    rows.filter(resume_on__lte=tenant_today(tenant)).update(
-        released_at=timezone.now(), release_reason=AttentionHold.ReleaseReason.EXPIRED
-    )
-    return list(rows.order_by("id"))
+    holds = rows.order_by("id")
+    yield [holds]
+    if any(hold.resume_on and hold.resume_on <= today for hold in holds):
+        rows.filter(resume_on__lte=today).update(
+            released_at=timezone.now(), release_reason=AttentionHold.ReleaseReason.EXPIRED
+        )
+    return [hold for hold in holds if not (hold.resume_on and hold.resume_on <= today)]
 
 
 @transaction.atomic

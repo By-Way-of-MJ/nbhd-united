@@ -26,6 +26,7 @@ Shape per message row (the contract iOS dedups/merges against):
       "redaction_reason": str,             # app user rows only; "" on historical rows
       "quick_replies": ["Label A", "Label B"],          # optional; assistant rows only, iOS-only
       "a2ui": [{"version", "createSurface"}],           # optional; assistant rows, gated tenants only
+      "steps": [{"kind", "label", "ok"}],              # optional; assistant rows, gated tenants only
       "journal_link": {"kind", "slug", "title"},         # optional; assistant rows only (app + cron), iOS-only
     }
 
@@ -181,6 +182,7 @@ def _row(
     journal_link=None,
     panels=None,
     a2ui=None,
+    steps=None,
 ):
     """A single message row + its (created_at, id) sort key.
 
@@ -229,6 +231,10 @@ def _row(
     # populated for tenants on the CHAT_SURFACES_TENANT_IDS rollout gate.
     if a2ui:
         msg["a2ui"] = a2ui
+    # Ordered completed progress steps (iOS-only; assistant rows only). Omitted
+    # when empty, same convention as a2ui.
+    if steps:
+        msg["steps"] = steps
     if quick_replies:
         msg["quick_replies"] = quick_replies
     # "View in Journal" deep-link (iOS-only; assistant rows only — app + cron).
@@ -261,6 +267,7 @@ def _app_rows(
     lets stored A2UI ``$ref`` entries resolve live for the owner, and
     ``ref_cache`` is the one page-level cache shared by every row builder."""
     from apps.crypto.nolog import RedactedStr
+    from apps.router.chat_steps import public_steps
     from apps.router.journal_link import rehydrate_journal_link
     from apps.router.models import AppChatMessage
     from apps.router.quick_replies import rehydrate_quick_replies
@@ -331,6 +338,8 @@ def _app_rows(
                 # the SAME shared helper the detail seam (_serialize_message)
                 # calls so the two seams can't drift.
                 a2ui=surfaces,
+                # Ordered completed progress steps (gated; assistant row only).
+                steps=public_steps(m, tenant=tenant),
                 # Stored PLACEHOLDER-space (parsed before reply_text is
                 # rehydrated) — rehydrate via the SAME shared helper the
                 # detail seam calls (chat_views._serialize_message) so a

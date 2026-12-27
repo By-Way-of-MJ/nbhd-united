@@ -13,15 +13,12 @@ from datetime import timedelta
 
 from django.utils import timezone
 
+from apps.common.db_batch import ReadPlan, planned
+
 from . import access
 from .models import NeighborProfile, SharedGoalUpdate
 from .project_hygiene import FINISHED_PROJECT_RULE
 from .public_contracts import mission_target
-
-
-def _handle_for(tenant_id) -> str | None:
-    profile = NeighborProfile.objects.filter(tenant_id=tenant_id).only("handle").first()
-    return profile.handle if profile else None
 
 
 def _streak(days: set, today) -> int:
@@ -50,7 +47,8 @@ def _next_step(updates: list, tenant_id) -> str | None:
     return None
 
 
-def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -> dict:
+@planned
+def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -> ReadPlan:
     """Fold the mission's update stream into a crew snapshot. ``mission`` is a
     ``SharedGoal`` instance (its ``.objects`` access already went through the
     accessor). Exclude the specified membership primary keys before computing
@@ -64,7 +62,7 @@ def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -
     window_start = now - timedelta(days=window_days)
 
     visible_updates = access.mission_updates_for(viewer=viewer).filter(shared_goal=mission)
-    memberships = list(
+    memberships = (
         access.mission_memberships()
         .filter(shared_goal=mission, status="active")
         .exclude(pk__in=hidden_member_ids)
@@ -73,8 +71,11 @@ def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
         .order_by("joined_at", "pk")
     )
-
-    updates = list(visible_updates.filter(tenant_id__in=[m.tenant_id for m in memberships]).order_by("created_at"))
+    member_ids = memberships.order_by().values("tenant_id")
+    updates = visible_updates.filter(tenant_id__in=member_ids).order_by("created_at")
+    profiles = NeighborProfile.objects.filter(tenant_id__in=member_ids).values_list("tenant_id", "handle")
+    yield [memberships, updates, profiles]
+    handles = dict(profiles)
 
     members: list[dict] = []
     total_showed = 0
@@ -92,7 +93,7 @@ def build_mission_status(mission, *, viewer, hidden_member_ids: set, now=None) -
         last = max((u.created_at for u in updates if u.tenant_id == membership.tenant_id), default=None)
         members.append(
             {
-                "handle": _handle_for(membership.tenant_id),
+                "handle": handles.get(membership.tenant_id),
                 "showed_up": showed_up,
                 "window_days": window_days,
                 "streak": _streak(days, now.date()),

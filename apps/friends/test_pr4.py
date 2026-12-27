@@ -33,6 +33,7 @@ def _tenant(username, *, friends_enabled=True, finance_enabled=False, propose_en
         friends_enabled=friends_enabled,
         finance_enabled=finance_enabled,
         friends_agent_propose_enabled=propose_enabled,
+        image_plugin_ids=["nbhd-friends-tools"],
     )
 
 

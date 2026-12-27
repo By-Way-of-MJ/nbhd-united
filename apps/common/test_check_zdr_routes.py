@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from io import StringIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import requests
+import yaml
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, override_settings
@@ -112,3 +114,54 @@ class CheckZdrRoutesCommandTests(SimpleTestCase):
             call_command("check_zdr_routes")
 
         self.assertNotIn("route-check-test-key", str(raised.exception))
+
+
+@override_settings(DEPLOY_SECRET="deploy-test-secret")
+class CheckZdrRoutesEndpointTests(SimpleTestCase):
+    url = "/api/internal/deploy/zdr-routes/"
+
+    def _post(self, secret="deploy-test-secret"):
+        return self.client.post(self.url, HTTP_X_DEPLOY_SECRET=secret)
+
+    def test_requires_post_and_the_deploy_secret(self):
+        with patch("django.core.management.call_command") as command:
+            self.assertEqual(self.client.get(self.url).status_code, 405)
+            self.assertEqual(self.client.post(self.url).status_code, 401)
+            self.assertEqual(self._post("wrong").status_code, 401)
+        command.assert_not_called()
+
+    def test_passing_check_returns_its_output(self):
+        def passes(name, *, stdout, **kwargs):
+            stdout.write("model rule=all_endpoints_zdr zdr=[Groq] non_zdr=[none]\n")
+
+        with patch("django.core.management.call_command", side_effect=passes):
+            response = self._post()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"ok": True, "error": "", "output": ["model rule=all_endpoints_zdr zdr=[Groq] non_zdr=[none]"]},
+        )
+
+    def test_failing_check_returns_503_with_the_reason(self):
+        with (
+            patch("django.core.management.call_command", side_effect=CommandError("model has non-ZDR STT endpoints")),
+            self.assertLogs("apps.cron.views", level="ERROR"),
+        ):
+            response = self._post()
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["error"], "model has non-ZDR STT endpoints")
+
+
+class CheckZdrRoutesWorkflowTests(SimpleTestCase):
+    def setUp(self):
+        text = (Path(__file__).parents[2] / ".github/workflows/ci-cd.yml").read_text()
+        self.workflow = yaml.safe_load(text)
+
+    def test_deploy_step_calls_the_endpoint(self):
+        steps = self.workflow["jobs"]["deploy-backend"]["steps"]
+        run = next(step for step in steps if step.get("name") == "Alert on OpenRouter ZDR route drift")["run"]
+        self.assertIn(CheckZdrRoutesEndpointTests.url, run)
+        self.assertIn("X-Deploy-Secret", run)
+        self.assertNotIn("containerapp exec", "\n".join(line for line in run.splitlines() if "#" not in line))

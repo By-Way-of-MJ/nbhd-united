@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 
 from django.core.cache import cache
@@ -65,13 +67,60 @@ def send_rate_alert(
     )
 
 
+# Outcomes waiting for the end of the save that produced them, in order.
+_pending_outcomes: ContextVar[list | None] = ContextVar("pii_pending_live_write_outcomes", default=None)
+
+
+@contextmanager
+def batch_live_write_outcomes():
+    """Count every outcome inside the block with one cache update per seam.
+
+    The cache is a network hop away and a workout save checks about 30 texts, so
+    updating the counters after each one spent close to two seconds on
+    bookkeeping. Nested blocks join the outermost one. Outcomes are counted even
+    when the block raises.
+    """
+    if _pending_outcomes.get() is not None:
+        yield
+        return
+    pending: list = []
+    token = _pending_outcomes.set(pending)
+    try:
+        yield
+    finally:
+        _pending_outcomes.reset(token)
+        grouped: dict = {}
+        for tenant, seam, writer, is_error in pending:
+            grouped.setdefault((tenant.id, seam, writer), (tenant, []))[1].append(is_error)
+        for (_tenant_id, seam, writer), (tenant, outcomes) in grouped.items():
+            _record_outcomes(tenant, seam=seam, writer=writer, outcomes=outcomes)
+
+
 def record_live_write_outcome(tenant, *, seam: str, writer: str, is_error: bool) -> bool:
     """Record a checked live write and alert on a >1% fixed-24h error rate.
 
     Counters are scoped by tenant, seam, and writer class. Cache failures are
     deliberately non-blocking: alert telemetry must never turn a primary-store
-    authoring operation into a failed write.
+    authoring operation into a failed write. Inside
+    :func:`batch_live_write_outcomes` the outcome is counted when the block ends.
     """
+    pending = _pending_outcomes.get()
+    if pending is not None:
+        pending.append((tenant, seam, writer, is_error))
+        return False
+    return _record_outcomes(tenant, seam=seam, writer=writer, outcomes=[is_error])
+
+
+def _increment(key: str, amount: int, *, timeout: int):
+    """Add to a counter in one round trip, creating it only when it is missing."""
+    try:
+        return cache.incr(key, amount)
+    except ValueError:
+        cache.add(key, 0, timeout=timeout)
+        return cache.incr(key, amount)
+
+
+def _record_outcomes(tenant, *, seam: str, writer: str, outcomes: list[bool]) -> bool:
     now = timezone.now()
     window_seconds = int(RATE_WINDOW.total_seconds())
     bucket = int(now.timestamp()) // window_seconds
@@ -80,13 +129,12 @@ def record_live_write_outcome(tenant, *, seam: str, writer: str, is_error: bool)
     timeout = window_seconds * 2
 
     try:
-        attempts_key = f"{base}:attempts"
-        cache.add(attempts_key, 0, timeout=timeout)
-        attempts = cache.incr(attempts_key)
-
+        new_errors = sum(outcomes)
+        attempts = _increment(f"{base}:attempts", len(outcomes), timeout=timeout)
         errors_key = f"{base}:errors"
-        cache.add(errors_key, 0, timeout=timeout)
-        errors = cache.incr(errors_key) if is_error else int(cache.get(errors_key, 0) or 0)
+        errors = (
+            _increment(errors_key, new_errors, timeout=timeout) if new_errors else int(cache.get(errors_key, 0) or 0)
+        )
 
         if not isinstance(attempts, int) or not isinstance(errors, int):
             # Production runs django-redis with IGNORE_EXCEPTIONS=True, so a
@@ -99,6 +147,18 @@ def record_live_write_outcome(tenant, *, seam: str, writer: str, is_error: bool)
                 seam,
                 writer,
             )
+            return False
+
+        # Replay the outcomes in order, so a rate that is over the limit part way
+        # through a batch still alerts even if later successes bring it back down.
+        attempts -= len(outcomes)
+        errors -= new_errors
+        for is_error in outcomes:
+            attempts += 1
+            errors += is_error
+            if rate_exceeded(attempts=attempts, count=errors):
+                break
+        else:
             return False
 
         return send_rate_alert(

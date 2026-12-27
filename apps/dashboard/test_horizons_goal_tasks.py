@@ -68,6 +68,14 @@ class HorizonsGoalTasksTests(TestCase):
         task_reads = [query["sql"] for query in queries if 'FROM "journal_tasks"' in query["sql"]]
         self.assertEqual(len(task_reads), 1, task_reads)
 
+    def test_whole_screen_is_one_database_round_trip(self):
+        for i in range(3):
+            goal = Goal.objects.create(tenant=self.tenant, title=f"Goal {i}")
+            Task.objects.create(tenant=self.tenant, parent_goal=goal, title="Step")
+        with self.assertNumQueries(1):
+            response = self.client.get(self.url)
+        self.assertEqual(len(response.json()["goals"]), 3)
+
     def test_legacy_goal_has_no_tasks(self):
         doc = Document.objects.create(
             tenant=self.tenant,

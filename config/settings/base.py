@@ -169,6 +169,10 @@ _test_db_name = env("DJANGO_TEST_DB_NAME", default=None)
 if _test_db_name:
     DATABASES["default"].setdefault("TEST", {})["NAME"] = _test_db_name
 
+# Send a screen's independent reads in one database round trip (apps/common/db_batch.py).
+# Off = the same reads one at a time: slower, no other difference.
+DB_FETCH_TOGETHER = env.bool("DB_FETCH_TOGETHER", default=True)
+
 # Custom user model
 AUTH_USER_MODEL = "tenants.User"
 
@@ -341,6 +345,7 @@ CHAT_SHAPE_TENANT_IDS = env("CHAT_SHAPE_TENANT_IDS", default="")
 CHAT_PANELS_TOOL_TENANT_IDS = env("CHAT_PANELS_TOOL_TENANT_IDS", default="")
 # A2UI surfaces in chat (rollout gate; comma-separated tenant UUIDs or *; empty = nobody)
 CHAT_SURFACES_TENANT_IDS = env("CHAT_SURFACES_TENANT_IDS", default="")
+CHAT_STEPS_TENANT_IDS = env("CHAT_STEPS_TENANT_IDS", default="")
 CHAT_SHAPE_PANELS = env(
     "CHAT_SHAPE_PANELS", default="sleep,schedule,training_week,workout,timer,log_table,journal_table,project"
 )
@@ -557,6 +562,10 @@ LINE_BOT_ID = env("LINE_BOT_ID", default="")  # e.g. "@nbhd-united"
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
 OPENAI_API_KEY = env("OPENAI_API_KEY", default="")
 BRAVE_API_KEY = env("BRAVE_API_KEY", default="")
+
+# Assistant chat safety. Enforce is off by default: verdicts are computed and
+# logged, but nothing is blocked until shadow-mode data says the categories are safe.
+CHAT_SAFETY_ENFORCE = env.bool("CHAT_SAFETY_ENFORCE", default=False)
 
 # Gemini TTS — Core pillar meditation render (server-side, key stays here).
 # Secret lives in Key Vault; set GEMINI_API_KEY on the Container App. Never echo it.

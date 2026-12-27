@@ -24,6 +24,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.db.models.signals import post_delete, post_save
 
+from apps.common.db_batch import AsService, ReadPlan, as_service, planned, reads, side_by_side
 from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.models import Tenant
 
@@ -57,7 +58,8 @@ _MAX_SPARKS = 5
     refresh_on=(Friendship, LessonShareGrant, AbsorbedItem, FriendMessage),
     order=63,
 )
-def render_neighborhood(tenant: Tenant) -> str:
+@planned
+def render_neighborhood(tenant: Tenant) -> ReadPlan:
     """TIGHT (≤~1KB): accepted neighbor handles + POINTERS only — how many un-purged
     sparks each neighbor shared and how many new chat messages wait. NEVER a spark's
     label, a Circle's name or message text: USER.md is trusted on every turn and
@@ -67,19 +69,20 @@ def render_neighborhood(tenant: Tenant) -> str:
         edges = Friendship.objects.filter(
             Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.ACCEPTED
         ).values_list("requester_id", "addressee_id")
-        other_ids = [(r if a == tenant.id else a) for (r, a) in edges]
-        handles = sorted(
-            h for h in NeighborProfile.objects.filter(tenant_id__in=other_ids).values_list("handle", flat=True) if h
-        )
-        sparks = list(
+        sparks = (
             services.visible_absorbed_items(tenant)
             .filter(source_kind=AbsorbedItem.SourceKind.SHARED_LESSON)
             .order_by("-absorbed_at")[:_MAX_SPARKS]
         )
         # This renders in a background USER.md push thread (no tenant GUC), so
         # the friend_messages read needs service-role under the FORCE-RLS policy.
-        with access.backstop_service_context():
-            chat_counts = access.chat_absorb_pending_counts(tenant)[:2]
+        chat_counts, handle_by_id = yield from side_by_side(
+            as_service(access.chat_absorb_pending_counts.plan(tenant)),
+            _handles_plan(tenant, edges, sparks),
+        )
+        chat_counts = chat_counts[:2]
+        neighbor_ids = {r if a == tenant.id else a for (r, a) in edges}
+        handles = sorted(h for i, h in handle_by_id.items() if h and i in neighbor_ids)
         if not handles and not sparks and not chat_counts:
             return ""
 
@@ -87,11 +90,6 @@ def render_neighborhood(tenant: Tenant) -> str:
         if handles:
             lines.append("Neighbors: " + ", ".join(f"@{h}" for h in handles[:_MAX_HANDLES]))
         if sparks:
-            handle_by_id = dict(
-                NeighborProfile.objects.filter(tenant_id__in=[s.from_tenant_id for s in sparks]).values_list(
-                    "tenant_id", "handle"
-                )
-            )
             lines.append(
                 "Sparks neighbors shared (call nbhd_neighborhood_context to read them; hold until useful, "
                 "then surface naturally; never claim you shared anything):"
@@ -121,6 +119,21 @@ def render_neighborhood(tenant: Tenant) -> str:
         return ""
 
 
+def _handles_plan(tenant, edges, sparks) -> ReadPlan:
+    """Load ``edges`` and ``sparks``, then ``{tenant_id: handle}`` for everyone in them."""
+    yield [edges, sparks]
+    people = {tenant_id for edge in edges for tenant_id in edge} | {s.from_tenant_id for s in sparks}
+    profiles = NeighborProfile.objects.filter(tenant_id__in=people - {tenant.id}).values_list("tenant_id", "handle")
+    yield [profiles]
+    return dict(profiles)
+
+
+def _creator_handles(tenant, memberships):
+    """``(tenant_id, handle)`` of whoever started the projects ``tenant`` did not."""
+    creators = {m.shared_goal.created_by_id for m in memberships} - {tenant.id}
+    return NeighborProfile.objects.filter(tenant_id__in=creators).values_list("tenant_id", "handle")
+
+
 @register_section(
     key="missions",
     heading="## Missions",
@@ -131,7 +144,8 @@ def render_neighborhood(tenant: Tenant) -> str:
     refresh_on=(SharedGoalMembership, SharedGoalUpdate),
     order=64,
 )
-def render_missions(tenant: Tenant) -> str:
+@planned
+def render_missions(tenant: Tenant) -> ReadPlan:
     """TIGHT: active missions + this member's commitment + one crew-progress line.
     Never raises."""
     try:
@@ -139,20 +153,30 @@ def render_missions(tenant: Tenant) -> str:
 
         if _projects_enabled(tenant):
             return ""  # the Projects v2 section replaces this one
-        memberships = list(access.authorize_mission(tenant, A.LINKED, {})[:3])
+        memberships = access.authorize_mission(tenant, A.LINKED, {})[:3]
+        yield [memberships]
         if not memberships:
             return ""
+        creators = _creator_handles(tenant, memberships)
+        _, *statuses = yield from side_by_side(
+            reads(creators),
+            *(
+                projection.build_mission_status.plan(m.shared_goal, viewer=tenant, hidden_member_ids=set())
+                for m in memberships
+            ),
+        )
+        handles = dict(creators)
         lines: list[str] = []
-        for membership in memberships:
+        for membership, status in zip(memberships, statuses):
             goal = membership.shared_goal
-            pct = projection.build_mission_status(goal, viewer=tenant, hidden_member_ids=set())["overall_pct"]
+            pct = status["overall_pct"]
             commit = f"you: {membership.commitment}" if membership.commitment else "you: showing up"
             # Never the title: any member can rename a mission, and USER.md is trusted.
             if str(goal.created_by_id) == str(tenant.id):
                 name = "a mission you started"
             else:
-                creator = NeighborProfile.objects.filter(tenant_id=goal.created_by_id).only("handle").first()
-                name = f"a mission with @{creator.handle}" if creator and creator.handle else "a shared mission"
+                handle = handles.get(goal.created_by_id)
+                name = f"a mission with @{handle}" if handle else "a shared mission"
             lines.append(f"- {name} — {commit}; crew {pct}% this window")
         return "\n".join(lines)
     except Exception:  # noqa: BLE001 — an envelope section must never break a turn
@@ -173,7 +197,8 @@ def _projects_enabled(tenant) -> bool:
     refresh_on=(SharedGoalMembership,),
     order=65,
 )
-def render_projects(tenant: Tenant) -> str:
+@planned
+def render_projects(tenant: Tenant) -> ReadPlan:
     """Projects v2 pointer (≤3 projects). USER.md is written to the share file, so
     only the user's OWN words and counts go here — never text another member wrote
     (a project titled by someone else is named by its creator's @handle). The live
@@ -181,54 +206,58 @@ def render_projects(tenant: Tenant) -> str:
     try:
         from . import project_services
 
-        with access.backstop_service_context():
-            memberships = list(access.authorize_mission(tenant, A.LINKED, {})[:3])
-            if not memberships:
-                return ""
-            # Only name the tool when this tenant's image actually ships it.
-            from .project_flags import project_tools_ready
+        memberships = access.authorize_mission(tenant, A.LINKED, {})[:3]
+        yield [AsService(memberships)]
+        if not memberships:
+            return ""
+        # Only name the tool when this tenant's image actually ships it.
+        from .project_flags import project_tools_ready
 
-            lines = (
-                [
-                    "Call nbhd_project_context for details before answering about a project — and "
-                    "whenever the user tells you anything about a project step, so you can save it "
-                    "on that step (the reply says how)."
-                ]
-                if project_tools_ready(tenant)
-                else []
+        lines = (
+            [
+                "Call nbhd_project_context for details before answering about a project — and "
+                "whenever the user tells you anything about a project step, so you can save it "
+                "on that step (the reply says how)."
+            ]
+            if project_tools_ready(tenant)
+            else []
+        )
+        creators = _creator_handles(tenant, memberships)
+        _, *plans = yield from as_service(
+            side_by_side(
+                reads(creators), *(project_services.project_plan.plan(tenant, m.shared_goal) for m in memberships)
             )
-            for membership in memberships:
-                goal = membership.shared_goal
-                plan = project_services.get_plan(tenant, goal.id)
-                # Never the title: any member can rename a project, and USER.md is trusted.
-                if str(goal.created_by_id) == str(tenant.id):
-                    name = "a project you started"
-                else:
-                    creator = NeighborProfile.objects.filter(tenant_id=goal.created_by_id).only("handle").first()
-                    name = f"a project with @{creator.handle}" if creator and creator.handle else "a shared project"
-                mine = [s for s in plan["steps"] if any(o["id"] == str(membership.id) for o in s.get("owners", []))]
-                # in_review = I've ticked it off; it only waits for someone else's look.
-                open_mine = [s for s in mine if s["status"] not in ("done", "skipped", "in_review")]
-                asks = sum(
-                    1
-                    for s in plan["steps"]
-                    for a in s.get("assignments", [])
-                    if a["membership_id"] == str(membership.id) and a["status"] == "asked"
-                )
-                waiting = sum(1 for s in open_mine if s.get("blocked_by_open"))
-                bits = [f"{plan['done_count']}/{plan['total']} steps done"]
-                if open_mine:
-                    nxt = sorted(open_mine, key=lambda s: s.get("start_date") or "9999")[0]
-                    # Never the step's title: a project owner can edit a step someone else wrote.
-                    bits.append(
-                        "your next step" + (f" is due {nxt['due_date']}" if nxt.get("due_date") else " is open")
-                    )
-                if waiting:
-                    bits.append(f"{waiting} of your steps waiting on others")
-                if asks:
-                    bits.append(f"{asks} ask(s) for you to answer")
-                lines.append(f"- {name} — " + "; ".join(bits))
-            return "\n".join(lines)
+        )
+        handles = dict(creators)
+        for membership, plan in zip(memberships, plans):
+            goal = membership.shared_goal
+            # Never the title: any member can rename a project, and USER.md is trusted.
+            if str(goal.created_by_id) == str(tenant.id):
+                name = "a project you started"
+            else:
+                handle = handles.get(goal.created_by_id)
+                name = f"a project with @{handle}" if handle else "a shared project"
+            mine = [s for s in plan["steps"] if any(o["id"] == str(membership.id) for o in s.get("owners", []))]
+            # in_review = I've ticked it off; it only waits for someone else's look.
+            open_mine = [s for s in mine if s["status"] not in ("done", "skipped", "in_review")]
+            asks = sum(
+                1
+                for s in plan["steps"]
+                for a in s.get("assignments", [])
+                if a["membership_id"] == str(membership.id) and a["status"] == "asked"
+            )
+            waiting = sum(1 for s in open_mine if s.get("blocked_by_open"))
+            bits = [f"{plan['done_count']}/{plan['total']} steps done"]
+            if open_mine:
+                nxt = sorted(open_mine, key=lambda s: s.get("start_date") or "9999")[0]
+                # Never the step's title: a project owner can edit a step someone else wrote.
+                bits.append("your next step" + (f" is due {nxt['due_date']}" if nxt.get("due_date") else " is open"))
+            if waiting:
+                bits.append(f"{waiting} of your steps waiting on others")
+            if asks:
+                bits.append(f"{asks} ask(s) for you to answer")
+            lines.append(f"- {name} — " + "; ".join(bits))
+        return "\n".join(lines)
     except Exception:  # noqa: BLE001 — an envelope section must never break a turn
         logger.warning("render_projects failed for tenant %s", getattr(tenant, "id", "?"), exc_info=True)
         return ""

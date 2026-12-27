@@ -76,6 +76,7 @@ def _send_app(tenant: Tenant, message: str) -> bool:
         channel_user_id=str(getattr(user, "id", "") or ""),
         message_text=message,
         job_name="_system_notify",
+        safety_check=False,
     )
     return row is not None
 

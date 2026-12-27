@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from apps.common.db_batch import ReadPlan, planned
 from apps.lessons.agent_context import render_constellation_envelope
 from apps.lessons.models import Lesson, StarJournalEntry
 from apps.orchestrator.envelope_registry import register_section
@@ -23,9 +24,11 @@ from apps.tenants.models import Tenant
     refresh_on=(Lesson,),
     order=60,
 )
-def render_recent_lessons(tenant: Tenant, *, limit: int = 3) -> str:
+@planned
+def render_recent_lessons(tenant: Tenant, *, limit: int = 3) -> ReadPlan:
     """Most recent approved lessons as one-line summaries."""
-    lessons = list(Lesson.objects.filter(tenant=tenant, status="approved").order_by("-created_at")[:limit])
+    lessons = Lesson.objects.filter(tenant=tenant, status="approved").order_by("-created_at")[:limit]
+    yield [lessons]
     if not lessons:
         return ""
     out: list[str] = []
@@ -52,6 +55,7 @@ def render_recent_lessons(tenant: Tenant, *, limit: int = 3) -> str:
     refresh_on=(Lesson, StarJournalEntry),
     order=62,
 )
-def render_constellation_activity(tenant: Tenant) -> str:
+@planned
+def render_constellation_activity(tenant: Tenant) -> ReadPlan:
     """Stars the user has recently worked through, with notes/reflections/signals."""
-    return render_constellation_envelope(tenant)
+    return (yield from render_constellation_envelope.plan(tenant))

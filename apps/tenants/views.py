@@ -574,6 +574,24 @@ class UpdatePreferencesView(APIView):
         )
 
 
+def _queue_config_refresh(tenant: Tenant) -> None:
+    """Have the assistant's config pick up a profile change after the response is sent.
+
+    Regenerating and uploading it takes seconds. If queueing fails, the version the
+    caller bumped still has the hourly ``apply_pending_configs`` run apply it.
+    """
+    from apps.orchestrator.hibernation import apply_or_defer_gateway_call
+
+    try:
+        apply_or_defer_gateway_call(
+            tenant,
+            lambda: publish_task("update_tenant_config", str(tenant.id)),
+            label="profile.update_tenant_config",
+        )
+    except Exception:
+        logger.exception("Failed to queue config refresh after profile update for tenant %s", tenant.id)
+
+
 class ProfileView(APIView):
     """Get/update current user's profile fields."""
 
@@ -614,59 +632,19 @@ class ProfileView(APIView):
         location_changed = any(
             k in serializer.validated_data for k in ("location_city", "location_lat", "location_lon")
         )
-        if location_changed:
+        timezone_changed = bool(
+            serializer.validated_data.get("timezone") and request.user.timezone != original_timezone
+        )
+        if location_changed or timezone_changed:
             try:
                 tenant = request.user.tenant
                 if tenant and tenant.status == Tenant.Status.ACTIVE:
                     tenant.bump_pending_config()
                     if tenant.container_id:
-                        from apps.orchestrator.hibernation import (
-                            DEFERRED,
-                            apply_or_defer_gateway_call,
-                        )
-                        from apps.orchestrator.services import update_tenant_config
-
-                        try:
-                            result = apply_or_defer_gateway_call(
-                                tenant,
-                                lambda: update_tenant_config(str(tenant.id)),
-                                label="profile.location.update_tenant_config",
-                            )
-                            if result is DEFERRED:
-                                applied_state = "pending"
-                        except Exception:
-                            logger.exception(
-                                "Failed to refresh config after location update for tenant %s",
-                                tenant.id,
-                            )
-            except Tenant.DoesNotExist:
-                pass
-
-        if serializer.validated_data.get("timezone") and request.user.timezone != original_timezone:
-            try:
-                tenant = request.user.tenant
-                if tenant and tenant.status == Tenant.Status.ACTIVE:
-                    tenant.bump_pending_config()
-                    if tenant.container_id:
-                        from apps.orchestrator.hibernation import (
-                            DEFERRED,
-                            apply_or_defer_gateway_call,
-                        )
-                        from apps.orchestrator.services import update_tenant_config
-
-                        try:
-                            result = apply_or_defer_gateway_call(
-                                tenant,
-                                lambda: update_tenant_config(str(tenant.id)),
-                                label="profile.timezone.update_tenant_config",
-                            )
-                            if result is DEFERRED:
-                                applied_state = "pending"
-                        except Exception:
-                            logger.exception(
-                                "Failed to refresh config after tz update for tenant %s",
-                                tenant.id,
-                            )
+                        _queue_config_refresh(tenant)
+                        applied_state = "pending"
+                    if tenant.container_id and timezone_changed:
+                        from apps.orchestrator.hibernation import apply_or_defer_gateway_call
 
                         # Sync timezone on all existing cron jobs
                         def _sync_cron_timezones() -> None:
@@ -707,13 +685,11 @@ class ProfileView(APIView):
                                 # the signed crons file (works while hibernated).
                                 _sync_cron_row_timezones(tenant, request.user.timezone)
                             else:
-                                result = apply_or_defer_gateway_call(
+                                apply_or_defer_gateway_call(
                                     tenant,
                                     _sync_cron_timezones,
                                     label="profile.timezone.cron_sweep",
                                 )
-                                if result is DEFERRED:
-                                    applied_state = "pending"
                         except Exception:
                             logger.exception(
                                 "Failed to sync cron timezones for tenant %s",

@@ -21,6 +21,10 @@ DEFAULT_DEADLINE_S = 5.0
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_SPANS = 4096
+# Only short texts gain from being read together; longer ones cost real time each.
+PREPARE_MAX_TEXTS = 64
+PREPARE_MAX_CHARS = 255
+_PREPARE_DEADLINE_S = 5.0
 _BREAKER_FAILURE_LIMIT = 3
 _BREAKER_OPEN_S = 30.0
 _SERVER_ERRORS = {
@@ -204,7 +208,15 @@ class SharedPiiPipeline:
             span_count,
         )
 
-    def __call__(self, text: str, *, deadline: float | None = None, background: bool = False) -> list[dict[str, Any]]:
+    def __call__(
+        self,
+        text: str,
+        *,
+        deadline: float | None = None,
+        background: bool = False,
+        scope: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect spans. ``scope`` (a tenant id) lets the server reuse that tenant's earlier answer."""
         started = time.monotonic()
         text_length = len(text) if isinstance(text, str) else 0
         if not isinstance(text, str):
@@ -213,11 +225,14 @@ class SharedPiiPipeline:
         generation = 0
         half_open = False
         try:
+            scoped = {"scope": scope} if scope else {}
             if background:
-                spans = self._call(text, deadline=deadline, background=True)
+                spans = self._call(text, deadline=deadline, background=True, **scoped)
             else:
                 generation, half_open = self._before_call()
-                spans = self._call(text) if deadline is None else self._call(text, deadline=deadline)
+                spans = (
+                    self._call(text, **scoped) if deadline is None else self._call(text, deadline=deadline, **scoped)
+                )
         except SharedPiiError as exc:
             if not background:
                 self._record_failure(exc.outcome, generation, half_open)
@@ -248,12 +263,74 @@ class SharedPiiPipeline:
         self._log_call(outcome="ok", started=started, text_length=text_length, span_count=len(spans))
         return spans
 
-    def _call(self, text: str, *, deadline: float | None = None, background: bool = False) -> list[dict[str, Any]]:
+    def prepare(self, texts: list[str], *, scope: str, background: bool = False) -> int:
+        """Ask the server to read short texts together, ahead of their own checks.
+
+        This only warms the server's remembered answers. Every text still gets its
+        own ``__call__`` afterwards, so any failure here just means those checks
+        run one at a time. It never raises and never touches the chat breaker.
+        """
+        wanted = [text for text in dict.fromkeys(texts) if text.strip() and len(text) <= PREPARE_MAX_CHARS]
+        wanted = wanted[:PREPARE_MAX_TEXTS]
+        if len(wanted) < 2 or self.engine != "liquid" or self._open_until:
+            return 0
+        started = time.monotonic()
+        prepared = 0
+        outcome = "ok"
+        try:
+            fields: dict[str, Any] = {"texts": wanted, "scope": scope}
+            deadline = started + min(self.deadline_s, _PREPARE_DEADLINE_S)
+            if background:
+                # Nobody is waiting, so let every chat message and save go first.
+                fields["priority"] = "background"
+                deadline = started + _env_float("PII_BACKGROUND_DEADLINE_S", 30.0)
+            response = self._exchange(fields, "prepared", deadline)
+            prepared = response["prepared"]
+            if type(prepared) is not int or not 0 <= prepared <= len(wanted):
+                raise SharedPiiError("shared detector returned an invalid count", outcome="bad_response")
+        except SharedPiiError as exc:
+            prepared, outcome = 0, exc.outcome
+        logger.info(
+            "pii_detector_client engine=%s transport=shared prepare outcome=%s latency_ms=%.3f texts=%d prepared=%d",
+            self.engine,
+            outcome,
+            (time.monotonic() - started) * 1000,
+            len(wanted),
+            prepared,
+        )
+        return prepared
+
+    def _call(
+        self,
+        text: str,
+        *,
+        deadline: float | None = None,
+        background: bool = False,
+        scope: str | None = None,
+    ) -> list[dict[str, Any]]:
         if len(text.encode("utf-8")) + 128 > MAX_REQUEST_BYTES:
             raise SharedPiiError("shared detector request exceeds byte cap", outcome="too_large")
         request_budget = _env_float("PII_BACKGROUND_DEADLINE_S", 30.0) if background else self.deadline_s
         own_deadline = time.monotonic() + request_budget
         deadline = own_deadline if deadline is None else min(deadline, own_deadline)
+        response = self._exchange(
+            {
+                "text": text,
+                **({"priority": "background"} if background else {}),
+                **({"scope": scope} if scope else {}),
+            },
+            "spans",
+            deadline,
+        )
+        raw_spans = response["spans"]
+        if not isinstance(raw_spans, list) or len(raw_spans) > MAX_SPANS:
+            raise SharedPiiError("shared detector returned an invalid span list", outcome="bad_response")
+        spans = [_validate_span(span, len(text)) for span in raw_spans]
+        _remaining(deadline)
+        return spans
+
+    def _exchange(self, fields: dict[str, Any], answer: str, deadline: float) -> dict[str, Any]:
+        """Send one request and return its validated envelope, holding ``answer``."""
         connection: socket.socket | None = None
         try:
             try:
@@ -270,9 +347,8 @@ class SharedPiiPipeline:
                 {
                     "v": PROTOCOL_VERSION,
                     "engine": self.engine,
-                    "text": text,
                     "ttl_ms": ttl_ms,
-                    **({"priority": "background"} if background else {}),
+                    **fields,
                 },
                 cap=MAX_REQUEST_BYTES,
             )
@@ -299,16 +375,11 @@ class SharedPiiPipeline:
             error = response["error"]
             outcome = error if error in _DIRECT_SERVER_OUTCOMES else "bad_response"
             raise SharedPiiError(f"shared detector returned {error}", outcome=outcome)
-        if set(response) != {"v", "engine", "spans"}:
+        if set(response) != {"v", "engine", answer}:
             raise SharedPiiError("shared detector returned an invalid response shape", outcome="bad_response")
         if response["engine"] != self.engine:
             raise SharedPiiError("shared detector response engine mismatch", outcome="engine_mismatch")
-        raw_spans = response["spans"]
-        if not isinstance(raw_spans, list) or len(raw_spans) > MAX_SPANS:
-            raise SharedPiiError("shared detector returned an invalid span list", outcome="bad_response")
-        spans = [_validate_span(span, len(text)) for span in raw_spans]
-        _remaining(deadline)
-        return spans
+        return response
 
 
 _shared_pipeline: SharedPiiPipeline | None = None

@@ -70,6 +70,8 @@ PII detection uses two engines:
 
 2. **Presidio pattern recognizers** (regex only, no spaCy) — `CreditCardRecognizer` (Luhn checksum) and `IbanRecognizer` (country-format validation) for deterministic financial PII detection.
 
+   `apps/pii/identifier_rules.py` adds fixed rules for ID and account numbers that are named in the text (SSN, tax ID, My Number, passport, licence, health plan, bank account). All pattern rules run on every call, after the neural answer, so they still apply when that answer is cached or the model is unavailable.
+
 ### Why this approach
 
 - **Context-aware names**: The DeBERTa model distinguishes "Jordan" (person) from "Jordan" (country) contextually, eliminating the need for a manual denylist

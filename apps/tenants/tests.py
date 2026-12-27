@@ -10,10 +10,15 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.billing.apple_iap import subscription_summary
+from apps.billing.entitlement import has_apple_subscription
+from apps.billing.model_offers import offer_state
+from apps.billing.models import AppStoreSubscription, FreeModelOffer, ModelHealth
+from apps.orchestrator.config_generator import effective_primary_model
 from apps.router.models import DeviceToken
 
-from .models import Tenant, User
-from .serializers import TenantSerializer
+from .models import ExternalIdentity, Tenant, User
+from .serializers import TenantSerializer, UserSerializer
 from .services import create_tenant
 
 
@@ -456,6 +461,59 @@ class TenantSerializerTest(TestCase):
         tenant.save()
         data = TenantSerializer(tenant).data
         self.assertFalse(data["has_active_subscription"])
+
+
+class AccountPayloadTripsTest(TestCase):
+    """The apps load the account at every launch; the database is ~28 ms away."""
+
+    def setUp(self):
+        cache.clear()
+        self.tenant = create_tenant(display_name="Trips", telegram_chat_id=540)
+        self.user = self.tenant.user
+        offer = FreeModelOffer.load()
+        offer.is_active = True
+        offer.save()
+        ModelHealth.objects.create(model_id=offer.model_id, is_free=True)
+        now = timezone.now()
+        ExternalIdentity.objects.create(user=self.user, provider="apple", subject="trips", refresh_token_updated_at=now)
+        # (id, status, entitles, expires_at), in the order the payload must rank them.
+        for row in [
+            ("b", "grace", True, now + timedelta(days=3)),
+            ("a", "expired", False, now + timedelta(days=9)),
+            ("c", "expired", False, None),
+        ]:
+            AppStoreSubscription.objects.create(
+                tenant=self.tenant, **dict(zip(("original_transaction_id", "status", "entitles", "expires_at"), row))
+            )
+
+    def test_account_payload_takes_one_round_trip_and_matches_the_one_by_one_answers(self):
+        tenant = Tenant.objects.select_related("user").get(pk=self.tenant.pk)
+        with self.assertNumQueries(1):
+            data = TenantSerializer(tenant).data
+        self.assertEqual(data["subscription"], subscription_summary(self.tenant))
+        self.assertEqual(data["subscription"]["apple_status"], "grace")
+        self.assertEqual(data["free_model_offer"], offer_state())
+        self.assertIs(data["free_model_offer"]["health"]["is_free"], True)
+        self.assertEqual(data["effective_model"], effective_primary_model(self.tenant))
+        self.assertIs(data["user"]["apple_linked"], True)
+        self.assertIs(data["platform_budget_exceeded"], False)
+
+    def test_later_questions_about_the_same_tenant_are_asked_afresh(self):
+        tenant = Tenant.objects.select_related("user").get(pk=self.tenant.pk)
+        self.assertIs(TenantSerializer(tenant).data["subscription"]["active"], True)
+        AppStoreSubscription.objects.filter(tenant=tenant).delete()
+        tenant.user.external_identities.all().delete()
+        self.assertIs(has_apple_subscription(tenant), False)
+        self.assertIs(UserSerializer(tenant.user).data["apple_linked"], False)
+
+    def test_auth_me_repeats_the_user_fields_beside_the_tenant(self):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        data = client.get("/api/v1/auth/me/").json()
+        self.assertEqual({k: v for k, v in data.items() if k != "tenant"}, data["tenant"]["user"])
+        Tenant.objects.filter(pk=self.tenant.pk).delete()
+        client.force_authenticate(User.objects.get(pk=self.user.pk))
+        self.assertIsNone(client.get("/api/v1/auth/me/").json()["tenant"])
 
 
 class TenantHasEntitlementTest(TestCase):

@@ -6,6 +6,7 @@ import datetime
 from collections import defaultdict
 
 from django.db import transaction
+from django.db.models import QuerySet
 from django.http import Http404
 from django.utils import timezone
 from rest_framework import serializers, status
@@ -707,7 +708,17 @@ class TodayView(APIView):
         return Response(DocumentSerializer(doc, context={"tenant": tenant}).data)
 
 
-def owner_written_days(tenant: Tenant, *, since: str | None = None, until: str) -> tuple[str, list[str], set[str]]:
+def daily_notes_between(tenant: Tenant, *, since: str | None = None, until: str) -> QuerySet[Document]:
+    """Daily notes in a day-slug range (inclusive), newest first."""
+    documents = Document.objects.filter(tenant=tenant, kind=Document.Kind.DAILY, slug__lte=until)
+    if since is not None:
+        documents = documents.filter(slug__gte=since)
+    return documents.order_by("-slug")
+
+
+def owner_written_days(
+    tenant: Tenant, *, since: str | None = None, until: str, documents: QuerySet[Document] | None = None
+) -> tuple[str, list[str], set[str]]:
     """Daily-note days and which of them the owner wrote on.
 
     Returns ``(assistant_name, day_slugs_newest_first, owner_wrote_slugs)``.
@@ -722,14 +733,15 @@ def owner_written_days(tenant: Tenant, *, since: str | None = None, until: str) 
     Tenant filtering follows the sidebar's RLS-scoped read path; no external
     calls or document creation are needed. ``since``/``until`` are inclusive
     ``YYYY-MM-DD`` bounds on the day slug; ``until`` caps future notes.
+    ``documents`` is :func:`daily_notes_between` for the same range, when the caller
+    has already loaded it.
     """
     assistant_name = rehydrate_for_tenant(tenant, _get_persona_name(tenant)).strip()
-    documents = Document.objects.filter(tenant=tenant, kind=Document.Kind.DAILY, slug__lte=until)
-    if since is not None:
-        documents = documents.filter(slug__gte=since)
+    if documents is None:
+        documents = daily_notes_between(tenant, since=since, until=until)
     days: list[str] = []
     wrote: set[str] = set()
-    for document in documents.order_by("-slug"):
+    for document in documents:
         slug = document.slug
         if not _DATE_RE.fullmatch(slug):
             continue

@@ -15,6 +15,8 @@ from django.db.models import Max
 from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 
+from apps.common.db_batch import ReadPlan, planned
+
 from . import access, plan_projection, services
 from .mission_actions import MissionAction as A
 from .project_hygiene import clean_text
@@ -93,14 +95,19 @@ def _check_step_version(step, data):
         raise Conflict({"detail": Conflict.default_detail, "version": step.version})
 
 
-def get_plan(tenant, mission_id):
+@planned
+def project_plan(tenant, goal) -> ReadPlan:
+    """The plan of a project the caller has already authorized ``tenant`` to read."""
     from apps.common.tenant_tz import tenant_tz
 
+    snapshot = yield from access.project_snapshot.plan(goal, viewer=tenant)
+    return plan_projection.build_plan(snapshot, today=timezone.now().astimezone(tenant_tz(tenant)).date())
+
+
+def get_plan(tenant, mission_id):
     grant = access.authorize_mission(tenant, A.PLAN, {"mission_id": mission_id})
     goal, member = grant.goal, grant.member
-    plan = plan_projection.build_plan(
-        access.project_snapshot(goal, viewer=tenant), today=timezone.now().astimezone(tenant_tz(tenant)).date()
-    )
+    plan = project_plan(tenant, goal)
     plan.update(
         my_membership_id=str(member.id),
         my_role=member.role,
@@ -136,6 +143,23 @@ def finish_project(tenant, user, mission_id, data, *, reopen=False):
         "finished_at": goal.achieved_at,
         "version": goal.version,
     }
+
+
+@transaction.atomic
+def ask_to_finish(tenant, user, mission_id):
+    """Ask the owners to mark an all-done project finished. One per member per
+    project per day; it never finishes the project. The activity row is what a
+    future project chat can show."""
+    goal = access.authorize_mission(tenant, A.ASK_FINISH, {"mission_id": mission_id}).goal
+    statuses = list(access.project_steps(goal).values_list("status", flat=True))
+    if not statuses or any(status not in {"done", "skipped"} for status in statuses) or "done" not in statuses:
+        raise ValidationError("You can ask once every step is done.")
+    if access.recent_finish_asks(goal, tenant.id).exists():
+        return
+    services._append_update(goal, tenant, user, access.FINISH_ASKED)
+    from .project_notifications import notify_finish_ask
+
+    notify_finish_ask(goal, tenant)
 
 
 MAX_PROJECT_PEOPLE = 12
@@ -1111,6 +1135,20 @@ def set_muted(tenant, mission_id, muted):
     if member.muted != muted:
         member.muted = muted
         member.save(update_fields=["muted"])
+    return member
+
+
+@transaction.atomic
+def set_archived(tenant, mission_id, archived):
+    """My own switch: put this project away for me. Nobody else sees it."""
+    member = access.authorize_mission(tenant, A.SETTINGS, {"mission_id": mission_id}).member
+    if archived:
+        if member.archived_at is None:
+            member.archived_at = timezone.now()
+            member.save(update_fields=["archived_at"])
+    else:
+        member.archived_at = None
+        member.save(update_fields=["archived_at"])
     return member
 
 

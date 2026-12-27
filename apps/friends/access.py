@@ -39,6 +39,7 @@ from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied as Forbidden
 from rest_framework.exceptions import ValidationError as BadRequest
 
+from apps.common.db_batch import ReadPlan, RowCount, fetch_together, planned, run_together
 from apps.tenants.models import Tenant
 
 from .mission_actions import FINISHED_ACTIONS, MIXED_ACTIONS, OWNER_ACTIONS, PROJECT_READS, STEP_ACTIONS, TASK_ACTIONS
@@ -243,18 +244,18 @@ def spark_counts_by_owner(viewer_tenant) -> dict:
     neighbors has shared visible to them (friendship OR shared-circle grant), in
     ONE grouped query (no per-neighbor N+1 for the home BFF). A badge count; it
     doesn't subtract the viewer's own reports (negligible for a badge)."""
-    viewer_id = _tenant_id(viewer_tenant)
-    edge_ids = list(
-        Friendship.objects.filter(
-            Q(requester_id=viewer_id) | Q(addressee_id=viewer_id), status=Friendship.Status.ACCEPTED
-        ).values_list("id", flat=True)
-    )
-    circle_ids = my_active_circle_ids(viewer_id)
+    return run_together(spark_counts_plan(viewer_tenant, accepted_edges_qs(viewer_tenant)))[0]
+
+
+def spark_counts_plan(viewer_tenant, edges) -> ReadPlan:
+    """:func:`spark_counts_by_owner` as a read plan over the viewer's accepted ``edges``."""
+    circle_ids = _active_circle_ids_qs(viewer_tenant)
+    yield [edges, circle_ids]
     audience = Q()
-    if edge_ids:
-        audience |= Q(grants__friendship_id__in=edge_ids)
+    if edges:
+        audience |= Q(grants__friendship_id__in=[edge.id for edge in edges])
     if circle_ids:
-        audience |= Q(grants__circle_id__in=circle_ids)
+        audience |= Q(grants__circle_id__in=list(circle_ids))
     if not audience:
         return {}
     rows = (
@@ -264,13 +265,27 @@ def spark_counts_by_owner(viewer_tenant) -> dict:
         .values("owner_tenant_id")
         .annotate(n=Count("id", distinct=True))
     )
+    yield [rows]
     return {row["owner_tenant_id"]: row["n"] for row in rows}
+
+
+def accepted_edges_qs(viewer_tenant) -> QuerySet[Friendship]:
+    """The viewer's accepted friendships, either direction."""
+    viewer_id = _tenant_id(viewer_tenant)
+    return Friendship.objects.filter(
+        Q(requester_id=viewer_id) | Q(addressee_id=viewer_id), status=Friendship.Status.ACCEPTED
+    )
 
 
 def direct_thread_state(viewer_tenant) -> dict:
     """``{other_party_tenant_id: {"thread_id": str, "has_unread": bool}}`` for the
     viewer's 1:1 threads. One query — unread is an ``Exists`` subquery (a message
     newer than the viewer's read cursor, not sent by the viewer)."""
+    return run_together(direct_thread_state_plan(viewer_tenant))[0]
+
+
+def direct_thread_state_plan(viewer_tenant) -> ReadPlan:
+    """:func:`direct_thread_state` as a read plan."""
     viewer_id = _tenant_id(viewer_tenant)
     unread_subq = (
         FriendMessage.objects.filter(
@@ -287,6 +302,7 @@ def direct_thread_state(viewer_tenant) -> dict:
         .select_related("thread", "thread__friendship")
         .annotate(has_unread=Exists(unread_subq))
     )
+    yield [memberships]
     out: dict = {}
     for membership in memberships:
         other = _thread_other_party_id(membership.thread, viewer_id)
@@ -362,6 +378,14 @@ def get_shared_lesson_by_lesson_id(lesson_id, owner_tenant) -> SharedLesson | No
             )
     except (ValueError, ValidationError):
         return None
+
+
+def own_snapshots_qs(owner_tenant, lesson_ids) -> QuerySet[SharedLesson]:
+    """The owner's OWN snapshots for several lessons (owner-scoped, so a foreign
+    lesson id matches nothing). Read it inside the owner's tenant context, e.g.
+    ``fetch_together(..., as_tenant=owner_tenant)``: the table is FORCE RLS and the
+    context must share the read's transaction (see get_shared_lesson_by_lesson_id)."""
+    return SharedLesson.objects.filter(source_lesson_id__in=lesson_ids, owner_tenant_id=_tenant_id(owner_tenant))
 
 
 def ensure_shared_lesson(lesson, owner_tenant) -> tuple[SharedLesson, bool]:
@@ -483,10 +507,12 @@ def create_grant(shared_lesson, friendship=None, circle=None, granted_by=None) -
 
 
 def my_active_circle_ids(tenant) -> list:
-    return list(
-        CircleMembership.objects.filter(tenant_id=_tenant_id(tenant), status="active").values_list(
-            "circle_id", flat=True
-        )
+    return list(_active_circle_ids_qs(tenant))
+
+
+def _active_circle_ids_qs(tenant) -> QuerySet:
+    return CircleMembership.objects.filter(tenant_id=_tenant_id(tenant), status="active").values_list(
+        "circle_id", flat=True
     )
 
 
@@ -909,34 +935,37 @@ def _thread_other_party_id(thread, viewer_id):
     return edge.addressee_id if edge.requester_id == viewer_id else edge.requester_id
 
 
-def chat_absorb_pending_counts(viewer_tenant) -> list[dict]:
+@planned
+def chat_absorb_pending_counts(viewer_tenant) -> ReadPlan:
     """Read-only (no cursor advance) — [{thread_id, from_handle, count}] for
     absorb-enabled threads with un-absorbed messages from the OTHER party. Feeds
     the envelope POINTER (never message text; USER.md is on the share)."""
     viewer_id = _tenant_id(viewer_tenant)
-    blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: skip blocked counterparts + self
-    out: list[dict] = []
+    blocked_ids = blocked_counterpart_ids(viewer_id, as_subquery=True)
     memberships = FriendThreadMembership.objects.filter(
         tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
     ).select_related("thread", "thread__friendship")
-    for membership in memberships:
-        count = (
+    yield [blocked_ids, memberships]
+    blocked = set(blocked_ids) | {viewer_id}  # PR10: skip blocked counterparts + self
+    counts = [
+        RowCount(
             FriendMessage.objects.filter(
                 thread=membership.thread, deleted_at__isnull=True, seq__gt=membership.last_absorbed_seq
             )
             .exclude(sender_tenant_id__in=blocked)
             .exclude(seq__in=_reported_message_seqs(viewer_id))
-            .count()
         )
-        if count:
-            out.append(
-                {
-                    "thread_id": str(membership.thread_id),
-                    "from_handle": _owner_handle(_thread_other_party_id(membership.thread, viewer_id)),
-                    "count": count,
-                }
-            )
-    return out
+        for membership in memberships
+    ]
+    others = [_thread_other_party_id(membership.thread, viewer_id) for membership in memberships]
+    profiles = NeighborProfile.objects.filter(tenant_id__in=[o for o in others if o]).values_list("tenant_id", "handle")
+    yield [*counts, profiles]
+    handles = dict(profiles)
+    return [
+        {"thread_id": str(membership.thread_id), "from_handle": handles.get(other), "count": int(count)}
+        for membership, other, count in zip(memberships, others, counts)
+        if int(count)
+    ]
 
 
 def absorb_pending_chat(viewer_tenant) -> list[dict]:
@@ -1126,6 +1155,16 @@ def sky_friendship_ids(viewer_tenant) -> set:
     )
 
 
+def sky_friendship_ids_plan(viewer_tenant) -> ReadPlan:
+    """:func:`sky_friendship_ids` as a read plan. The table is FORCE RLS, so run it
+    with ``as_tenant=viewer_tenant``."""
+    rows = SkyMembership.objects.filter(viewer_tenant_id=_tenant_id(viewer_tenant)).values_list(
+        "friendship_id", flat=True
+    )
+    yield [rows]
+    return set(rows)
+
+
 def add_to_sky(viewer_tenant, friendship) -> tuple[bool, bool]:
     """Add an accepted-neighbor edge to the viewer's PRIVATE sky. Returns
     ``(created, full)``:
@@ -1257,17 +1296,31 @@ def bond_by_counterpart(viewer_tenant, edges, *, memberships) -> dict:
     """``{counterpart_tenant_id: "light"|"steady"|"strong"}`` for the viewer's
     ACCEPTED ``edges`` in a fixed number of grouped queries (no per-neighbor N+1).
     Unknown/extra edges are ignored; non-accepted edges never get a bucket."""
+    return run_together(bond_plan(viewer_tenant, edges, memberships=memberships))[0]
+
+
+def bond_plan(viewer_tenant, edges, *, memberships) -> ReadPlan:
+    """:func:`bond_by_counterpart` as a read plan: first what the viewer belongs to,
+    then the four grouped counts."""
+    since = timezone.now() - timedelta(days=BOND_WINDOW_DAYS)
+    # Goals still live or touched in the window.
+    my_goal_ids = (
+        memberships.exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
+        .filter(Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since))
+        .values_list("shared_goal_id", flat=True)
+    )
+    my_circle_ids = _active_circle_ids_qs(viewer_tenant)
+    yield [edges, my_goal_ids, my_circle_ids]
+
     viewer_id = _tenant_id(viewer_tenant)
     accepted = [e for e in edges if e.status == Friendship.Status.ACCEPTED]
     if not accepted:
         return {}
     by_edge = {e.id: (e.addressee_id if e.requester_id == viewer_id else e.requester_id) for e in accepted}
     counterparts = set(by_edge.values())
-    since = timezone.now() - timedelta(days=BOND_WINDOW_DAYS)
 
     # 1. Messages in THEIR 1:1 thread (either author), live, within the window.
-    messages: dict = {}
-    for row in (
+    message_rows = (
         FriendMessage.objects.filter(
             thread__kind=FriendThread.Kind.DIRECT,
             thread__friendship_id__in=list(by_edge),
@@ -1276,40 +1329,23 @@ def bond_by_counterpart(viewer_tenant, edges, *, memberships) -> dict:
         )
         .values("thread__friendship_id")
         .annotate(n=Count("seq"))
-    ):
-        messages[by_edge[row["thread__friendship_id"]]] = row["n"]
-
-    # 2. Missions both are ACTIVE in (goal still live or touched in the window).
-    my_goal_ids = list(
-        memberships.exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
-        .filter(Q(shared_goal__status=SharedGoal.Status.ACTIVE) | Q(shared_goal__created_at__gte=since))
-        .values_list("shared_goal_id", flat=True)
     )
-    missions: dict = {}
-    if my_goal_ids:
-        for row in (
-            SharedGoalMembership.objects.filter(
-                shared_goal_id__in=my_goal_ids, status="active", tenant_id__in=counterparts
-            )
-            .values("tenant_id")
-            .annotate(n=Count("shared_goal_id", distinct=True))
-        ):
-            missions[row["tenant_id"]] = row["n"]
-
+    # 2. Missions both are ACTIVE in. An empty id list never reaches the database.
+    mission_rows = (
+        SharedGoalMembership.objects.filter(
+            shared_goal_id__in=list(my_goal_ids), status="active", tenant_id__in=counterparts
+        )
+        .values("tenant_id")
+        .annotate(n=Count("shared_goal_id", distinct=True))
+    )
     # 3. Circles both are ACTIVE members of.
-    my_circle_ids = my_active_circle_ids(viewer_id)
-    circles: dict = {}
-    if my_circle_ids:
-        for row in (
-            CircleMembership.objects.filter(circle_id__in=my_circle_ids, status="active", tenant_id__in=counterparts)
-            .values("tenant_id")
-            .annotate(n=Count("circle_id", distinct=True))
-        ):
-            circles[row["tenant_id"]] = row["n"]
-
+    circle_rows = (
+        CircleMembership.objects.filter(circle_id__in=list(my_circle_ids), status="active", tenant_id__in=counterparts)
+        .values("tenant_id")
+        .annotate(n=Count("circle_id", distinct=True))
+    )
     # 4. Sparks granted on THEIR edge (either owner), ready + active, in window.
-    sparks: dict = {}
-    for row in (
+    spark_rows = (
         LessonShareGrant.objects.filter(
             friendship_id__in=list(by_edge),
             status=LessonShareGrant.Status.ACTIVE,
@@ -1318,8 +1354,13 @@ def bond_by_counterpart(viewer_tenant, edges, *, memberships) -> dict:
         )
         .values("friendship_id")
         .annotate(n=Count("shared_lesson_id", distinct=True))
-    ):
-        sparks[by_edge[row["friendship_id"]]] = row["n"]
+    )
+    yield [message_rows, mission_rows, circle_rows, spark_rows]
+
+    messages = {by_edge[row["thread__friendship_id"]]: row["n"] for row in message_rows}
+    missions = {row["tenant_id"]: row["n"] for row in mission_rows}
+    circles = {row["tenant_id"]: row["n"] for row in circle_rows}
+    sparks = {by_edge[row["friendship_id"]]: row["n"] for row in spark_rows}
 
     return {
         cid: bond_bucket(
@@ -1357,7 +1398,7 @@ def _reach_visible(status, user_is_active, neighborhood_enabled) -> bool:
 
 def reach_by_counterpart(viewer_tenant, edges) -> tuple[dict, str | None]:
     """``({counterpart_tenant_id: bucket|None}, total_bucket|None)`` for the
-    viewer's ACCEPTED ``edges``, in two queries (blocks + one edge scan).
+    viewer's ACCEPTED ``edges``, in two queries (blocks, then one edge scan).
 
     Reach through a friend = that friend's accepted neighbors, minus the viewer,
     the viewer's own accepted neighbors, anyone in a blocked edge with the
@@ -1365,7 +1406,14 @@ def reach_by_counterpart(viewer_tenant, edges) -> tuple[dict, str | None]:
     friend who is themselves gone or has the Neighborhood off hides their
     network: ``None``, and they add nothing to the total. The total buckets the
     DEDUPED union across friends."""
+    return run_together(reach_plan(viewer_tenant, edges))[0]
+
+
+def reach_plan(viewer_tenant, edges) -> ReadPlan:
+    """:func:`reach_by_counterpart` as a read plan."""
     viewer_id = _tenant_id(viewer_tenant)
+    blocked = blocked_counterpart_ids(viewer_id, as_subquery=True)
+    yield [edges, blocked]
     counterparts = {
         (e.addressee_id if e.requester_id == viewer_id else e.requester_id)
         for e in edges
@@ -1373,7 +1421,7 @@ def reach_by_counterpart(viewer_tenant, edges) -> tuple[dict, str | None]:
     }
     if not counterparts:
         return {}, None
-    excluded = counterparts | blocked_counterpart_ids(viewer_id) | {viewer_id}
+    excluded = counterparts | set(blocked) | {viewer_id}
 
     # One scan: every accepted edge touching a counterpart — including the
     # viewer↔counterpart edge itself, which carries the counterpart's own
@@ -1391,6 +1439,7 @@ def reach_by_counterpart(viewer_tenant, edges) -> tuple[dict, str | None]:
         "addressee__user__is_active",
         "addressee__neighborhood_enabled",
     )
+    yield [rows]
     hidden: set = set()
     through: dict = {cid: set() for cid in counterparts}
     for r_id, r_status, r_active, r_nbhd, a_id, a_status, a_active, a_nbhd in rows:
@@ -1431,11 +1480,22 @@ def mission_memberships(*, for_delivery=False):
 # Internal throttle records use the existing activity clock but are never member activity.
 STEP_PUSH_RECEIPT_KINDS = ("step_changed_push", "step_cancelled_push")
 STEP_CHANGE_PUSH, STEP_CANCEL_PUSH = STEP_PUSH_RECEIPT_KINDS
+# An ordinary activity kind; no schema change needed (`kind` is a free CharField in the database).
+FINISH_ASKED = "finish_asked"
 
 
 def mission_updates_all():
     """Mission activity across all authors, excluding internal push receipts."""
     return SharedGoalUpdate.objects.exclude(kind__in=STEP_PUSH_RECEIPT_KINDS)
+
+
+def recent_finish_asks(goal, tenant_id):
+    return mission_updates_all().filter(
+        shared_goal=goal,
+        tenant_id=tenant_id,
+        kind=FINISH_ASKED,
+        created_at__gte=timezone.now() - timedelta(days=1),
+    )
 
 
 def step_push_receipts():
@@ -1658,6 +1718,8 @@ def _bind_children(actor, action, scope, grant):
     goal, member = grant.goal, grant.member
     if action in OWNER_ACTIONS and not can_edit_project(member.role):
         raise Forbidden(OWNER_ACTIONS[action])
+    if action == A.ASK_FINISH and can_edit_project(member.role):
+        raise Forbidden("You can mark this project finished yourself.")
     if action in {A.CREATE_STEP, A.EDIT_STEP} and scope.get("milestone_id"):
         _item(project_milestones(goal), scope["milestone_id"])
     if action in STEP_ACTIONS:
@@ -1944,58 +2006,33 @@ def task_project_refs(tenant, step_ids, goal_ids):
 
 
 def _task_project_refs(tenant, step_ids, goal_ids) -> tuple[dict, dict]:
-    """Resolve task project pointers on a transaction-pinned tenant backend.
+    """Resolve task project pointers in one round trip, in the tenant's own context.
 
     ``SharedGoalStep`` is FORCE RLS for ``app_user`` (friends 0015). Over the
     transaction-mode pooler the request's session-scoped GUC is not present on
     later statements, so the step read and the membership/title read must share
-    one transaction that re-asserts the tenant context — exactly what
-    ``RLSRequestTransactionMixin`` gives a tenant request. Returns
-    ``(step_goals, titles)`` keyed by step id and goal id respectively.
+    one transaction that re-asserts the tenant context and restores the caller's:
+    ``fetch_together(..., as_tenant=tenant)``. Returns ``(step_goals, titles)``
+    keyed by step id and goal id respectively.
     """
-    from apps.tenants.middleware import set_rls_context
-
     from .models import SharedGoalStep
 
     step_ids = set(step_ids)
     goal_ids = set(goal_ids)
     if not step_ids and not goal_ids:
         return {}, {}
-    with transaction.atomic():
-        # Remember any context already set by an outer transaction: a nested
-        # atomic is a savepoint, so the SET LOCAL below would otherwise outlive
-        # this lookup and bleed the tenant/service GUC into the caller's work.
-        with connection.cursor() as cur:
-            cur.execute("SELECT current_setting('app.tenant_id', true), current_setting('app.service_role', true)")
-            previous_tenant, previous_service = cur.fetchone()
-        set_rls_context(tenant_id=_tenant_id(tenant), as_tenant=True)
-        memberships = _active_memberships(tenant).exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
-        step_goals: dict = {}
-        if step_ids:
-            step_goals = {
-                row["id"]: row["shared_goal_id"]
-                for row in SharedGoalStep.objects.filter(
-                    id__in=step_ids, shared_goal_id__in=memberships.values("shared_goal_id")
-                ).values("id", "shared_goal_id")
-            }
-        all_goal_ids = goal_ids | set(step_goals.values())
-        titles: dict = {}
-        if all_goal_ids:
-            titles = {
-                row["shared_goal_id"]: row["shared_goal__title"]
-                for row in memberships.filter(shared_goal_id__in=all_goal_ids).values(
-                    "shared_goal_id", "shared_goal__title"
-                )
-            }
-        # Same restore discipline as backstop_service_context: rollback already
-        # undoes SET LOCAL, so never issue restoration SQL on a broken txn.
-        if not connection.needs_rollback:
-            with connection.cursor() as cur:
-                cur.execute(
-                    "SELECT set_config('app.tenant_id', %s, true), set_config('app.service_role', %s, true)",
-                    [previous_tenant or "", previous_service or ""],
-                )
-    return step_goals, titles
+    memberships = _active_memberships(tenant).exclude(shared_goal__status=SharedGoal.Status.ABANDONED)
+    steps = SharedGoalStep.objects.filter(
+        id__in=step_ids, shared_goal_id__in=memberships.values("shared_goal_id")
+    ).values("id", "shared_goal_id")
+    titles = memberships.filter(
+        Q(shared_goal_id__in=goal_ids) | Q(shared_goal_id__in=steps.values("shared_goal_id"))
+    ).values("shared_goal_id", "shared_goal__title")
+    fetch_together(steps, titles, as_tenant=tenant)
+    return (
+        {row["id"]: row["shared_goal_id"] for row in steps},
+        {row["shared_goal_id"]: row["shared_goal__title"] for row in titles},
+    )
 
 
 def mission_summary(tenant, mission_id) -> dict | None:
@@ -2282,13 +2319,11 @@ def project_dependencies(goal):
     return SharedGoalStepDependency.objects.filter(blocker__shared_goal=goal, blocked__shared_goal=goal)
 
 
-def _own_goal_title(viewer, goal_id):
-    """Title of the VIEWER's own journal Goal (never another tenant's)."""
-    if not goal_id:
-        return None
+def _own_goal_titles(viewer, goal_ids):
+    """``(id, title)`` of the VIEWER's own journal Goals (never another tenant's)."""
     from apps.journal.models import Goal
 
-    return Goal.objects.filter(id=goal_id, tenant_id=_tenant_id(viewer)).values_list("title", flat=True).first()
+    return Goal.objects.filter(id__in=goal_ids, tenant_id=_tenant_id(viewer)).values_list("id", "title")
 
 
 def _step_snapshot_fields(row):
@@ -2298,25 +2333,46 @@ def _step_snapshot_fields(row):
     return fields
 
 
-def project_snapshot(goal, *, viewer):
-    """Eager control-plane data; mute preferences are private to the viewer.
+@planned
+def project_snapshot(goal, *, viewer) -> ReadPlan:
+    """Eager control-plane data; mute and archive preferences are private to the viewer.
 
     Pure projection cannot lazily read a Task. The caller has checked membership.
     """
-    members = list(
-        mission_memberships()
-        .filter(shared_goal=goal)
-        .values("id", "tenant_id", "role", "status", "muted", "linked_goal_id")
-    )
     viewer_id = _tenant_id(viewer)
+    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
+    visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
+    memberships = mission_memberships().filter(shared_goal=goal)
+    members = memberships.annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id))).values(
+        "id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked"
+    )
+    assignments = project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
+    milestone_rows = project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
+    profile_rows = NeighborProfile.objects.filter(tenant_id__in=memberships.values("tenant_id"))
+    own_goal_titles = _own_goal_titles(viewer, memberships.filter(tenant_id=viewer_id).values("linked_goal_id"))
+    step_rows = (
+        project_steps(goal)
+        .annotate(
+            notes_count=Count("notes", filter=visible_notes),
+            last_note_at=Max("notes__created_at", filter=visible_notes),
+        )
+        .values(
+            *STEP_COLUMNS,
+            "created_by_id",
+            "completed_by_id",
+            "review_set_by_id",
+            "reviewed_by_id",
+            hide_proof=Q(completed_by_id__in=blocked),
+        )
+    )
+    edges = project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)
+    yield [members, assignments, milestone_rows, profile_rows, own_goal_titles, step_rows, edges]
+
+    members, assignments = list(members), list(assignments)
     viewer_member = next((m for m in members if m["tenant_id"] == viewer_id and m["status"] == "active"), None)
     if viewer_member is None:
         raise NotFound("No such mission.")
     viewer_role, viewer_membership_id = viewer_member["role"], viewer_member["id"]
-    blocked = blocked_counterpart_ids(viewer, as_subquery=True)
-    assignments = list(
-        project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
-    )
     assignments_by_step = {}
     for assignment in assignments:
         if assignment.pop("hide_note"):
@@ -2327,9 +2383,10 @@ def project_snapshot(goal, *, viewer):
             **{key: row[key] for key in MILESTONE_COLUMNS},
             "can_edit": goal.status != "achieved" and can_edit_milestone(viewer_role, viewer_id, row["created_by_id"]),
         }
-        for row in project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
+        for row in milestone_rows
     ]
-    profiles = {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in=[m["tenant_id"] for m in members])}
+    profiles = {p.tenant_id: p for p in profile_rows}
+    linked_goal_titles = dict(own_goal_titles)
     membership_by_tenant = {m["tenant_id"]: m["id"] for m in members}
     roster = []
     for member in members:
@@ -2349,11 +2406,12 @@ def project_snapshot(goal, *, viewer):
         if member["id"] == viewer_membership_id:
             person.update(
                 muted=member["muted"],
+                archived=member["archived_at"] is not None,
+                finish_asked=bool(member["finish_asked"]),
                 linked_goal_id=member["linked_goal_id"],
-                linked_goal_title=_own_goal_title(viewer, member["linked_goal_id"]),
+                linked_goal_title=linked_goal_titles.get(member["linked_goal_id"]),
             )
         roster.append(person)
-    visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     return {
         "mission_id": goal.id,
         "title": goal.title,
@@ -2376,19 +2434,7 @@ def project_snapshot(goal, *, viewer):
                 "reviewed_by_membership_id": membership_by_tenant.get(row["reviewed_by_id"]),
                 "review_set_by_membership_id": membership_by_tenant.get(row["review_set_by_id"]),
             }
-            for row in project_steps(goal)
-            .annotate(
-                notes_count=Count("notes", filter=visible_notes),
-                last_note_at=Max("notes__created_at", filter=visible_notes),
-            )
-            .values(
-                *STEP_COLUMNS,
-                "created_by_id",
-                "completed_by_id",
-                "review_set_by_id",
-                "reviewed_by_id",
-                hide_proof=Q(completed_by_id__in=blocked),
-            )
+            for row in step_rows
             for editable in [
                 goal.status != "achieved"
                 and can_edit_step(
@@ -2401,7 +2447,7 @@ def project_snapshot(goal, *, viewer):
             ]
         ],
         "assignments": assignments,
-        "edges": list(project_dependencies(goal).order_by("id").values(*EDGE_FIELDS)),
+        "edges": list(edges),
     }
 
 

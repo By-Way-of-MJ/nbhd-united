@@ -18,6 +18,7 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
@@ -971,8 +972,12 @@ def _is_common_word_span(matched_lower: str, at_sentence_start: bool) -> bool:
     return all(token in _COMMON_WORD_STOPLIST or token in _NAME_COLLISION_STOPLIST for token in tokens)
 
 
+@lru_cache(maxsize=4096)
 def _is_degenerate_span(text: str) -> bool:
     """True for spans too short or too featureless to be real PII.
+
+    Cached because every authored field asks this about the tenant's whole name
+    list, and the answer depends on nothing but the text.
 
     A stripped span under 3 chars, or one with no letter and no digit, is
     almost always a mis-detected fragment (a single letter, ``_``, ``[``,
@@ -1268,8 +1273,14 @@ def _known_name_edge_anchor(edge_char: str) -> str:
     return "" if contains_cjk(edge_char) else r"\b"
 
 
+@lru_cache(maxsize=4096)
 def known_name_pattern(original: str) -> re.Pattern:
-    """Compile the exact conditional-boundary matcher used for substitution."""
+    """Compile the exact conditional-boundary matcher used for substitution.
+
+    Cached because every authored field walks the tenant's whole name list.
+    ``re``'s own cache holds 512 patterns, so a longer list evicted itself and
+    recompiled every name for every field (~30 ms per field at 1,100 names).
+    """
     esc = re.escape(original)
     left = _known_name_edge_anchor(original[:1])
     right = _known_name_edge_anchor(original[-1:])
@@ -1754,15 +1765,16 @@ def redact_user_message_checked(
 
     _reset_neural_detector_outcome()
     try:
-        redacted = _redact_user_message(
-            text,
-            tenant,
-            policy,
-            allow_user_name=allow_user_name,
-            mint=mint,
-            ingress=ingress,
-            **({"background": True} if background else {}),
-        )
+        with _detecting_for(tenant):
+            redacted = _redact_user_message(
+                text,
+                tenant,
+                policy,
+                allow_user_name=allow_user_name,
+                mint=mint,
+                ingress=ingress,
+                **({"background": True} if background else {}),
+            )
     except Exception as exc:
         if mint == MINT_REDACT_ONLY:
             # Detector exceptions may contain the private input; context readers
@@ -2278,6 +2290,20 @@ def _has_adjacent_address_label(ent: dict, model_results: list[dict], max_gap: i
 
 
 _detection_cache = ContextVar("pii_detection_cache", default=None)
+# Tenant whose text is being checked. The shared detector only remembers answers
+# for scoped calls, and never shares them between scopes.
+_detection_scope: ContextVar[str | None] = ContextVar("pii_detection_scope", default=None)
+
+
+@contextmanager
+def _detecting_for(tenant):
+    """Scope detector calls inside the block to one tenant."""
+    tenant_id = getattr(tenant, "pk", None)
+    token = _detection_scope.set(str(tenant_id) if tenant_id else None)
+    try:
+        yield
+    finally:
+        _detection_scope.reset(token)
 
 
 @contextmanager
@@ -2295,6 +2321,24 @@ def reuse_detections():
         yield
     finally:
         _detection_cache.reset(token)
+
+
+def _trim_to_number(text: str, start: int, end: int) -> tuple[int, int]:
+    """Drop digit-free words from the front of an ID/account span.
+
+    The model often reports the naming words too ("is D1234567", "MRN
+    00482913"). The shape check rejects a span holding prose, so without this a
+    number the model DID find was thrown away and sent to the provider. Amounts
+    ("is 500000 yen") and spans with under six digits ("photo 35x45mm") are
+    returned as they came, so the shape check still drops them.
+    """
+    from apps.pii.identifier_rules import is_followed_by_amount_word
+
+    span = text[start:end]
+    first = re.search(r"\S*\d", span)
+    if first is None or sum(ch.isdigit() for ch in span) < 6 or is_followed_by_amount_word(text, end):
+        return start, end
+    return start + first.start(), end
 
 
 def _detect_pii(
@@ -2346,8 +2390,8 @@ def _detect_pii(
             else:
                 from apps.pii.shared_client import SharedPiiPipeline
 
-                if background and isinstance(pii_pipeline, SharedPiiPipeline):
-                    model_results = pii_pipeline(detect_text, background=True)
+                if isinstance(pii_pipeline, SharedPiiPipeline):
+                    model_results = pii_pipeline(detect_text, background=background, scope=_detection_scope.get())
                 else:
                     model_results = pii_pipeline(detect_text)
                 if cached is not None:
@@ -2420,6 +2464,8 @@ def _detect_pii(
             # expansion could grab an adjacent digit.
             if snap_to_word_boundaries is not None and entity_type in ("PERSON", "LOCATION"):
                 start, end = snap_to_word_boundaries(text, start, end)
+            elif entity_type in ("ID_DOCUMENT", "ACCOUNT"):
+                start, end = _trim_to_number(text, start, end)
             results.append(
                 DetectedEntity(
                     entity_type=entity_type,
@@ -2433,9 +2479,10 @@ def _detect_pii(
     # both map to PERSON — merge into a single span covering "Sarah Chen")
     results = _merge_adjacent_spans(results, text)
 
-    # 2. Presidio regex — credit cards (Luhn), IBANs (checksum), emails (regex
-    # fallback). Runs over the placeholder-masked copy too, so a numeric
-    # recognizer can never latch onto a placeholder's counter digits.
+    # 2. Pattern rules — credit cards (Luhn), IBANs (checksum), emails (regex
+    # fallback), phones, and named ID/account numbers. Runs over the
+    # placeholder-masked copy too, so a numeric recognizer can never latch onto
+    # a placeholder's counter digits.
     pattern_recognizers = get_pattern_recognizers()
     for entity_type, recognizer in pattern_recognizers.items():
         if entity_type in entities:
@@ -2748,7 +2795,9 @@ def _filter_results(
     return filtered
 
 
-_PRESIDIO_STRUCTURED_TYPES = frozenset({"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IBAN_CODE"})
+_PRESIDIO_STRUCTURED_TYPES = frozenset(
+    {"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IBAN_CODE", "ID_DOCUMENT", "ACCOUNT"}
+)
 
 
 def _is_validated_presidio_span(result: DetectedEntity) -> bool:

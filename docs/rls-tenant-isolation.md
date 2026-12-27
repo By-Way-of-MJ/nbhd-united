@@ -71,8 +71,11 @@ Three authentication paths set RLS context, each suited to a different caller:
 
 - **Caller:** Authenticated users via the frontend.
 - **Mechanism:** SimpleJWT validates the `Authorization: Bearer <token>` header.
-  `TenantContextMiddleware` then calls `set_rls_context(tenant_id=...,
-  user_id=...)`.
+  `JWTAuthenticationWithRLS` (`apps/tenants/authentication.py`) then loads the
+  user and sets the three variables in the same statement, to save a
+  cross-region round trip (`apps/tenants/auth_lookup.py`; personal access tokens
+  use the same path). It marks the context dirty *before* running the query, so
+  the reset in `process_response` always runs, even if the user is then rejected.
 - **Context set:** `app.tenant_id` + `app.user_id`.
 - **Service role:** Not set — user sees only their own tenant's data.
 

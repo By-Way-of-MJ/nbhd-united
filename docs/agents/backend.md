@@ -14,6 +14,7 @@ Read before writing Django code. `docs/agents/invariants.md` holds the platform-
 
 - **Postgres puts NULL FIRST on DESC.** `.order_by("-fk_id").first()` to "prefer the non-null row" silently inverts. Use two queries, or `F("fk_id").desc(nulls_last=True)`.
 - **`.count()` on a prefetched related manager ignores the prefetch cache** and fires a fresh COUNT per row. Annotate on the queryset (`Count(..., distinct=True)` — `distinct` is required when annotating two joins).
+- **Count round trips, not just queries.** The database is ~28 ms away and most queries take ~1 ms, so a screen with many small independent reads should build its querysets first and load them with `apps.common.db_batch.fetch_together(...)` (one trip) or `run_together(...)` (one trip per dependent step). Pass `as_tenant=tenant` for FORCE RLS tables. `PERF db_queries` counts such a batch as one. `DB_FETCH_TOGETHER=False` runs the same reads one at a time.
 - Treat any N+1 as high severity — they surface as user-visible UI hangs, and serializer `source="fk.id"` traversals are the classic source (read the raw FK column instead: field named `<fk>_id`, no `source=` kwarg).
 
 ## Connections, transactions, RLS

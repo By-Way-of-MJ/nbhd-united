@@ -33,6 +33,7 @@ to all tenants once Fuel/Core snapshot pipelines ship.
 
 from __future__ import annotations
 
+from apps.common.db_batch import ReadPlan, RowCount, planned
 from apps.orchestrator.envelope_registry import register_section
 from apps.tenants.models import Tenant
 
@@ -87,7 +88,8 @@ def render_observation_mode_rules(tenant: Tenant) -> str:
     refresh_on=(AssistantInsight, PillarSnapshot),
     order=15,
 )
-def render_observation_mode(tenant: Tenant, *, max_chars: int = 600) -> str:
+@planned
+def render_observation_mode(tenant: Tenant, *, max_chars: int = 600) -> ReadPlan:
     """Tiny USER.md section: counts only.
 
     The behavioral rules (observation gate + register selection) live in
@@ -97,15 +99,11 @@ def render_observation_mode(tenant: Tenant, *, max_chars: int = 600) -> str:
     confirmed/refuted history reflected back when the user touches
     Horizons.
     """
-    open_count = AssistantInsight.objects.filter(
-        tenant=tenant, pillar=Pillar.GRAVITY.value, status=AssistantInsight.Status.OPEN
-    ).count()
-    confirmed_count = AssistantInsight.objects.filter(
-        tenant=tenant, pillar=Pillar.GRAVITY.value, status=AssistantInsight.Status.CONFIRMED
-    ).count()
-    refuted_count = AssistantInsight.objects.filter(
-        tenant=tenant, pillar=Pillar.GRAVITY.value, status=AssistantInsight.Status.REFUTED
-    ).count()
+    insights = AssistantInsight.objects.filter(tenant=tenant, pillar=Pillar.GRAVITY.value)
+    status = AssistantInsight.Status
+    counts = [RowCount(insights.filter(status=s)) for s in (status.OPEN, status.CONFIRMED, status.REFUTED)]
+    yield counts
+    open_count, confirmed_count, refuted_count = map(int, counts)
 
     text = (
         f"_Gravity memory: {open_count} open, {confirmed_count} confirmed, {refuted_count} refuted. "

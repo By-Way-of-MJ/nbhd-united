@@ -22,6 +22,7 @@ from apps.pii.redactor import (
     MINT_VALIDATED,
     NeuralDetectorUnavailable,
     _detect_pii,
+    _detecting_for,
     _filter_results,
     _neural_detector_available,
     _reset_neural_detector_outcome,
@@ -191,12 +192,13 @@ def _residual_summary(
     tier = getattr(tenant, "model_tier", "starter")
     policy = TIER_POLICIES.get(tier, TIER_POLICIES["starter"])
     _reset_neural_detector_outcome()
-    results = _detect_pii(
-        text,
-        policy.get("entities", []),
-        policy.get("score_threshold", 0.7),
-        **({"background": True} if background else {}),
-    )
+    with _detecting_for(tenant):
+        results = _detect_pii(
+            text,
+            policy.get("entities", []),
+            policy.get("score_threshold", 0.7),
+            **({"background": True} if background else {}),
+        )
     if _neural_detector_available() is not True:
         raise NeuralDetectorUnavailable
     denylist = getattr(tenant, "pii_denylist", None) or {}

@@ -3,6 +3,7 @@ per-tenant serialization for warm-tenant rapid-fire messages."""
 
 import uuid
 
+from django.conf import settings
 from django.db import models
 
 
@@ -961,6 +962,13 @@ class AppChatMessage(models.Model):
         help_text="Monotonic sequence of the latest partial_text write; a stale/duplicate "
         "post (seq <= this) is ignored so out-of-order events can't rewind the stream.",
     )
+    steps = models.JSONField(
+        default=list,
+        db_default=[],
+        blank=True,
+        help_text="Ordered completed progress steps reported for the in-flight turn: "
+        "a bounded list of validated {'kind', 'ok'} entries, oldest first.",
+    )
     notified_at = models.DateTimeField(
         null=True,
         blank=True,
@@ -986,6 +994,11 @@ class AppChatMessage(models.Model):
     # never source text or detector output.
     redaction_confirmed = models.BooleanField(null=True)
     redaction_reason = models.CharField(max_length=32, blank=True, default="")
+    # True when the INBOUND moderation check blocked this app turn before it
+    # reached the tenant container. The row still flips READY (the user gets the
+    # localized refusal) but its user text must never be replayed into a recap or
+    # the USER.md conversation digest. Model-bound readers exclude these rows.
+    moderation_blocked = models.BooleanField(default=False)
     # Up to 3 short tappable choice labels parsed from a trailing
     # ``[[quick-replies: A | B | C]]`` marker on the assistant reply (see
     # ``apps.router.quick_replies.extract_quick_replies``). Rides the SAME
@@ -1211,3 +1224,59 @@ class DeviceToken(models.Model):
 
     def __str__(self) -> str:
         return f"DeviceToken({self.environment}, user={self.user_id})"
+
+
+class AssistantReplyReport(models.Model):
+    """A person reported an assistant message they saw in the app feed.
+
+    Points at the reported row; holds no copy of its text (the row keeps its own
+    at-rest posture). ``reason`` is one of REASONS; ``detail`` is the person's
+    optional note.
+    """
+
+    REASONS = (
+        "Violence or danger",
+        "Self-harm",
+        "Sexual content",
+        "Hate or abuse",
+        "Harassment",
+        "Wrong information",
+        "Spam",
+        "Other",
+    )
+
+    class Kind(models.TextChoices):
+        APP_REPLY = "app_reply", "App reply"
+        PROACTIVE = "proactive", "Proactive message"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey("tenants.Tenant", on_delete=models.CASCADE, related_name="+")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    app_message = models.ForeignKey(
+        "router.AppChatMessage", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    proactive = models.ForeignKey(
+        "router.ProactiveOutbound", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+    reason = models.CharField(max_length=32)
+    detail = models.CharField(max_length=280, blank=True, default="")
+    status = models.CharField(max_length=12, default="open")  # open | reviewed | dismissed
+    created_at = models.DateTimeField(auto_now_add=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "assistant_reply_reports"
+        indexes = [models.Index(fields=["status", "created_at"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "app_message"],
+                condition=models.Q(app_message__isnull=False),
+                name="uniq_report_app_message",
+            ),
+            models.UniqueConstraint(
+                fields=["tenant", "proactive"],
+                condition=models.Q(proactive__isnull=False),
+                name="uniq_report_proactive",
+            ),
+        ]

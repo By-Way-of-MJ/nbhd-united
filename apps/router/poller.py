@@ -388,6 +388,7 @@ class TelegramPoller:
         # Quick-reply buttons and the journal deep-link chip are iOS-only for
         # now — Telegram has no transport for either here, so just strip the
         # markers (never let them leak as raw text).
+        from apps.router.guide_card import guide_cards_to_links
         from apps.router.journal_link import extract_journal_link
         from apps.router.panels import extract_panels
         from apps.router.quick_replies import extract_quick_replies
@@ -395,6 +396,7 @@ class TelegramPoller:
 
         text, _panels = extract_panels(text)
         text, _a2ui = extract_card(text)
+        text = guide_cards_to_links(text)
         text, _quick_replies = extract_quick_replies(text, tenant_id=tenant.id, channel="telegram_poller")
         text, _journal_link = extract_journal_link(text, tenant_id=tenant.id, channel="telegram_poller")
 

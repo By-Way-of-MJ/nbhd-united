@@ -28,6 +28,8 @@ from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
+from apps.pii.config import DEFAULT_DETECTOR_ENGINE, resolve_detector_engine
+
 GOLDEN_PATH = Path(__file__).with_name("golden_set.json")
 
 
@@ -131,6 +133,66 @@ def run_golden_check(
     return 0
 
 
+def run_batch_parity_check(pipeline: Any, texts: list[str]) -> int:
+    """Fail unless reading texts together gives the same answers as one at a time.
+
+    Saves rely on this (see ``SharedDetectorServer._prepare``), and float rounding
+    depends on the processor and torch build, so it is proven on the built image.
+    """
+    from apps.pii.liquid_engine import MIN_BATCH_LABEL_MARGIN
+    from apps.pii.shared_server import DEFAULT_BATCH_MAX
+
+    texts = sorted(dict.fromkeys(texts), key=len)
+    encodings = [
+        pipeline._tokenizer(text, return_offsets_mapping=True, return_special_tokens_mask=True) for text in texts
+    ]
+    alone = [pipeline._batch_logits([encoded])[0] for encoded in encodings]
+    expected = [pipeline(text) for text in texts]
+    different: list[str] = []
+    compared = 0
+    largest_shift = 0.0
+    # A few sizes, so each text is read with different neighbours and padding.
+    for size in (2, 7, DEFAULT_BATCH_MAX, 32):
+        for start in range(0, len(texts), size):
+            window = slice(start, start + size)
+            for logits, single in zip(pipeline._batch_logits(encodings[window]), alone[window], strict=True):
+                largest_shift = max(largest_shift, float((logits - single).abs().max()))
+            answers = pipeline.predict_batch(texts[window])
+            for text, answer, single in zip(texts[window], answers, expected[window], strict=True):
+                if answer is not None:
+                    compared += 1
+                    if answer != single:
+                        different.append(text)
+    print(
+        f"PII batch parity: {compared} answers compared over {len(texts)} texts, {len(different)} different, "
+        f"largest logit shift {largest_shift:.6f} (guard {MIN_BATCH_LABEL_MARGIN})"
+    )
+    # Two labels can each move by the shift, so the guard must cover twice that.
+    if different or not compared or largest_shift * 2 >= MIN_BATCH_LABEL_MARGIN:
+        print("batch parity FAILED" + "".join(f"\n    {text!r}" for text in dict.fromkeys(different)))
+        return 1
+    return 0
+
+
+# Short strings like the ones a workout or calendar save sends.
+_PARITY_TEXTS = [
+    "Bench Press",
+    "Back Squat",
+    "Warm up",
+    "reps",
+    "kg",
+    "Monday",
+    "Easy 5k with John Smith",
+    "Call Alice Morgan at 415-555-0134",
+    "Dinner at 12 Elm Street, Oakland",
+    "Dr. Priya Raman, 9am",
+    "Email sam.lee@example.com about the plan",
+    "田中さんと朝ラン",
+    "Romanian Deadlift 3x8 @ RPE 7",
+    "Felt strong today, left knee a bit sore after the second set",
+]
+
+
 def main() -> int:
     _ensure_django()
 
@@ -138,11 +200,21 @@ def main() -> int:
         golden = json.load(fh)
 
     expected_misses = _parse_expected_misses(os.environ.get("PII_GOLDEN_EXPECTED_MISSES", ""))
-    return run_golden_check(
+    failed = run_golden_check(
         golden,
         expected_misses=expected_misses,
         redacted_spans=_redacted_spans,
     )
+    if resolve_detector_engine(os.environ.get("PII_DETECTOR_ENGINE", DEFAULT_DETECTOR_ENGINE)) == "liquid":
+        import torch
+
+        from apps.pii.liquid_engine import get_liquid_pii_pipeline
+
+        torch.set_num_threads(1)  # as the serving checker runs
+        failed |= run_batch_parity_check(
+            get_liquid_pii_pipeline(), _PARITY_TEXTS + [row["text"] for row in golden if len(row["text"]) <= 255]
+        )
+    return failed
 
 
 if __name__ == "__main__":

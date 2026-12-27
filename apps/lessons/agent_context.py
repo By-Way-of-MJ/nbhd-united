@@ -31,7 +31,8 @@ from typing import Any
 from django.db.models import Count, Q
 from django.utils import timezone
 
-from apps.lessons.models import Lesson
+from apps.common.db_batch import ReadPlan, attach, planned
+from apps.lessons.models import Lesson, StarJournalEntry, TutoringSession
 from apps.pii.authoring import truncate_placeholder_safe
 from apps.tenants.models import Tenant
 
@@ -78,9 +79,10 @@ def _star_activity_at(star: Lesson) -> datetime:
     return max(candidates)
 
 
+@planned
 def recent_active_stars(
     tenant: Tenant, *, days: int = _DEFAULT_WINDOW_DAYS, limit: int = 5, exclude_ids: set[int] | None = None
-) -> list[Lesson]:
+) -> ReadPlan:
     """Approved stars the user has been actively working through, newest first.
 
     A star is "active" when, within the window, it was tutored, visited, or
@@ -100,9 +102,14 @@ def recent_active_stars(
         )
         .distinct()
         .defer("embedding")
-        .prefetch_related("journal_entries", "tutoring_sessions")
     )
+    yield [qs]
     stars = list(qs)
+    entries = StarJournalEntry.objects.filter(star__in=stars)
+    sessions = TutoringSession.objects.filter(star__in=stars)
+    yield [entries, sessions]
+    attach(stars, "journal_entries", "star_id", entries)
+    attach(stars, "tutoring_sessions", "star_id", sessions)
     stars.sort(key=_star_activity_at, reverse=True)
     return stars[:limit]
 
@@ -249,13 +256,14 @@ def _envelope_insight_line(insights: list[dict[str, Any]]) -> str:
     return "tutoring: " + ", ".join(bits)
 
 
-def render_constellation_envelope(tenant: Tenant, *, limit: int = 3) -> str:
+@planned
+def render_constellation_envelope(tenant: Tenant, *, limit: int = 3) -> ReadPlan:
     """Markdown body for the USER.md ``Constellation — active stars`` section.
 
     Empty string when nothing is active, so the registry omits the heading.
     Kept tight — this rides in USER.md on every turn.
     """
-    stars = recent_active_stars(tenant, days=_DEFAULT_WINDOW_DAYS, limit=limit)
+    stars = yield from recent_active_stars.plan(tenant, days=_DEFAULT_WINDOW_DAYS, limit=limit)
     if not stars:
         return ""
 

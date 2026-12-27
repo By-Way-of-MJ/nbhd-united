@@ -148,7 +148,7 @@ def build_thread_recap_block(
             tenant=tenant,
             thread_id=thread_id,
             status=AppChatMessage.Status.READY,
-        )
+        ).exclude(moderation_blocked=True)
         if exclude_ids:
             base_qs = base_qs.exclude(client_msg_id__in=exclude_ids)
 

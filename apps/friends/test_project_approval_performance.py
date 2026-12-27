@@ -1,6 +1,8 @@
 """Real authoring/signals, with only neural inference and external pushes stubbed."""
 
 import json
+import time
+from datetime import timedelta
 from functools import partial
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -131,6 +133,14 @@ def legacy_publish_draft(tenant, user, draft_id, extra_member_friendship_ids=Non
 class ApprovalPerformanceTests(TestCase):
     def setUp(self):
         cache.clear()
+        # The audit rows are compared in created_at order. A machine that corrects its
+        # clock backwards mid-test would shuffle them, so use one that only moves forward.
+        started, ticking_since = timezone.now(), time.monotonic()
+        steady = patch.object(
+            timezone, "now", side_effect=lambda: started + timedelta(seconds=time.monotonic() - ticking_since)
+        )
+        steady.start()
+        self.addCleanup(steady.stop)
         self.tenant = _tenant("approval_perf")
         self.tenant.layer1_placeholder_writes = True
         self.tenant.save(update_fields=["layer1_placeholder_writes"])

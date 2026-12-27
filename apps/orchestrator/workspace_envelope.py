@@ -38,8 +38,9 @@ from datetime import UTC, datetime
 from django.conf import settings
 from django.core.cache import cache
 
+from apps.common.db_batch import plan_of, run_together
 from apps.orchestrator.azure_client import download_workspace_file, upload_workspace_file
-from apps.orchestrator.envelope_registry import all_sections
+from apps.orchestrator.envelope_registry import EnvelopeSection, all_sections
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -101,6 +102,26 @@ def _render_current_time_line(tenant: Tenant) -> str:
     return f"_Current local time: {now.strftime('%A, %B %d, %Y at %H:%M')} ({user_tz})_"
 
 
+def _render_sections(
+    tenant: Tenant, sections: list[EnvelopeSection], *, client_variant: bool = False
+) -> list[tuple[EnvelopeSection, str | Exception]]:
+    """Render the enabled ``sections``, their database reads travelling together.
+
+    A section that raised comes back with its exception instead of a body.
+    """
+    results: dict[str, str | Exception] = {}
+    plans = {}
+    for section in sections:
+        try:
+            if section.enabled(tenant):
+                render = section.client_render if client_variant and section.client_render else section.render
+                plans[section.key] = plan_of(render, tenant)
+        except Exception as exc:
+            results[section.key] = exc
+    results.update(zip(plans, run_together(*plans.values(), return_exceptions=True)))
+    return [(section, results[section.key]) for section in sections if section.key in results]
+
+
 def render_managed_region(tenant: Tenant, *, metadata_only: bool = False) -> str:
     """The full managed block, sentinel markers included.
 
@@ -155,21 +176,18 @@ def render_managed_region(tenant: Tenant, *, metadata_only: bool = False) -> str
     # two pillars on the same [PERSON_N] (seeded from ``tenant.pii_entity_map``).
     session = RedactionSession(tenant=tenant, mint="never", annotate=True)
 
-    for section in all_sections():
-        try:
-            if not section.enabled(tenant):
-                continue
-            body = section.render(tenant)
-        except Exception:
+    for section, body in _render_sections(tenant, all_sections()):
+        if isinstance(body, Exception):
             # A misbehaving section shouldn't blow up the whole region.
             # Log + skip — agent still gets every other pillar's state.
             if metadata_only:
                 logger.warning("Envelope render failure reason=section_render_failed")
             else:
-                logger.exception(
+                logger.error(
                     "Envelope section '%s' raised during render for tenant %s",
                     section.key,
                     str(tenant.id)[:8],
+                    exc_info=body,
                 )
             continue
         if not body:
@@ -287,21 +305,16 @@ def render_context_digest(
     total = sum(len(p) + 1 for p in parts)
 
     chunks: list[tuple[str, str]] = []
-    for section in all_sections():
-        if section.key in _CLIENT_DIGEST_SKIP_KEYS:
-            continue
-        try:
-            if not section.enabled(tenant):
-                continue
-            renderer = section.client_render if client_variant and section.client_render else section.render
-            body = renderer(tenant)
-        except Exception:
+    sections = [section for section in all_sections() if section.key not in _CLIENT_DIGEST_SKIP_KEYS]
+    for section, body in _render_sections(tenant, sections, client_variant=client_variant):
+        if isinstance(body, Exception):
             # Mirror render_managed_region: one broken section must not
             # blank the whole digest.
-            logger.exception(
+            logger.error(
                 "Context digest section '%s' raised for tenant %s",
                 section.key,
                 str(tenant.id)[:8],
+                exc_info=body,
             )
             continue
         if not body:

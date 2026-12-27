@@ -28,8 +28,9 @@ meta-state, not values that change by the minute.
 
 from __future__ import annotations
 
-from django.db.models import Count
+from django.db.models import Count, Q
 
+from apps.common.db_batch import fetch_together
 from apps.journal.models import Document
 
 from .baselines import compute_baseline
@@ -296,7 +297,42 @@ def compute_signals(
     }
 
 
-def summarize_topic_signals(tenant) -> list[dict]:
+def topic_signal_reads(tenant) -> dict:
+    """The querysets :func:`summarize_topic_signals` needs, by name and not yet run.
+
+    None depends on another's result, so a caller can load them in the same database
+    round trip as its own (``apps.common.db_batch.fetch_together``).
+    """
+    # Local import for Goal — see feedback_local_reimport_pattern memory.
+    from apps.journal.models import Goal
+
+    from .baselines import TOPIC_EXTRACTORS, baseline_snapshots
+
+    insights = AssistantInsight.objects.filter(tenant=tenant)
+    goals = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE, topic__isnull=False)
+    legacy_goals = Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL, topic__isnull=False)
+    prefs = UserVoicePref.objects.filter(tenant=tenant)
+    extractable = Q(
+        pillar__in=list(TOPIC_EXTRACTORS), slug__in={slug for slugs in TOPIC_EXTRACTORS.values() for slug in slugs}
+    )
+    return {
+        "insight_counts": insights.order_by().values("topic_id", "status").annotate(n=Count("id")),
+        "goal_topic_ids": goals.order_by().values_list("topic_id", flat=True).distinct(),
+        "legacy_goal_topic_ids": legacy_goals.order_by().values_list("topic_id", flat=True).distinct(),
+        "prefs": prefs,
+        # Every topic that can appear: touched through a foreign key, or measurable.
+        "topics": TopicRegistry.objects.filter(
+            Q(id__in=insights.values("topic_id"))
+            | Q(id__in=goals.values("topic_id"))
+            | Q(id__in=legacy_goals.values("topic_id"))
+            | Q(id__in=prefs.filter(topic__isnull=False).values("topic_id"))
+            | extractable
+        ).order_by("pillar", "display_name"),
+        **{f"snapshots:{pillar}": baseline_snapshots(tenant=tenant, pillar=pillar) for pillar in TOPIC_EXTRACTORS},
+    }
+
+
+def summarize_topic_signals(tenant, reads: dict | None = None) -> list[dict]:
     """Per-tenant summary of every topic the tenant has engaged with.
 
     Powers Horizons' "Topics I've learned" section (Phase 3 Day 2). The
@@ -326,90 +362,45 @@ def summarize_topic_signals(tenant) -> list[dict]:
         }
 
     Sorted by (pillar, topic_display_name) for stable rendering.
-    """
-    # PillarSnapshot has no topic FK — sample_size for a topic is derived
-    # by running ``compute_baseline`` (which extracts the topic's value out
-    # of the snapshot payload via TOPIC_EXTRACTORS). So topic discovery
-    # happens in two passes:
-    #   1. Tables that carry a topic FK (insights, goals, prefs) — cheap.
-    #   2. Topics with extractor support — call compute_baseline to see if
-    #      this tenant has any non-null values.
-    # Local import for Goal — see feedback_local_reimport_pattern memory.
-    from apps.journal.models import Goal
 
+    ``reads`` is :func:`topic_signal_reads`, when the caller has already loaded it.
+    """
     from .baselines import TOPIC_EXTRACTORS
 
-    insight_topic_ids = set(
-        AssistantInsight.objects.filter(tenant=tenant).values_list("topic_id", flat=True).distinct()
+    if reads is None:
+        reads = topic_signal_reads(tenant)
+        fetch_together(*reads.values())
+
+    insight_counts = {(row["topic_id"], row["status"]): row["n"] for row in reads["insight_counts"]}
+    goal_topic_ids = set(reads["goal_topic_ids"])
+    legacy_goal_topic_ids = set(reads["legacy_goal_topic_ids"])
+    topic_prefs = {pref.topic_id: pref for pref in reads["prefs"] if pref.topic_id is not None}
+    pillar_prefs = {pref.pillar: pref for pref in reads["prefs"] if pref.topic_id is None}
+
+    # PillarSnapshot has no topic FK — sample_size for a topic is derived by running
+    # ``compute_baseline`` (which extracts the topic's value out of the snapshot
+    # payload via TOPIC_EXTRACTORS), for the topics that have an extractor.
+    sample_sizes: dict = {}
+    for topic in reads["topics"]:
+        if topic.slug in TOPIC_EXTRACTORS.get(topic.pillar, {}):
+            baseline = compute_baseline(
+                tenant=tenant,
+                pillar=topic.pillar,
+                topic_slug=topic.slug,
+                snapshots=reads[f"snapshots:{topic.pillar}"],
+            )
+            size = int(baseline.get("sample_size", 0) or 0)
+            if size > 0:
+                sample_sizes[topic.id] = size
+
+    touched_topic_ids = (
+        {topic_id for topic_id, _status in insight_counts}
+        | goal_topic_ids
+        | legacy_goal_topic_ids
+        | set(topic_prefs)
+        | set(sample_sizes)
     )
-    goal_topic_ids = set(
-        Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE)
-        .exclude(topic__isnull=True)
-        .values_list("topic_id", flat=True)
-        .distinct()
-    )
-    legacy_goal_topic_ids = set(
-        Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL)
-        .exclude(topic__isnull=True)
-        .values_list("topic_id", flat=True)
-        .distinct()
-    )
-    pref_topic_ids = set(
-        UserVoicePref.objects.filter(tenant=tenant)
-        .exclude(topic__isnull=True)
-        .values_list("topic_id", flat=True)
-        .distinct()
-    )
-
-    fk_touched = insight_topic_ids | goal_topic_ids | legacy_goal_topic_ids | pref_topic_ids
-
-    # Pre-fetch all topics that *could* have snapshot data via extractors,
-    # then run compute_baseline per (pillar, slug) to determine sample_size.
-    extractor_pairs: list[tuple[str, str]] = [
-        (pillar, slug) for pillar, slugs in TOPIC_EXTRACTORS.items() for slug in slugs
-    ]
-    extractor_topics = {
-        (t.pillar, t.slug): t
-        for t in TopicRegistry.objects.filter(
-            pillar__in={p for p, _ in extractor_pairs},
-            slug__in={s for _, s in extractor_pairs},
-        )
-    }
-
-    sample_sizes: dict[int, int] = {}
-    snapshot_touched: set = set()
-    for pillar, slug in extractor_pairs:
-        topic = extractor_topics.get((pillar, slug))
-        if topic is None:
-            continue
-        baseline = compute_baseline(tenant=tenant, pillar=pillar, topic_slug=slug)
-        size = int(baseline.get("sample_size", 0) or 0)
-        if size > 0:
-            sample_sizes[topic.id] = size
-            snapshot_touched.add(topic.id)
-
-    touched_topic_ids = fk_touched | snapshot_touched
-    if not touched_topic_ids:
-        return []
-
-    topics = list(TopicRegistry.objects.filter(id__in=touched_topic_ids).order_by("pillar", "display_name"))
-    if not topics:
-        return []
-
-    # Bulk-load insight status counts so we don't N+1 the DB.
-    insight_counts: dict[tuple, int] = {}
-    for row in (
-        AssistantInsight.objects.filter(tenant=tenant, topic_id__in=touched_topic_ids)
-        .values("topic_id", "status")
-        .annotate(n=Count("id"))
-    ):
-        insight_counts[(row["topic_id"], row["status"])] = row["n"]
-
-    # Voice prefs: bulk-load topic + pillar-wide, resolve per-topic in Python.
-    topic_prefs = {
-        pref.topic_id: pref for pref in UserVoicePref.objects.filter(tenant=tenant, topic_id__in=touched_topic_ids)
-    }
-    pillar_prefs = {pref.pillar: pref for pref in UserVoicePref.objects.filter(tenant=tenant, topic__isnull=True)}
+    topics = [topic for topic in reads["topics"] if topic.id in touched_topic_ids]
 
     rows: list[dict] = []
     for topic in topics:

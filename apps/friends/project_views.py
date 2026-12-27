@@ -95,6 +95,15 @@ class ProjectLifecycleView(ProjectView):
         )
 
 
+class AskFinishView(ProjectView):
+    """POST: an active member asks the owners to mark an all-done project finished."""
+
+    def post(self, request, mission_id):
+        self.data(request)
+        projects.ask_to_finish(self.get_tenant(request), request.user, mission_id)
+        return Response({"mission_id": str(mission_id), "finish_asked": True})
+
+
 class ProjectDeleteView(ProjectView):
     """POST: an owner deletes the project for everyone."""
 
@@ -180,24 +189,33 @@ class DependencyView(ProjectView):
 
 
 class MembershipView(ProjectView):
-    """PATCH my own membership: ``linked_goal_id`` (my Horizons goal, or null) and/or
-    ``muted`` (no pushes from this project for me; nobody else sees it)."""
+    """PATCH my own membership: ``linked_goal_id`` (my Horizons goal, or null),
+    ``muted`` (no pushes from this project for me), and/or ``archived`` (put the
+    project away for me). Nobody else sees these."""
 
     def patch(self, request, mission_id):
         data = self.data(request)
-        if set(data) - {"linked_goal_id", "muted"} or not data:
-            raise ValidationError("Only linked_goal_id and muted can be changed here.")
+        if set(data) - {"linked_goal_id", "muted", "archived"} or not data:
+            raise ValidationError("Only linked_goal_id, muted and archived can be changed here.")
         tenant = self.get_tenant(request)
         if "muted" in data and type(data["muted"]) is not bool:
             raise ValidationError("muted must be true or false.")
+        if "archived" in data and type(data["archived"]) is not bool:
+            raise ValidationError("archived must be true or false.")
         member = None
         if "linked_goal_id" in data:
             member = projects.set_linked_goal(tenant, mission_id, data.get("linked_goal_id"))
         if "muted" in data:
             member = projects.set_muted(tenant, mission_id, data["muted"])
-        return Response(
-            {"linked_goal_id": str(member.linked_goal_id) if member.linked_goal_id else None, "muted": member.muted}
-        )
+        if "archived" in data:
+            member = projects.set_archived(tenant, mission_id, data["archived"])
+        response = {
+            "linked_goal_id": str(member.linked_goal_id) if member.linked_goal_id else None,
+            "muted": member.muted,
+        }
+        if "archived" in data:
+            response["archived"] = member.archived_at is not None
+        return Response(response)
 
 
 # ── Assistant drafts + proposals: the HUMAN side (app JWT only) ────────────────

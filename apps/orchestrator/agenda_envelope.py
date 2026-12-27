@@ -43,6 +43,7 @@ from datetime import UTC
 from datetime import date as _date
 from datetime import timedelta as _timedelta
 
+from apps.common.db_batch import ReadPlan, RowCount, first_of, first_row, planned, side_by_side
 from apps.finance.models import PayoffPlan
 from apps.fuel.models import FuelGoal, Workout, WorkoutStatus
 from apps.journal.models import Document, Goal
@@ -92,7 +93,8 @@ _HEADER_GUIDANCE = (
     refresh_on=(Document, Goal, Workout, FuelGoal, PayoffPlan),
     order=15,  # right after profile (10), before goals (20)
 )
-def render_agenda(tenant: Tenant) -> str:
+@planned
+def render_agenda(tenant: Tenant) -> ReadPlan:
     """Render the agenda meta-view: synthesis + untouched intros + guidance.
 
     Returns empty string when there's literally nothing on the agenda
@@ -101,15 +103,17 @@ def render_agenda(tenant: Tenant) -> str:
     """
     parts: list[str] = [_HEADER_GUIDANCE]
 
-    summary = _render_summary(tenant)
+    summary, intros, commitments = yield from side_by_side(
+        _render_summary.plan(tenant),
+        _render_untouched_intros.plan(tenant),
+        _render_assistant_commitments.plan(tenant),
+    )
     if summary:
         parts.append(summary)
 
-    intros = _render_untouched_intros(tenant)
     if intros:
         parts.append(intros)
 
-    commitments = _render_assistant_commitments(tenant)
     if commitments:
         parts.append(commitments)
 
@@ -122,7 +126,8 @@ def render_agenda(tenant: Tenant) -> str:
     return "\n\n".join(parts)
 
 
-def _render_summary(tenant: Tenant) -> str:
+@planned
+def _render_summary(tenant: Tenant) -> ReadPlan:
     """One-line synthesis of open work counts across pillars.
 
     Skips zero-counts so the line stays compact. Returns empty string
@@ -130,19 +135,21 @@ def _render_summary(tenant: Tenant) -> str:
     """
     counts: list[str] = []
 
-    open_tasks = _count_open_tasks(tenant)
+    open_tasks, active_goals, planned_workouts, active_plans = yield from side_by_side(
+        _count_open_tasks.plan(tenant),
+        _count_active_goals.plan(tenant),
+        _count_planned_workouts.plan(tenant, days=7),
+        _count_active_payoff_plans.plan(tenant),
+    )
     if open_tasks:
         counts.append(f"**{open_tasks}** open task{'s' if open_tasks != 1 else ''}")
 
-    active_goals = _count_active_goals(tenant)
     if active_goals:
         counts.append(f"**{active_goals}** active goal{'s' if active_goals != 1 else ''}")
 
-    planned_workouts = _count_planned_workouts(tenant, days=7)
     if planned_workouts:
         counts.append(f"**{planned_workouts}** planned workout{'s' if planned_workouts != 1 else ''} (next 7d)")
 
-    active_plans = _count_active_payoff_plans(tenant)
     if active_plans:
         counts.append(f"**{active_plans}** active payoff plan{'s' if active_plans != 1 else ''}")
 
@@ -152,7 +159,8 @@ def _render_summary(tenant: Tenant) -> str:
     return "**Open work:** " + " · ".join(counts) + "."
 
 
-def _render_untouched_intros(tenant: Tenant) -> str:
+@planned
+def _render_untouched_intros(tenant: Tenant) -> ReadPlan:
     """Features enabled but never engaged with — eligibility-filtered.
 
     Phase A surfaced any feature whose ``welcomes_sent[key]`` was unset.
@@ -170,7 +178,7 @@ def _render_untouched_intros(tenant: Tenant) -> str:
     from apps.tenants.agenda_service import engagements_by_item, is_eligible_now
 
     welcomes_sent = tenant.welcomes_sent or {}
-    engagements = engagements_by_item(tenant, kind=_FEATURE_INTRO_KIND)
+    engagements = yield from engagements_by_item.plan(tenant, kind=_FEATURE_INTRO_KIND)
     lines: list[str] = []
 
     for key, enabled_attr, label in _FEATURE_INTROS:
@@ -188,7 +196,8 @@ def _render_untouched_intros(tenant: Tenant) -> str:
     return "**Untouched introductions:**\n" + "\n".join(lines)
 
 
-def _render_assistant_commitments(tenant: Tenant) -> str:
+@planned
+def _render_assistant_commitments(tenant: Tenant) -> ReadPlan:
     """Phase D: surface assistant-written commitments whose
     ``surface_after`` has passed AND whose state is NASCENT or
     INTRODUCED.
@@ -207,6 +216,7 @@ def _render_assistant_commitments(tenant: Tenant) -> str:
         kind=AgendaEngagement.Kind.ASSISTANT_COMMITMENT,
         state__in=(AgendaEngagement.State.NASCENT, AgendaEngagement.State.INTRODUCED),
     ).order_by("surface_after")
+    yield [rows]
 
     lines: list[str] = []
     for row in rows:
@@ -243,18 +253,17 @@ def _render_assistant_commitments(tenant: Tenant) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _count_open_tasks(tenant: Tenant) -> int:
+@planned
+def _count_open_tasks(tenant: Tenant) -> ReadPlan:
     """Open ``- [ ]`` items in the tasks doc.
 
     Mirrors the filter logic in ``apps.journal.envelope.render_open_tasks``
     so the agenda count and the tasks-pillar list stay coherent. We don't
     import the renderer to avoid circular imports — same parsing rules.
     """
-    doc = Document.objects.filter(
-        tenant=tenant,
-        kind=Document.Kind.TASKS,
-        slug="tasks",
-    ).first()
+    docs = first_row(Document.objects.filter(tenant=tenant, kind=Document.Kind.TASKS, slug="tasks"))
+    yield [docs]
+    doc = first_of(docs)
     if not doc:
         return 0
 
@@ -266,7 +275,8 @@ def _count_open_tasks(tenant: Tenant) -> int:
     )
 
 
-def _count_active_goals(tenant: Tenant) -> int:
+@planned
+def _count_active_goals(tenant: Tenant) -> ReadPlan:
     """Active goals across the journal goals doc + FuelGoal records.
 
     A non-empty goals doc counts as one (it's a single curated document,
@@ -279,42 +289,51 @@ def _count_active_goals(tenant: Tenant) -> int:
 
     count = 0
 
-    active_typed_count = Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE).count()
+    typed_goals = RowCount(Goal.objects.filter(tenant=tenant, status=Goal.Status.ACTIVE))
+    goals_docs = first_row(Document.objects.filter(tenant=tenant, kind=Document.Kind.GOAL, slug="goals"))
+    fuel_goals = RowCount(FuelGoal.objects.filter(tenant=tenant, achieved_at__isnull=True))
+    yield [typed_goals, goals_docs, fuel_goals]
+
+    active_typed_count = int(typed_goals)
     if active_typed_count > 0:
         # Each active typed Goal counts individually — they're row-shaped so
         # we don't have to collapse them into "is the goals doc nonempty".
         count += active_typed_count
     else:
-        goals_doc = Document.objects.filter(
-            tenant=tenant,
-            kind=Document.Kind.GOAL,
-            slug="goals",
-        ).first()
+        goals_doc = first_of(goals_docs)
         if goals_doc and (goals_doc.markdown or "").strip():
             starter = _starter_goals_markdown().strip()
             body = (goals_doc.markdown or "").strip()
             if body and body != starter:
                 count += 1
 
-    count += FuelGoal.objects.filter(tenant=tenant, achieved_at__isnull=True).count()
+    count += int(fuel_goals)
 
     return count
 
 
-def _count_planned_workouts(tenant: Tenant, *, days: int) -> int:
+@planned
+def _count_planned_workouts(tenant: Tenant, *, days: int) -> ReadPlan:
     """Planned workouts in the next ``days`` window."""
     today = _date.today()
     horizon = today + _timedelta(days=days)
-    return Workout.objects.filter(
-        tenant=tenant,
-        status=WorkoutStatus.PLANNED,
-        date__gte=today,
-        date__lte=horizon,
-    ).count()
+    workouts = RowCount(
+        Workout.objects.filter(
+            tenant=tenant,
+            status=WorkoutStatus.PLANNED,
+            date__gte=today,
+            date__lte=horizon,
+        )
+    )
+    yield [workouts]
+    return int(workouts)
 
 
-def _count_active_payoff_plans(tenant: Tenant) -> int:
-    return PayoffPlan.objects.filter(tenant=tenant, is_active=True).count()
+@planned
+def _count_active_payoff_plans(tenant: Tenant) -> ReadPlan:
+    plans = RowCount(PayoffPlan.objects.filter(tenant=tenant, is_active=True))
+    yield [plans]
+    return int(plans)
 
 
 # ---------------------------------------------------------------------------

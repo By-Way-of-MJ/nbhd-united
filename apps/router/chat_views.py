@@ -21,6 +21,7 @@ here — pointing them at the shared main thread is a follow-up PR.
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import timedelta
 
@@ -45,6 +46,7 @@ from apps.orchestrator.gateway_url import gateway_base_url
 from apps.router import enc_columns, enc_read
 from apps.router.chat_gates import ios_paywall_refuses
 from apps.router.conversation_capture import scrub_chat_thread_title
+from apps.router.crisis_resources import crisis_help_id
 from apps.router.inbound_media import (
     MAX_APP_ATTACHMENTS_BYTES,
     MULTI_ATTACHMENT_LIMITS,
@@ -534,6 +536,13 @@ def _serialize_message(msg: AppChatMessage, *, entity_map=None, user_text: Redac
         tenant = getattr(msg, "tenant", None)
         if chat_surfaces_enabled(tenant):
             surfaces = rehydrate_surfaces(msg.a2ui, entity_map, tenant_id=msg.tenant_id, tenant=tenant)
+    from apps.router.chat_steps import public_steps
+
+    steps = []
+    if msg.steps:
+        # Same lazy tenant touch as a2ui above: rows without steps cost no query.
+        tenant = getattr(msg, "tenant", None)
+        steps = public_steps(msg, tenant=tenant)
     return {
         "client_msg_id": msg.client_msg_id,
         "thread_id": str(msg.thread_id),
@@ -592,6 +601,9 @@ def _serialize_message(msg: AppChatMessage, *, entity_map=None, user_text: Redac
         # Validated A2UI v1.0 surface envelopes (nbhd/v1 catalog), REHYDRATED
         # above; always present, ``[]`` when empty or the tenant is gated off.
         "a2ui": surfaces,
+        # Ordered completed progress steps for gated tenants; always present,
+        # ``[]`` when empty, gated off, or moderation-blocked.
+        "steps": steps,
     }
 
 
@@ -610,6 +622,9 @@ def enqueue_tenant_turn(
     ingress_origin: str = "ios",
     idempotency_prechecked: bool = False,
     tenant_fresh: bool = False,
+    region: object = None,
+    language: object = None,
+    safety_crisis: bool = False,
 ):
     """Create a PENDING ``AppChatMessage`` and enqueue a Tier-3 OpenClaw turn.
 
@@ -823,7 +838,24 @@ def enqueue_tenant_turn(
             "confirmed": redaction.confirmed,
             "reason": redaction.reason,
         },
+        # Top-level receipt for the drain's inbound moderation gate. Missing or
+        # false means "redaction not confirmed" and the checker must skip the
+        # text rather than risk sending raw values to the moderation API.
+        "redaction_confirmed": bool(redaction.confirmed),
     }
+
+    from apps.router.crisis_resources import clean_region
+
+    clean = clean_region(region)
+    if clean:
+        payload["region"] = clean
+    lang = str(language or "").strip()[:16]
+    if lang and re.fullmatch(r"[A-Za-z]{2,3}([-_][A-Za-z0-9]{2,8})*", lang):
+        payload["language"] = lang
+
+    if safety_crisis:
+        payload["safety_crisis"] = True
+
     if has_image:
         # Force a singleton batch: a coalesced batch (cold-start burst) rebuilds
         # content from row.user_text, which carries no [Photo attached] marker —
@@ -989,6 +1021,9 @@ class ChatThreadMessagesView(APIView):
         # Newest N, returned oldest→newest so the app can append in order.
         rows = list(AppChatMessage.objects.filter(thread=thread).order_by("-created_at")[:limit])
         rows.reverse()
+        # Every row belongs to this tenant; cache it so step serialization adds no per-row queries.
+        for m in rows:
+            m.tenant = tenant
         # One map read for the whole page (rehydrating reply_text) — avoids a
         # per-row tenant FK lookup in _serialize_message.
         entity_map = getattr(tenant, "pii_entity_map", None)
@@ -1171,6 +1206,8 @@ class ChatMessageView(APIView):
             idempotency_prechecked=True,
             # request.user.tenant was loaded by auth in this request.
             tenant_fresh=True,
+            region=request.data.get("region"),
+            language=request.data.get("language"),
         )
         http = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return Response(_serialize_message(turn), status=http)
@@ -1403,6 +1440,11 @@ class ChatMessageDetailView(APIView):
         )
         payload = _serialize_message(turn)
         payload["last_write_at"] = last_write_at.isoformat() if last_write_at else None
+        # Crisis help is its own message, so a client waiting on this turn would
+        # not see it until its next feed read. This tells it to read the feed now.
+        payload["crisis_help_posted"] = AppChatMessage.objects.filter(
+            tenant=tenant, client_msg_id=crisis_help_id(client_msg_id)
+        ).exists()
         return _no_store(Response(payload))
 
 
@@ -1754,6 +1796,9 @@ class ChatProgressEventView(APIView):
         # NEITHER (preserves the empty-phase 400 for the phase-narration path).
         partial_text, partial_seq = _parse_partial(request.data)
         has_partial = partial_text is not None and partial_seq is not None
+        if has_partial and getattr(settings, "CHAT_SAFETY_ENFORCE", False):
+            # partial text has no safety check; never store it while blocking is on
+            has_partial = False
         if has_partial:
             from apps.pii.egress import redact_known_values
 
@@ -1825,6 +1870,19 @@ class ChatProgressEventView(APIView):
         updated = 0
         if phase and partial_attributable:
             updated += qs.update(phase=phase, phase_detail=detail)
+            from apps.router.chat_gates import chat_steps_enabled
+            from apps.router.chat_steps import append_step, parse_step
+
+            if phase == "tool" and chat_steps_enabled(progress_tenant):
+                step = parse_step(request.data.get("step"))
+                if step is not None:
+                    step_rows = progress_rows(
+                        base,
+                        tenant_id,
+                        request.data.get("session_key"),
+                        client_msg_id,
+                    )
+                    updated += append_step(step_rows, step)
         # Partial text is seq-guarded: only apply when this seq is strictly newer
         # than what's stored, so an out-of-order or duplicate post can't rewind
         # the stream. The atomic ``partial_seq__lt`` filter defeats the race

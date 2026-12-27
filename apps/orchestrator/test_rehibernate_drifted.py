@@ -357,28 +357,85 @@ class RehibernateDriftedTests(TestCase):
         )
 
 
+def _reply(status=200, **properties):
+    return SimpleNamespace(status_code=status, json=lambda: {"properties": properties})
+
+
+def _app(latest="r2", ready="r2", mode="Single"):
+    return _reply(configuration={"activeRevisionsMode": mode}, latestRevisionName=latest, latestReadyRevisionName=ready)
+
+
+@override_settings(
+    AZURE_PROVISIONER_CLIENT_ID="test-identity", AZURE_SUBSCRIPTION_ID="test-sub", AZURE_RESOURCE_GROUP="test-rg"
+)
 class ActiveRevisionTimeoutTests(SimpleTestCase):
-    @override_settings(AZURE_PROVISIONER_CLIENT_ID="test-identity", AZURE_SUBSCRIPTION_ID="test-sub")
-    def test_bounded_read_owns_client_and_credential_and_passes_timeouts(self):
+    APP_URL = (
+        "https://management.azure.com/subscriptions/test-sub/resourceGroups/test-rg"
+        "/providers/Microsoft.App/containerApps/oc-test"
+    )
+
+    def _read(self, *replies):
         from apps.orchestrator.azure_client import container_app_has_active_revision
 
         with (
             patch(f"{AZ}._is_mock", return_value=False),
-            patch(f"{AZ}.get_container_client") as shared,
-            patch("azure.identity.ManagedIdentityCredential") as credential,
-            patch("azure.mgmt.appcontainers.ContainerAppsAPIClient") as client_type,
+            patch(f"{AZ}.get_container_client") as self.shared,
+            patch("azure.identity.ManagedIdentityCredential") as self.credential,
+            patch("requests.Session") as session_type,
         ):
-            client = client_type.return_value.__enter__.return_value
-            client.container_apps_revisions.list_revisions.return_value = [SimpleNamespace(active=True)]
-            self.assertTrue(container_app_has_active_revision("oc-test", timeout_seconds=7))
-        shared.assert_not_called()
-        credential.assert_called_once_with(
+            self.credential.return_value.__exit__.return_value = False
+            session_type.return_value.__exit__.return_value = False
+            self.credential.return_value.get_token.return_value.token = "test-token"
+            self.session_type = session_type
+            self.get = session_type.return_value.__enter__.return_value.get
+            self.get.side_effect = replies
+            return container_app_has_active_revision("oc-test", timeout_seconds=7)
+
+    def _urls(self):
+        return [call.args[0] for call in self.get.call_args_list]
+
+    def test_bounded_read_owns_login_and_connection_and_passes_timeouts(self):
+        self.assertTrue(self._read(_app(), _reply(active=True)))
+        self.shared.assert_not_called()
+        self.credential.assert_called_once_with(
             client_id="test-identity", connection_timeout=7, read_timeout=7, retry_total=0
         )
-        kwargs = client.container_apps_revisions.list_revisions.call_args.kwargs
-        self.assertEqual(kwargs, dict(connection_timeout=7, read_timeout=7, timeout=7, retry_total=0))
-        credential.return_value.__exit__.assert_called_once()
-        client_type.return_value.__exit__.assert_called_once()
+        self.assertEqual(self._urls(), [self.APP_URL, f"{self.APP_URL}/revisions/r2"])
+        for call in self.get.call_args_list:
+            self.assertEqual(
+                call.kwargs,
+                dict(
+                    params={"api-version": "2025-07-01"},
+                    headers={"Authorization": "Bearer test-token"},
+                    timeout=7,
+                    allow_redirects=False,
+                ),
+            )
+        self.credential.return_value.__exit__.assert_called_once()
+        self.session_type.return_value.__exit__.assert_called_once()
+
+    def test_bounded_read_is_false_when_the_current_revision_is_inactive(self):
+        self.assertFalse(self._read(_app(), _reply(active=False)))
+
+    def test_bounded_read_sees_the_ready_revision_behind_a_failing_new_one(self):
+        self.assertTrue(self._read(_app(latest="r3", ready="r2"), _reply(active=False), _reply(active=True)))
+        self.assertEqual(self._urls()[1:], [f"{self.APP_URL}/revisions/r3", f"{self.APP_URL}/revisions/r2"])
+
+    def test_bounded_read_accepts_an_app_that_was_never_ready(self):
+        self.assertTrue(self._read(_app(ready=None), _reply(active=True)))
+
+    def test_bounded_read_raises_instead_of_reporting_asleep(self):
+        for status in (302, 401, 404, 429, 500):
+            with self.subTest(status=status):
+                with self.assertRaises(RuntimeError):
+                    self._read(_reply(status=status))
+                with self.assertRaises(RuntimeError):
+                    self._read(_app(), _reply(status=status))
+        for app in (_app(mode="Multiple"), _app(latest="", ready="")):
+            with self.assertRaises(RuntimeError):
+                self._read(app)
+        with self.assertRaises(KeyError):
+            self._read(_app(), _reply())
 
     def test_default_read_keeps_cached_client_and_sdk_defaults(self):
         from apps.orchestrator.azure_client import container_app_has_active_revision
@@ -393,7 +450,9 @@ class ActiveRevisionTimeoutTests(SimpleTestCase):
 
         with (
             patch(f"{AZ}._is_mock", return_value=True),
-            patch("azure.mgmt.appcontainers.ContainerAppsAPIClient") as client_type,
+            patch("azure.identity.ManagedIdentityCredential") as credential,
+            patch("requests.Session") as session_type,
         ):
             self.assertFalse(container_app_has_active_revision("oc-test", timeout_seconds=7))
-        client_type.assert_not_called()
+        credential.assert_not_called()
+        session_type.assert_not_called()

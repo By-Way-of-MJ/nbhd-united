@@ -380,13 +380,15 @@ def _is_morning_briefing_send(*, tenant, job_name: str) -> bool:
     return False
 
 
-def resolve_user_channel(user) -> str | None:
+def resolve_user_channel(user, *, has_device: bool | None = None) -> str | None:
     """Prefer eligible app devices, then linked Telegram/LINE, then the app feed.
 
     An active user always has an app feed, even without notification permission.
     Eval sinks retain their explicit transport-free delivery mode. The legacy
     preferred_channel default is not user intent; linked messaging fallbacks
     retain Telegram-before-LINE ordering.
+
+    ``has_device`` is for a caller that already looked for an eligible device.
     """
     # This selector also labels profiles during provisioning. Delivery callers
     # enforce tenant/user entitlement; selecting a surface is not authorization.
@@ -396,7 +398,9 @@ def resolve_user_channel(user) -> str | None:
 
     from apps.router.push_views import eligible_device_tokens
 
-    if eligible_device_tokens(user).exists():
+    if has_device is None:
+        has_device = eligible_device_tokens(user).exists()
+    if has_device:
         return "app"
     if telegram_inbound_enabled() and getattr(user, "telegram_chat_id", None):
         return "telegram"
@@ -998,6 +1002,9 @@ class CronDeliveryView(APIView):
         parse_mode: str,
     ) -> Response:
         """Send via Telegram Bot API."""
+        from apps.router.guide_card import guide_cards_to_links
+
+        message_text = guide_cards_to_links(message_text)
         tenant_obj = Tenant.objects.filter(id=tenant_id).first()
         if tenant_obj is not None and suppresses_real_transport(tenant_obj):
             logger.error("eval-sink transport block: tenant=%s transport=telegram", tenant_obj.id)
@@ -1103,6 +1110,9 @@ class CronDeliveryView(APIView):
         the quote-reply excerpt (so ``LineOutboundMessage.text_excerpt`` holds no
         real names).
         """
+        from apps.router.guide_card import guide_cards_to_links
+
+        message_text = guide_cards_to_links(message_text)
         tenant_obj = Tenant.objects.filter(id=tenant_id).first()
         if tenant_obj is not None and suppresses_real_transport(tenant_obj):
             logger.error("eval-sink transport block: tenant=%s transport=line", tenant_obj.id)

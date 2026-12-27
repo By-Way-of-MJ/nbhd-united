@@ -25,7 +25,6 @@ from pathlib import Path
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F
 from django.utils import timezone
 
 from .models import AppStoreNotification, AppStoreSubscription
@@ -517,16 +516,13 @@ def subscription_summary(tenant) -> dict:
     No ``paywall`` here; only ``/tenants/me/`` computes it (it depends on the
     caller's ``X-NBHD-Client`` header); clients default to false.
     """
-    from .entitlement import billing_source
+    from .entitlement import app_store_subscriptions, billing_source, preloaded_app_store_subscriptions
 
     source = billing_source(tenant)
-    apple = (
-        AppStoreSubscription.objects.filter(tenant_id=tenant.pk)
-        .order_by("-entitles", F("expires_at").desc(nulls_last=True))
-        .first()
-        if tenant is not None
-        else None
-    )
+    apple = None
+    if tenant is not None:
+        preloaded = preloaded_app_store_subscriptions(tenant)
+        apple = next(iter(app_store_subscriptions(tenant)[:1] if preloaded is None else preloaded), None)
     trial_ends = tenant.trial_ends_at if (tenant is not None and tenant.is_trial) else None
     return {
         # The latest App Store subscription's own state, even when it no longer pays

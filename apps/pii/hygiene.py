@@ -493,8 +493,13 @@ def validate_structured(entity_type: str, text: str) -> bool:
         # than account/crypto runs so a genuine PIN still redacts.
         return _is_secret_run(s, min_len=4)
 
-    if entity_type in ("ACCOUNT", "CRYPTO_ADDRESS", "ID_DOCUMENT"):
+    if entity_type == "CRYPTO_ADDRESS":
         return _is_secret_run(s)
+
+    if entity_type in ("ACCOUNT", "ID_DOCUMENT"):
+        # Japanese keyboards often type full-width digits.
+        s = unicodedata.normalize("NFKC", s)
+        return _is_secret_run(s) or _is_grouped_number(s)
 
     if entity_type == "DATE_OF_BIRTH":
         # A birth date only reaches this type when a birth-context cue sits beside
@@ -563,6 +568,32 @@ def _is_ip(s: str) -> bool:
     if _IPV4_RE.fullmatch(s):
         return all(p.isdigit() and int(p) <= 255 for p in s.split("."))
     return bool(_IPV6_RE.fullmatch(s))
+
+
+# Month/day-first dates with a dash or space ("12-25-2026"), which share their
+# shape with a grouped account number.
+_GROUPED_DATE_RE = re.compile(r"(?:\d{1,2}[ \-]\d{1,2}[ \-](?:19|20)\d{2}|(?:19|20)\d{2}[ \-]\d{1,2}[ \-]\d{1,2})")
+
+
+def contains_date(s: str) -> bool:
+    """True when an identifier candidate is, or has a group that is, a date or clock time."""
+    return bool(_GROUPED_DATE_RE.fullmatch(s)) or any(_DATE_CLOCK_RE.fullmatch(part) for part in s.split())
+
+
+def _is_grouped_number(s: str) -> bool:
+    """True for an account or ID number written in groups ("4839 2017 5566").
+
+    People copy these numbers the way a card or statement prints them. Every
+    group must hold a digit, so prose never qualifies, and seven digits in total
+    keeps short number pairs ("18 29") out.
+    """
+    groups = s.split(" ")
+    return (
+        2 <= len(groups) <= 6
+        and all(_SECRET_RUN_RE.fullmatch(group) and any(ch.isdigit() for ch in group) for group in groups)
+        and sum(ch.isdigit() for ch in s) >= 7
+        and not contains_date(s)
+    )
 
 
 def _is_secret_run(s: str, min_len: int = 6) -> bool:

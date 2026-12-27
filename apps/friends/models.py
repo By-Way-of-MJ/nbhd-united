@@ -562,6 +562,8 @@ class SharedGoalMembership(models.Model):
     role = models.CharField(max_length=8, default="member")  # owner | member
     status = models.CharField(max_length=8, default="active")  # invited | active | left | declined | removed
     muted = models.BooleanField(default=False)
+    # this member put the project away; private to them
+    archived_at = models.DateTimeField(null=True, blank=True)
     # Projects v2 §11.1: this member's OWN Horizons goal the project serves. Private to
     # the member (stripped from every other member's plan payload). A plain UUID, not a
     # FK: journal.Goal is tenant-RLS data; ownership is validated at write time.

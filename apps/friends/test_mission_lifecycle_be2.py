@@ -350,8 +350,8 @@ class MissionLifecycleTests(TestCase):
         remaining = SharedGoalStepNote.objects.get(id=self.note["id"])
 
         def metadata(actor):
-            # The existing plan uses eight queries, including step aggregates.
-            with self.assertNumQueries(8):
+            # The project, the actor's membership, then everything else in one trip.
+            with self.assertNumQueries(3):
                 plan = projects.get_plan(actor, self.goal.id)
             row = next(s for s in plan["steps"] if s["id"] == str(self.step.id))
             return row["notes_count"], row["last_note_at"]
@@ -598,6 +598,7 @@ WRITE_CASES = {
     "note_create": ("post", lambda s: s.base + f"steps/{s.step.id}/notes/", lambda s: {"text": "No"}),
     "rename": ("patch", lambda s: s.base, lambda s: {"version": 1, "title": "No"}),
     "project_finish": ("post", lambda s: s.base + "finish/", lambda s: {"version": 1}),
+    "project_ask_finish": ("post", lambda s: s.base + "ask-finish/", lambda s: {}),
     "legacy_update": ("post", lambda s: s.base + "updates/", lambda s: {"kind": "note", "text": "No"}),
     "legacy_owned_step": ("post", lambda s: s.base + "tasks/", lambda s: {"title": "No"}),
     "join": ("post", lambda s: s.base + "join/", lambda s: {}),

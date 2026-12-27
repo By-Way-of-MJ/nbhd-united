@@ -333,6 +333,7 @@ def mark_suppressed_main(tenant, batch):
         status=AppChatMessage.Status.READY,
         replied_at=timezone.now(),
         error="",
+        steps=[],
     )
     logger.info("job_result_suppressed tenant=%s", str(tenant.id)[:8])
 
