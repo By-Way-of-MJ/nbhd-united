@@ -104,7 +104,18 @@ class Command(BaseCommand):
         # Core (daily meditation). Pillars on as her Settings toggles would: flag + profile. Idempotent.
         tenant.fuel_enabled = True
         tenant.core_enabled = True
-        tenant.save(update_fields=["container_fqdn", "internal_api_key", "fuel_enabled", "core_enabled", "updated_at"])
+        # The local runtime sends no boot report, so record the plugin dir it has.
+        tenant.image_plugin_ids = sorted({*(tenant.image_plugin_ids or []), "nbhd-sautai-tools"})
+        tenant.save(
+            update_fields=[
+                "container_fqdn",
+                "internal_api_key",
+                "fuel_enabled",
+                "core_enabled",
+                "image_plugin_ids",
+                "updated_at",
+            ]
+        )
         FuelProfile.objects.get_or_create(tenant=tenant)
         CoreProfile.objects.get_or_create(tenant=tenant)
         update_tenant_config(str(tenant.id))

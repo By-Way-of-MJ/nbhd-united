@@ -308,7 +308,7 @@ per-tenant Azure File Share (never SQLite — invariant #1).
 
 `apps/friends/models.py`. The **only cross-tenant** app. Product surface is
 "Neighborhood"; code stays `friends_*`. Gated by `Tenant.friends_enabled`
-(+`friends_agent_propose_enabled`). Every cross-tenant `.objects` read is confined to
+(+`friends_agent_propose_enabled`), both on for every account. Every cross-tenant `.objects` read is confined to
 the audited accessor `apps/friends/access.py` (CI-enforced by
 `test_access_chokepoint`); three tables additionally carry a **FORCE-RLS DB
 backstop** (see RLS section).

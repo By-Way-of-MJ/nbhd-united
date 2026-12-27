@@ -3711,6 +3711,7 @@ def relay_ai_response_to_telegram(tenant: Tenant, chat_id: int, ai_text: str) ->
     # Quick-reply buttons and the journal deep-link chip are iOS-only for now —
     # Telegram has no transport for either here, so just strip the markers
     # (never let them leak as raw text).
+    from apps.router.guide_card import guide_cards_to_links
     from apps.router.journal_link import extract_journal_link
     from apps.router.panels import extract_panels
     from apps.router.quick_replies import extract_quick_replies
@@ -3718,6 +3719,7 @@ def relay_ai_response_to_telegram(tenant: Tenant, chat_id: int, ai_text: str) ->
 
     ai_text, _panels = extract_panels(ai_text)
     ai_text, _a2ui = extract_card(ai_text)
+    ai_text = guide_cards_to_links(ai_text)
     ai_text, _quick_replies = extract_quick_replies(ai_text, tenant_id=tenant.id, channel="telegram_drain")
     ai_text, _journal_link = extract_journal_link(ai_text, tenant_id=tenant.id, channel="telegram_drain")
 

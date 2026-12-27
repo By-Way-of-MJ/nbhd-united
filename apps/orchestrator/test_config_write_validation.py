@@ -143,6 +143,7 @@ class GeneratedConfigStrictTests(TestCase):
         tenant.openclaw_version = "2026.5.28"
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.experimental_built_in_heartbeat = True
         tenant.experimental_typed_journal_lifecycle = True
         tenant.experimental_memory_core_enabled = True

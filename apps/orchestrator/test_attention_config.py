@@ -32,6 +32,7 @@ class AttentionConfigTests(SimpleTestCase):
             id=UUID("00000000-0000-4000-8000-000000000111"),
             user=User(timezone="Asia/Tokyo", location_city="Osaka", display_name="Hold Test"),
             openclaw_version="2026.9.4",
+            friends_enabled=False,
         )
         self.enterContext(patch("apps.orchestrator.config_generator._byo_model_extras", return_value=[]))
         self.enterContext(patch("apps.billing.model_offers._offer", return_value=FreeModelOffer(enabled=False)))

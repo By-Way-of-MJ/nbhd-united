@@ -103,7 +103,10 @@ class RulesDeliveryTest(TestCase):
         # Hash captured from the base implementation, before the inline block.
         # Re-captured 2026-10-06: the chart sentence now bans character drawings on every channel.
         # Re-captured 2026-10-22: recall line in AGENTS.md.
-        tenant = Tenant(user=User(username="synthetic", timezone="Asia/Tokyo", location_city="Tokyo"))
+        tenant = Tenant(
+            user=User(username="synthetic", timezone="Asia/Tokyo", location_city="Tokyo"),
+            friends_enabled=False,
+        )
         for allowlist in ("", "00000000-0000-0000-0000-000000000001"):
             with (
                 override_settings(SUBAGENT_TENANT_IDS=allowlist),
