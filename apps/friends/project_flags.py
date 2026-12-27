@@ -25,3 +25,11 @@ def project_tools_ready(tenant):
 
     plugin_id = str(getattr(settings, "OPENCLAW_PROJECT_TOOLS_PLUGIN_ID", "nbhd-project-tools") or "").strip()
     return projects_v2_enabled(tenant) and image_has_plugin(tenant, plugin_id)
+
+
+def friends_tools_ready(tenant):
+    """The assistant takes part in the Neighborhood AND its image ships the friends plugin."""
+    from apps.orchestrator.image_plugins import image_has_plugin
+
+    plugin_id = str(getattr(settings, "OPENCLAW_FRIENDS_PLUGIN_ID", "nbhd-friends-tools") or "").strip()
+    return bool(getattr(tenant, "friends_enabled", False)) and image_has_plugin(tenant, plugin_id)

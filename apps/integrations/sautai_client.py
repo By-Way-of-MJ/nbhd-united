@@ -112,11 +112,32 @@ def sautai_identity(tenant) -> tuple[dict, Integration | None]:
     return {}, integration
 
 
+def sautai_tools_ready(tenant) -> bool:
+    """The running image reported shipping the sautai plugin."""
+    from django.conf import settings
+
+    from apps.orchestrator.image_plugins import image_has_plugin
+
+    plugin_id = str(getattr(settings, "OPENCLAW_SAUTAI_PLUGIN_ID", "nbhd-sautai-tools") or "").strip()
+    return bool(getattr(tenant, "sautai_enabled", False)) and image_has_plugin(tenant, plugin_id)
+
+
+def sautai_linked(tenant) -> bool:
+    """Whether the person has connected a sautai account."""
+    if tenant is None or tenant._state.adding:
+        return False
+    return Integration.objects.filter(
+        tenant=tenant, provider=Integration.Provider.SAUTAI, sautai_user_id__isnull=False
+    ).exists()
+
+
 def clear_sautai_link(integration: Integration) -> None:
     """Null out a sautai account link (disconnect, or sautai lost the account)."""
     integration.sautai_user_id = None
     integration.linked_at = None
     integration.save(update_fields=["sautai_user_id", "linked_at", "updated_at"])
+    # The assistant's meal-plan instructions follow the link.
+    integration.tenant.bump_pending_config()
 
 
 def sautai_async_contract_confirmed() -> bool:
