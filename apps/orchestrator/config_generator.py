@@ -2894,10 +2894,13 @@ def generate_openclaw_config(tenant: Tenant) -> dict[str, Any]:
             )
         )
 
-    # sautai plugin (Phase 0 meal-plan generation) — conditionally loaded
-    # when tenant has sautai enabled. The nutrition sibling of Fuel. See
+    # sautai plugin (Phase 0 meal-plan generation) — loaded once the running
+    # image reports it. Without a connected account its tools answer "connect
+    # sautai first". The nutrition sibling of Fuel. See
     # docs/sautai-phase0-contract.md.
-    if getattr(tenant, "sautai_enabled", False):
+    from apps.integrations.sautai_client import sautai_tools_ready
+
+    if sautai_tools_ready(tenant):
         _plugin_defs.append(
             (
                 str(getattr(settings, "OPENCLAW_SAUTAI_PLUGIN_ID", "nbhd-sautai-tools") or "").strip(),
@@ -2942,8 +2945,11 @@ def generate_openclaw_config(tenant: Tenant) -> dict[str, Any]:
     # Neighborhood (Friends) plugin — propose-share + neighborhood-context tools,
     # gated on friends_enabled. All tools are pull-or-propose; there is
     # deliberately no direct-post tool (the human approves every share). Mission
-    # tools land in PR6.
-    if getattr(tenant, "friends_enabled", False):
+    # tools land in PR6. friends_enabled is on for everyone, including accounts
+    # still on images older than the plugin, so the image must report it first.
+    from apps.friends.project_flags import friends_tools_ready
+
+    if friends_tools_ready(tenant):
         _plugin_defs.append(
             (
                 str(getattr(settings, "OPENCLAW_FRIENDS_PLUGIN_ID", "nbhd-friends-tools") or "").strip(),

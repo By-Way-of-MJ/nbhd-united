@@ -95,12 +95,14 @@ class EmailProvenanceBudgetTest(TestCase):
         tenant = create_tenant(display_name="Email Worst Case", telegram_chat_id=941004)
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.email_provenance_enabled = True
         tenant.save(
             update_fields=[
                 "friends_enabled",
                 "friends_agent_propose_enabled",
+                "image_plugin_ids",
                 "document_ingestion_enabled",
                 "email_provenance_enabled",
             ]

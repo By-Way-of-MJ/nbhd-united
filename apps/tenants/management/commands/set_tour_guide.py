@@ -50,7 +50,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--mode",
             choices=[choice.value for choice in Tenant.TourGuideMode],
-            help="Response mode: cards for dev/TestFlight, links for the App Store client",
+            help="Response mode: walk cards in the app (default), or plain map links",
         )
 
     def handle(self, *args, **options):

@@ -19,11 +19,11 @@ class TenantMeDatebookFieldTest(TestCase):
         resp = self.client.get("/api/v1/tenants/me/")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("datebook_enabled", resp.data)
-        self.assertFalse(resp.data["datebook_enabled"])
+        self.assertTrue(resp.data["datebook_enabled"])
 
-        self.tenant.datebook_enabled = True
+        self.tenant.datebook_enabled = False
         self.tenant.save(update_fields=["datebook_enabled"])
 
         resp = self.client.get("/api/v1/tenants/me/")
         self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.data["datebook_enabled"])
+        self.assertFalse(resp.data["datebook_enabled"])

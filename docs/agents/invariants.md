@@ -48,6 +48,7 @@ All scheduling goes through QStash (`apps/cron/publish.py`). Never add `django_c
 - Key Vault `identityref:` uses the `mi-nbhd-` identity name, NOT the `oc-` container name.
 - Image before config: never push an OpenClaw config that requires a newer image than what's deployed (live-reload → last-good rollback wedge).
 - A plugin dir that older images lack is loaded only after the image reported it: gate it in `config_generator` with `apps/orchestrator/image_plugins.image_has_plugin` (the container-started hook records each image's dirs). A rollout flag alone is not proof — 2026.9.4 never starts its gateway on a config naming a missing plugin dir (2026-10-08: `PROJECTS_V2_TENANT_IDS=*` crash-looped every woken tenant on an image without `nbhd-project-tools`).
+- Nothing the iOS app contains may be limited to chosen accounts: Apple bans hidden features (App Review 2.5.19). Ship such a feature on for every account, or leave its code out of the Release build (MJ, 2026-12-26). A card only the app can draw also needs a plain-text form for Telegram and LINE (`apps/router/guide_card.py`). `apps/tenants/test_open_to_everyone.py` pins the opened ones.
 
 ## 11. Secrets discipline
 
@@ -59,7 +60,7 @@ Never print secrets or dump env vars into the conversation. Rotation flows throu
 
 ## 13. Never gate a capability on `openclaw_version`
 
-That field tracks the RUNNING BINARY and is actively reconciled: the hibernation wake path (`apps/orchestrator/hibernation.py` ~502) rewrites it from the image tag, so any future-version you stamp is fiction the platform corrects — and your gate silently closes on the next re-render. This erased the tour-guide plugin config + AGENTS.md gate on both canaries overnight (2026-07-20, fixed in #1255). Capability gates use a dedicated field nothing reconciles (precedent: `Tenant.tour_guide_manifest_ok`, migration 0135), read through ONE shared helper (`tour_guide_delivery_ready`) at every call site so delivery surfaces can't diverge.
+That field tracks the RUNNING BINARY and is actively reconciled: the hibernation wake path (`apps/orchestrator/hibernation.py` ~502) rewrites it from the image tag, so any future-version you stamp is fiction the platform corrects — and your gate silently closes on the next re-render. This erased the tour-guide plugin config + AGENTS.md gate on both canaries overnight (2026-07-20, fixed in #1255). Capability gates use a dedicated field nothing reconciles (precedent: `Tenant.tour_guide_manifest_ok`, migration 0135), read through ONE shared helper (`tour_guide_delivery_ready`) at every call site so delivery surfaces can't diverge. Since 2026-10-08 images report their plugin dirs at boot, so prefer that proof (`image_has_plugin`, invariant 10) over a new hand-flipped field; the guide helpers accept either.
 
 ## 14. New plugin-config keys need a manifest-ready gate
 

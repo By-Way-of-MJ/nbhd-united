@@ -611,12 +611,14 @@ class Tenant(models.Model):
         help_text="Whether the assistant proactively suggests platform features",
     )
 
-    # Tour-guide capability — the AGENTS.md gate points enabled tenants at one
-    # mode-specific guide doc. Cards are for the dev/TestFlight client that
-    # renders nbhd-guide itinerary cards; links are safe for the App Store app.
+    # Tour-guide capability — the AGENTS.md gate points tenants at one
+    # mode-specific guide doc. On for everyone, with cards: every App Store build
+    # draws the nbhd-guide walk card, so every account must be able to get one
+    # (App Review 2.5.19). Telegram and LINE get the same stops as map links
+    # (apps/router/guide_card.py).
     tour_guide_enabled = models.BooleanField(
-        default=False,
-        help_text="Enable server-side tour-guide instructions for this tenant",
+        default=True,
+        help_text="Tour-guide instructions and walk cards. On for everyone; off only for moderation.",
     )
     tour_guide_manifest_ok = models.BooleanField(
         default=False,
@@ -673,12 +675,9 @@ class Tenant(models.Model):
     )
     tour_guide_mode = models.CharField(
         choices=TourGuideMode.choices,
-        default=TourGuideMode.LINKS,
+        default=TourGuideMode.CARDS,
         max_length=8,
-        help_text=(
-            "Cards: the dev/TestFlight client renders nbhd-guide itinerary cards. "
-            "Links: the standard App Store client receives plain maps links only."
-        ),
+        help_text="Cards: the app draws nbhd-guide walk cards (the default). Links: plain maps links only.",
     )
 
     # Donation preferences
@@ -835,18 +834,18 @@ class Tenant(models.Model):
         ),
     )
 
-    # Calendar & Reminders mirror / device-command capability. All three
-    # rollout dimensions default closed; consent is recorded per EventKit scope.
+    # Calendar & Reminders mirror / device-command capability. On for everyone:
+    # the app shows its switches to every account, so it must work for every
+    # account (App Review 2.5.19). Nothing syncs until the person turns a scope
+    # on; that consent is recorded per EventKit scope. The assistant's tools also
+    # wait for the running image to report the plugin (apps/datebook/readiness.py).
     datebook_manifest_ok = models.BooleanField(
         default=False,
-        help_text=(
-            "Runtime image carries the verified datebook plugin manifest. "
-            "Set only after image verification; nothing reconciles this field."
-        ),
+        help_text="Unused: the image's own plugin report decides (apps/datebook/readiness.py).",
     )
     datebook_enabled = models.BooleanField(
-        default=False,
-        help_text="Enable the server-side Calendar & Reminders capability for this tenant.",
+        default=True,
+        help_text="Server-side Calendar & Reminders capability. On for everyone; off only for moderation.",
     )
     datebook_events_consent_at = models.DateTimeField(
         null=True,
@@ -862,10 +861,12 @@ class Tenant(models.Model):
     # sautai integration (nutrition/meal-plan generation) — Phase 0. Gates the
     # nbhd-sautai-tools plugin (config_generator) and the imperative AGENTS.md
     # gate (personas.py) that tells the agent to call nbhd_generate_meal_plan.
+    # On for everyone, because the app invites everyone to connect sautai (App
+    # Review 2.5.19). The AGENTS.md gate waits until the person has connected.
     # Diet profile lives on sautai itself, not here — this only turns on the
     # tool. See docs/sautai-phase0-contract.md.
     sautai_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text="Enable sautai meal-plan generation tools (nutrition sibling of Fuel)",
     )
 
@@ -972,15 +973,16 @@ class Tenant(models.Model):
         help_text="Person can use the Neighborhood — waves, neighbor chat, circles, shared sparks",
     )
     # Whether the ASSISTANT participates in the Neighborhood (friends plugin +
-    # tools, the Neighborhood AGENTS.md section, neighbor persona). Opt-in and
-    # dark by default — kept separate from neighborhood_enabled so opening the
-    # human surface never changes anyone's AI config.
+    # tools, the Neighborhood AGENTS.md section, neighbor persona). On for
+    # everyone: the app shows the assistant's suggestions to anyone who gets one,
+    # so every account must be able to (App Review 2.5.19). Kept separate from
+    # neighborhood_enabled so either can be switched off for moderation.
     friends_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text="Assistant participates in the Neighborhood (friends plugin, tools, AGENTS.md section)",
     )
     friends_agent_propose_enabled = models.BooleanField(
-        default=False,
+        default=True,
         help_text=(
             "Let the assistant PROPOSE shares/mission-tasks (human still approves every one). "
             "Off + friends_enabled = an absorb-only agent: it reads neighbors' sparks but never "
