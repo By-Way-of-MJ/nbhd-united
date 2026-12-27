@@ -412,11 +412,15 @@ class AbsorbedPurgeGroupView(FriendsView):
 
 
 class ThreadsView(FriendsView):
-    """GET /api/v1/friends/threads/ — my threads (unread + last message).
+    """GET /api/v1/friends/threads/ — my direct and circle threads (unread +
+    last message). With ?people=1, returns {"people": [...]} with every chat
+    with people: direct, circle and project.
     POST /api/v1/friends/threads/ {friendship_id} — open (get-or-create) a thread."""
 
     def get(self, request):
         tenant = self.get_tenant(request)
+        if request.query_params.get("people") == "1":
+            return Response({"people": services.list_people_chats(tenant, include_projects=self.is_app_login(request))})
         return Response(services.list_threads(tenant))
 
     def post(self, request):

@@ -29,6 +29,25 @@ ASSIGNMENT_FIELDS = (
 )
 EDGE_FIELDS = ("id", "blocker_id", "blocked_id")
 PROJECT_CHAT_FIELDS = ("thread_id", "unread", "muted")
+PEOPLE_CHAT_FIELDS = (
+    "thread_id",
+    "kind",
+    "title",
+    "friendship_id",
+    "handle",
+    "avatar_hue",
+    "photo_url",
+    "mission_id",
+    "circle_id",
+    "last_message",
+    "last_author",
+    "last_mine",
+    "last_message_at",
+    "created_at",
+    "unread",
+    "muted",
+    "archived",
+)
 MILESTONE_COLUMNS = ("id", "title", "target_date", "order", "reached_at")
 STEP_COLUMNS = (
     "notes_count",
@@ -97,6 +116,11 @@ def _scalars(row, fields):
 
 def project_chat(row):
     return _scalars(row, PROJECT_CHAT_FIELDS)
+
+
+def people_chat(row):
+    scalars = _scalars(row, PEOPLE_CHAT_FIELDS)
+    return {key: scalars.get(key) for key in PEOPLE_CHAT_FIELDS}
 
 
 def public_plan(data):
