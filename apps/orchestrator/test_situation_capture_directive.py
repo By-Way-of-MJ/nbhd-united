@@ -33,7 +33,8 @@ class SituationCaptureDirectiveTest(TestCase):
     def test_flag_on_emits_imperative_capture_rule(self):
         tenant = create_tenant(display_name="Situation Capture On", telegram_chat_id=944001)
         tenant.situational_context_enabled = True
-        tenant.save(update_fields=["situational_context_enabled"])
+        tenant.friends_enabled = False
+        tenant.save(update_fields=["situational_context_enabled", "friends_enabled"])
 
         agents_md = _agents_md(tenant)
 

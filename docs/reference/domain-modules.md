@@ -16,7 +16,7 @@ Every pillar follows the same skeleton, so learn it once:
 
 | Concern | Mechanism |
 |---|---|
-| Enablement | Per-tenant boolean on `Tenant` — `fuel_enabled` / `finance_enabled` / `friends_enabled` (`apps/tenants/models.py:617-664`). Off by default; gated feature. |
+| Enablement | Per-tenant boolean on `Tenant` — `fuel_enabled` / `finance_enabled` / `friends_enabled` (`apps/tenants/models.py:617-664`). Off by default; gated feature. Exception: `friends_enabled` and `datebook_enabled` are on for every account, because the iOS app shows them to everyone. |
 | Two access planes | **Consumer** views (`views.py`, JWT auth, `IsAuthenticated`) serve the frontend + iOS app; **runtime** views (`runtime_views.py`, `permission_classes=[AllowAny]`) serve the OpenClaw plugin and authenticate with an internal key. |
 | Runtime auth | `validate_internal_runtime_request(...)` checks the `X-NBHD-Internal-Key` header against the per-tenant path id (`apps/fuel/runtime_views.py:17,85`, `apps/finance/runtime_views.py:15,36`). `AllowAny` is the DRF class; the internal-key check *is* the auth (see `apps/integrations/internal_auth.py`). |
 | Agent context | Each module registers a USER.md envelope section via `@register_section` (`apps/fuel/envelope.py:21`, `apps/finance/envelope.py:25`) so the assistant sees current state without a tool call. Friends injects context via `neighborhood_context()` instead. |

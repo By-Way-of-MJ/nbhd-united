@@ -709,6 +709,7 @@ def relay_ai_response_to_line(
     # postback buttons; this one is just stripped so it never leaks as raw text.
     # The journal deep-link chip is likewise iOS-only — LINE has no transport
     # for it, so strip its marker too.
+    from apps.router.guide_card import guide_cards_to_links
     from apps.router.journal_link import extract_journal_link
     from apps.router.panels import extract_panels
     from apps.router.quick_replies import extract_quick_replies
@@ -716,6 +717,7 @@ def relay_ai_response_to_line(
 
     ai_text, _panels = extract_panels(ai_text)
     ai_text, _a2ui = extract_card(ai_text)
+    ai_text = guide_cards_to_links(ai_text)
     ai_text, _quick_replies = extract_quick_replies(ai_text, tenant_id=tenant.id, channel="line")
     ai_text, _journal_link = extract_journal_link(ai_text, tenant_id=tenant.id, channel="line")
 

@@ -38,6 +38,16 @@ def _status_payload(integration: Integration | None) -> dict:
     }
 
 
+def _apply_assistant_config(tenant) -> None:
+    """Queue the config refresh. Best effort: the regular sweep covers a miss."""
+    from apps.cron.publish import publish_task
+
+    try:
+        publish_task("apply_single_tenant_config", str(tenant.id))
+    except Exception:
+        logger.warning("Failed to enqueue config refresh for tenant %s", str(tenant.id)[:8])
+
+
 class SautaiLinkView(APIView):
     """GET link status · POST connect (paste key) · DELETE disconnect."""
 
@@ -122,6 +132,11 @@ class SautaiLinkView(APIView):
             update_fields.append("provider_email")
         integration.save(update_fields=update_fields)
 
+        # The assistant's meal-plan instructions follow the link, and the app now
+        # tells the person to ask it for meals, so refresh them right away.
+        tenant.bump_pending_config()
+        _apply_assistant_config(tenant)
+
         logger.info("sautai link connected for tenant %s (sautai_user_id set)", str(tenant.id)[:8])
         return Response({"status": "connected", **_status_payload(integration)})
 
@@ -135,5 +150,6 @@ class SautaiLinkView(APIView):
             from .sautai_client import clear_sautai_link
 
             clear_sautai_link(integration)
+            _apply_assistant_config(tenant)
             logger.info("sautai link disconnected for tenant %s", str(tenant.id)[:8])
         return Response({"status": "disconnected", "linked": False, "email": ""})

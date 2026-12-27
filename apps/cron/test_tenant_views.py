@@ -1928,6 +1928,44 @@ class RuntimeContainerStartedTest(TestCase):
         mock_publish.assert_called_once_with("apply_single_tenant_config", str(self.tenant.id))
 
     @patch("apps.cron.publish.publish_task")
+    def test_plugin_report_turns_neighborhood_and_calendar_tools_on_with_one_refresh(self, mock_publish):
+        from django.utils import timezone
+
+        from apps.datebook.readiness import datebook_delivery_ready
+        from apps.friends.project_flags import friends_tools_ready
+
+        self.tenant.datebook_events_consent_at = timezone.now()
+        self.tenant.save(update_fields=["datebook_events_consent_at"])
+        pending = self.tenant.pending_config_version
+        self.assertFalse(friends_tools_ready(self.tenant))
+        self.assertFalse(datebook_delivery_ready(self.tenant))
+
+        report = {"plugins": ["nbhd-datebook-tools", "nbhd-friends-tools"]}
+        self.assertEqual(self._boot(report).status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertTrue(friends_tools_ready(self.tenant))
+        self.assertTrue(datebook_delivery_ready(self.tenant))
+        self.assertEqual(self.tenant.pending_config_version, pending + 1)
+        mock_publish.assert_called_once_with("apply_single_tenant_config", str(self.tenant.id))
+
+        # The same report again changes nothing.
+        self.assertEqual(self._boot(report).status_code, 200)
+        mock_publish.assert_called_once()
+
+    @patch("apps.cron.publish.publish_task")
+    def test_plugin_report_turns_meal_and_guide_tools_on_with_one_refresh(self, mock_publish):
+        from apps.integrations.sautai_client import sautai_tools_ready
+        from apps.orchestrator.tour_guide import places_search_delivery_ready
+
+        pending = self.tenant.pending_config_version
+        self.assertEqual(self._boot({"plugins": ["nbhd-sautai-tools", "nbhd-settings-tools"]}).status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertTrue(sautai_tools_ready(self.tenant))
+        self.assertTrue(places_search_delivery_ready(self.tenant))
+        self.assertEqual(self.tenant.pending_config_version, pending + 1)
+        mock_publish.assert_called_once_with("apply_single_tenant_config", str(self.tenant.id))
+
+    @patch("apps.cron.publish.publish_task")
     def test_image_without_a_report_never_gets_project_tools(self, mock_publish):
         """Older images POST an empty body: the 2026-10-08 crash-loop case."""
         from django.test import override_settings as _ovr

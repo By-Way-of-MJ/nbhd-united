@@ -826,7 +826,10 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
     # be the silently-truncated tail if AGENTS.md exceeds the bootstrap budget
     # (same reasoning as the site-publish gate above). Mission tools land in PR6.
     if tenant is not None and getattr(tenant, "friends_enabled", False):
-        propose_enabled = getattr(tenant, "friends_agent_propose_enabled", False)
+        from apps.friends.project_flags import friends_tools_ready
+
+        # Never name the propose tools before the running image can load them.
+        propose_enabled = getattr(tenant, "friends_agent_propose_enabled", False) and friends_tools_ready(tenant)
         gate_parts = [
             "## Neighborhood — you are BACKSTAGE (only if the user has neighbors)\n\n"
             "You are INVISIBLE in the Neighborhood: NEVER post to a neighbor, chat, Circle, or Mission, "
@@ -924,7 +927,11 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
     # RESPONSES (see runtime/openclaw/plugins/nbhd-sautai-tools), the #1175 pattern,
     # so it doesn't spend always-loaded budget. test_sautai_directive.py pins that
     # this fits the imported BOOTSTRAP_MAX_CHARS in the worst-case render.
-    if tenant is not None and getattr(tenant, "sautai_enabled", False):
+    # It waits for the person to connect sautai: everyone else asking what to eat
+    # should get an answer, not a sign-up prompt.
+    from apps.integrations.sautai_client import sautai_linked, sautai_tools_ready
+
+    if tenant is not None and sautai_tools_ready(tenant) and sautai_linked(tenant):
         sautai_gate = (
             "## Meal plans (sautai)\n\n"
             "For meal plans/prep, what to eat, or nutrition, search the catalog and CALL "
@@ -934,11 +941,12 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
         )
         result["NBHD_AGENTS_MD"] = result["NBHD_AGENTS_MD"] + "\n\n" + sautai_gate
 
-    # Tour-guide gate — unverified manifests keep an explicit tool-discovery
-    # contract; tenants whose settings-tools manifest is verified get the direct
-    # tool-response gate. Keep this BEFORE the larger Gravity block so it cannot
-    # become a truncated tail.
-    if tenant is not None and getattr(tenant, "tour_guide_enabled", False):
+    # Tour-guide gate — only once the image is known to carry the tools it names
+    # (an image without them answers from the base prompt). Keep this BEFORE the
+    # larger Gravity block so it cannot become a truncated tail.
+    if getattr(tenant, "tour_guide_enabled", False) and (
+        places_search_delivery_ready(tenant) or tour_guide_delivery_ready(tenant)
+    ):
         if places_search_delivery_ready(tenant):
             if getattr(tenant, "situational_context_enabled", False):
                 tour_guide_gate = (
@@ -956,7 +964,7 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
                     "to load the format, then call `nbhd_places_search` before composing and follow both tool "
                     "responses exactly. Never ask where the user is when a recent 📍 message exists."
                 )
-        elif tour_guide_delivery_ready(tenant):
+        else:
             if getattr(tenant, "situational_context_enabled", False):
                 tour_guide_gate = (
                     "## Tour guide\n\n"
@@ -972,14 +980,6 @@ def render_workspace_files(persona_key: str, tenant=None, *, metadata_only=False
                     "and follow the contract in its response exactly. Never ask where the user is when a "
                     "recent 📍 message exists."
                 )
-        else:
-            tour_guide_gate = (
-                "## Tour guide\n\n"
-                "When the user asks what to do, where to eat, or how to spend time around a place — "
-                'or any message contains a "📍 Current location" line — search for `nbhd_tour_guide` '
-                "by name, read its description, and call it THIS TURN before answering; its response "
-                "carries the exact reply format. Never ask where the user is when a recent 📍 message exists."
-            )
         result["NBHD_AGENTS_MD"] = result["NBHD_AGENTS_MD"] + "\n\n" + tour_guide_gate
 
     if tenant is not None and getattr(tenant, "journal_shaping_enabled", False):
