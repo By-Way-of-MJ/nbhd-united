@@ -1814,8 +1814,10 @@ class SautaiGeneratePlanViewTests(TestCase):
         self.assertEqual(response.status_code, 401)
 
     def test_disabled_flag_returns_409(self):
-        # sautai_enabled defaults False — the endpoint must refuse before
-        # touching the job table, mirroring fuel_disabled.
+        # The endpoint must refuse before touching the job table, mirroring
+        # fuel_disabled.
+        self.tenant.sautai_enabled = False
+        self.tenant.save(update_fields=["sautai_enabled"])
         response = self.client.post(self._url(), data={}, content_type="application/json", **self._headers())
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["error"], "sautai_disabled")

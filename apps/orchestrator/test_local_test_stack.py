@@ -31,7 +31,12 @@ class LocalStackTests(TestCase):
         self.addCleanup(self.directory.cleanup)
         self.user = User.objects.create(email="local-stack-fixture@example.invalid")
         self.tenant = Tenant.objects.create(
-            user=self.user, is_synthetic=True, is_eval_sink=False, openclaw_version="2026.9.1", sautai_enabled=True
+            user=self.user,
+            is_synthetic=True,
+            is_eval_sink=False,
+            openclaw_version="2026.9.1",
+            sautai_enabled=True,
+            image_plugin_ids=["nbhd-sautai-tools"],
         )
         self.overrides = override_settings(LOCAL_TEST_ROOT=self.directory.name)
         self.overrides.enable()

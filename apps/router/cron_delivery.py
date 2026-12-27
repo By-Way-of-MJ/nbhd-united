@@ -1002,6 +1002,9 @@ class CronDeliveryView(APIView):
         parse_mode: str,
     ) -> Response:
         """Send via Telegram Bot API."""
+        from apps.router.guide_card import guide_cards_to_links
+
+        message_text = guide_cards_to_links(message_text)
         tenant_obj = Tenant.objects.filter(id=tenant_id).first()
         if tenant_obj is not None and suppresses_real_transport(tenant_obj):
             logger.error("eval-sink transport block: tenant=%s transport=telegram", tenant_obj.id)
@@ -1107,6 +1110,9 @@ class CronDeliveryView(APIView):
         the quote-reply excerpt (so ``LineOutboundMessage.text_excerpt`` holds no
         real names).
         """
+        from apps.router.guide_card import guide_cards_to_links
+
+        message_text = guide_cards_to_links(message_text)
         tenant_obj = Tenant.objects.filter(id=tenant_id).first()
         if tenant_obj is not None and suppresses_real_transport(tenant_obj):
             logger.error("eval-sink transport block: tenant=%s transport=line", tenant_obj.id)

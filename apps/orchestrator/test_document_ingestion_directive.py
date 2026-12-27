@@ -105,6 +105,7 @@ class FinanceTenantBudgetTest(TestCase):
         tenant.finance_enabled = True
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.tour_guide_enabled = True
         tenant.tour_guide_manifest_ok = True
@@ -114,6 +115,7 @@ class FinanceTenantBudgetTest(TestCase):
                 "finance_enabled",
                 "friends_enabled",
                 "friends_agent_propose_enabled",
+                "image_plugin_ids",
                 "document_ingestion_enabled",
                 "tour_guide_enabled",
                 "tour_guide_manifest_ok",
@@ -186,6 +188,7 @@ class BaseTemplateDocProseTrimTest(TestCase):
 
     def test_lean_tenant_base_render_reflects_the_trim(self):
         tenant = create_tenant(display_name="Lean", telegram_chat_id=900501)
+        tenant.friends_enabled = False
         md = _agents_md(tenant)
         # No flags → no appended gate/tool/finance blocks: this is the base body.
         for name in _TOOL_NAMES:
@@ -219,12 +222,14 @@ class BaseTemplateDocProseTrimTest(TestCase):
         tenant = create_tenant(display_name="WorstNonFin", telegram_chat_id=900503)
         tenant.friends_enabled = True
         tenant.friends_agent_propose_enabled = True
+        tenant.image_plugin_ids = ["nbhd-friends-tools"]
         tenant.document_ingestion_enabled = True
         tenant.email_provenance_enabled = True
         tenant.save(
             update_fields=[
                 "friends_enabled",
                 "friends_agent_propose_enabled",
+                "image_plugin_ids",
                 "document_ingestion_enabled",
                 "email_provenance_enabled",
             ]

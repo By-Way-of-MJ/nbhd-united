@@ -276,7 +276,7 @@ class MeFlagsTest(TestCase):
         self.assertIn("friends_enabled", data)
         self.assertIn("friends_agent_propose_enabled", data)
         self.assertTrue(data["friends_enabled"])
-        self.assertFalse(data["friends_agent_propose_enabled"])  # getattr default (PR9 field absent here)
+        self.assertTrue(data["friends_agent_propose_enabled"])  # on for every account
 
 
 class PreviewContractTest(TestCase):
