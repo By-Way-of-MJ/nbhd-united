@@ -33,7 +33,7 @@ class OwnerAgendaTest(TestCase):
     def _enable(self, *, events=True, reminders=False):
         now = timezone.now()
         self.tenant.datebook_enabled = True
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_events_consent_at = now if events else None
         self.tenant.datebook_reminders_consent_at = now if reminders else None
         self.tenant.save()
@@ -71,6 +71,9 @@ class OwnerAgendaTest(TestCase):
         return resp.data
 
     def test_disabled_and_unconsented_are_states_not_errors(self):
+        self.assertEqual(self._get()["state"], "consent_required")
+        self.tenant.datebook_enabled = False
+        self.tenant.save(update_fields=["datebook_enabled"])
         self.assertEqual(self._get()["state"], "datebook_disabled")
         self._enable(events=False, reminders=False)
         self.assertEqual(self._get()["state"], "consent_required")

@@ -34,7 +34,8 @@ class SiteEditorGateAndConfigTest(TestCase):
         self.assertNotIn(_GATE, off)
 
         self.tenant.site_editor_enabled = True
-        self.tenant.save(update_fields=["site_editor_enabled"])
+        self.tenant.friends_enabled = False
+        self.tenant.save(update_fields=["site_editor_enabled", "friends_enabled"])
         on = render_workspace_files("neighbor", tenant=self.tenant)["NBHD_AGENTS_MD"]
         self.assertIn(_GATE, on)
         self.assertIn("Every time: `site_read_file` first", on)

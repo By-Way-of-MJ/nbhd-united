@@ -87,11 +87,30 @@ JOURNAL RITUAL
 When the user says the day is done or asks to log it, write a journal entry titled with the date and city: the route actually taken, one line per stop with its maps link, and anything they said they loved or skipped. Write it to be reread in a year."""
 
 
+def _image_ships_guide_tools(tenant: object | None) -> bool:
+    """The running image reported its plugins, settings-tools among them.
+
+    Images report their plugin dirs since 2026-10-08. The guide and places tools
+    joined the settings-tools manifest in July, so any image that reports it
+    declares them. The two manifest fields only cover images checked by hand.
+    """
+    from django.conf import settings
+
+    from apps.orchestrator.image_plugins import image_has_plugin
+
+    plugin_id = str(getattr(settings, "OPENCLAW_SETTINGS_PLUGIN_ID", "nbhd-settings-tools") or "").strip()
+    return image_has_plugin(tenant, plugin_id)
+
+
 def tour_guide_delivery_ready(tenant: object | None) -> bool:
     """Return whether the tenant's verified manifest supports tour-guide config."""
-    return tenant is not None and getattr(tenant, "tour_guide_manifest_ok", False) is True
+    return tenant is not None and (
+        getattr(tenant, "tour_guide_manifest_ok", False) is True or _image_ships_guide_tools(tenant)
+    )
 
 
 def places_search_delivery_ready(tenant: object | None) -> bool:
     """Return whether the tenant's verified manifest supports places search."""
-    return tenant is not None and getattr(tenant, "places_search_manifest_ok", False) is True
+    return tenant is not None and (
+        getattr(tenant, "places_search_manifest_ok", False) is True or _image_ships_guide_tools(tenant)
+    )

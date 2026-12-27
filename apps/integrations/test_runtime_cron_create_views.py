@@ -133,12 +133,12 @@ class RuntimeCronCreateViewsTest(TestCase):
         self.assertNotIn("nbhd_datebook_read", row.data["payload"]["toolsAllow"])
 
     def test_create_quote_user_intent_arbitrates_ready_tenant_to_datebook(self):
-        self.tenant.datebook_manifest_ok = True
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"]
         self.tenant.datebook_enabled = True
         self.tenant.datebook_events_consent_at = timezone.now()
         self.tenant.save(
             update_fields=[
-                "datebook_manifest_ok",
+                "image_plugin_ids",
                 "datebook_enabled",
                 "datebook_events_consent_at",
             ]

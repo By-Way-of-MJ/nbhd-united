@@ -391,7 +391,7 @@ class CalendarSourceArbitrationPatternTests(TestCase):
                         self.assertTrue(message.endswith("VERBATIM USER INTENT:\nCheck my plans"))
 
     def _set_datebook_ready(self, ready: bool) -> None:
-        self.tenant.datebook_manifest_ok = ready
+        self.tenant.image_plugin_ids = ["nbhd-datebook-tools"] if ready else []
         self.tenant.datebook_enabled = ready
         self.tenant.datebook_events_consent_at = timezone.now() if ready else None
 
