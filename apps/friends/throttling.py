@@ -62,3 +62,10 @@ class MessageSendHourThrottle(_UserScopedThrottle):
 
     scope = "friend_message_hour"
     rate = "60/hour"
+
+
+class ProjectMessageSendHourThrottle(_UserScopedThrottle):
+    """Project chat send, counted per person and separate from direct/circle."""
+
+    scope = "friend_project_message_hour"
+    rate = "300/hour"

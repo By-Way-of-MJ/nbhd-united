@@ -46,6 +46,7 @@ from .views import (
     SkyView,
     ThreadMembershipView,
     ThreadMessagesView,
+    ThreadMessageView,
     ThreadReadView,
     ThreadsView,
     UnblockView,
@@ -92,6 +93,11 @@ urlpatterns = [
     # Friend chat (1:1)
     path("threads/", ThreadsView.as_view(), name="friends-threads"),
     path("threads/<uuid:thread_id>/messages/", ThreadMessagesView.as_view(), name="friends-thread-messages"),
+    path(
+        "threads/<uuid:thread_id>/messages/<uuid:public_id>/",
+        ThreadMessageView.as_view(),
+        name="friends-thread-message",
+    ),
     path("threads/<uuid:thread_id>/read/", ThreadReadView.as_view(), name="friends-thread-read"),
     path("threads/<uuid:thread_id>/membership/", ThreadMembershipView.as_view(), name="friends-thread-membership"),
     # Missions (shared goals + crew projection)

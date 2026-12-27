@@ -387,9 +387,14 @@ def report_content(tenant, user, *, target_kind, target_id="", reason="", detail
             raise NotFound("No such spark.")
         report.shared_lesson = shared_lesson
     elif target_kind == "friend_message":
-        message = access.get_friend_message_by_public_id(target_id)
-        if message is None:
-            raise NotFound("No such message.")
+        # The row lock makes a delete and a report wait for each other.
+        message = access.reportable_message(tenant, target_id)
+        if message.thread.kind == FriendThread.Kind.PROJECT:
+            if message.sender_tenant_id == tenant.id:
+                raise NotFound("No such message.")
+            existing = ContentReport.objects.filter(reporter_tenant=tenant, friend_message=message).first()
+            if existing is not None:
+                return {"report_id": str(existing.id), "hidden": True}
         report.friend_message = message
     elif target_kind == "profile_photo":
         # target_id = the person's profile id (from their photo URL). Only a photo
