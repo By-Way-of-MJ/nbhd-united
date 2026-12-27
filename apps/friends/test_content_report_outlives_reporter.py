@@ -1,4 +1,5 @@
-"""A moderation report outlives the account that filed it (MJ 2026-12-20)."""
+"""A moderation report outlives the account that filed it (MJ 2026-12-20),
+but the words that person typed are erased (MJ 2026-12-27)."""
 
 from __future__ import annotations
 
@@ -49,7 +50,8 @@ class ContentReportOutlivesReporterTest(TransactionTestCase):
         self.assertIsNone(kept.reporter_tenant_id)
         self.assertIsNone(kept.reporter_user_id)
         self.assertEqual(kept.status, "open")
-        self.assertEqual(kept.reason, "spam account")
+        self.assertEqual(kept.target_kind, "general")
+        self.assertEqual(kept.reason, "", "the reporter's words outlived their account")
 
     def test_message_report_outlives_its_reporter(self):
         report = ContentReport.objects.create(
@@ -66,6 +68,14 @@ class ContentReportOutlivesReporterTest(TransactionTestCase):
         self.assertIsNone(kept.reporter_tenant_id)
         self.assertEqual(kept.friend_message_id, self.message.pk)
         self.assertEqual(kept.status, "hidden")
+        self.assertEqual(kept.reason, "", "the reporter's words outlived their account")
+
+    def test_words_are_erased_when_the_tenant_row_is_deleted_directly(self):
+        result = circles.report_content(self.cedar, self.cedar.user, target_kind="general", reason="spam account")
+        Tenant.objects.filter(id=self.cedar.id).delete()
+        kept = ContentReport.objects.get(id=result["report_id"])
+        self.assertIsNone(kept.reporter_tenant_id)
+        self.assertEqual(kept.reason, "", "the reporter's words outlived their account")
 
     def test_reports_by_other_people_are_untouched(self):
         mine = ContentReport.objects.create(
@@ -76,4 +86,6 @@ class ContentReportOutlivesReporterTest(TransactionTestCase):
             status="open",
         )
         self._delete_account(self.cedar)
-        self.assertEqual(ContentReport.objects.get(id=mine.id).reporter_tenant_id, self.maple.id)
+        untouched = ContentReport.objects.get(id=mine.id)
+        self.assertEqual(untouched.reporter_tenant_id, self.maple.id)
+        self.assertEqual(untouched.reason, "help")

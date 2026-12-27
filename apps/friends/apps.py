@@ -10,6 +10,9 @@ class FriendsConfig(AppConfig):
         # Signal handlers are auto-wired by ``register_section``.
         import apps.friends.envelope  # noqa: F401
 
+        # Erase a reporter's typed words when their account is deleted.
+        import apps.friends.signals  # noqa: F401
+
         # Wire the journal.Task → Mission completion linkage receiver.
         from apps.friends import task_links
 
