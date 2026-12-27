@@ -457,6 +457,10 @@ class FriendThread(models.Model):
             models.UniqueConstraint(
                 fields=["shared_goal"], name="uq_project_thread", condition=models.Q(shared_goal__isnull=False)
             ),
+            models.CheckConstraint(
+                condition=~models.Q(kind="project") | models.Q(shared_goal__isnull=False),
+                name="ck_project_thread_goal",
+            ),
         ]
 
     def __str__(self) -> str:

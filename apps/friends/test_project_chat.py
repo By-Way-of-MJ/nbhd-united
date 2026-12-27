@@ -1473,9 +1473,14 @@ class ProjectChatFeedTests(_Base):
 
 class ProjectChatMigrationTests(TestCase):
     def test_project_chat_migration_has_lock_timeout_first_and_stays_atomic(self):
-        migration = importlib.import_module("apps.friends.migrations.0027_project_chat").Migration
-        self.assertIsNot(migration.atomic, False)
-        first = migration.operations[0]
-        self.assertIsInstance(first, migrations.RunSQL)
-        self.assertEqual(first.sql, "SET LOCAL lock_timeout = '5s';")
-        self.assertEqual(first.reverse_sql, migrations.RunSQL.noop)
+        for module_name in (
+            "apps.friends.migrations.0027_project_chat",
+            "apps.friends.migrations.0028_project_chat_rls",
+        ):
+            with self.subTest(migration=module_name):
+                migration = importlib.import_module(module_name).Migration
+                self.assertIsNot(migration.atomic, False)
+                first = migration.operations[0]
+                self.assertIsInstance(first, migrations.RunSQL)
+                self.assertEqual(first.sql, "SET LOCAL lock_timeout = '5s';")
+                self.assertEqual(first.reverse_sql, migrations.RunSQL.noop)
