@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from django.db import IntegrityError, connection, transaction
 from django.test import TestCase, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 
@@ -16,6 +17,7 @@ from apps.tenants.models import Tenant
 
 from . import access, circles, project_services, services
 from .models import (
+    ContentReport,
     FriendMessage,
     FriendThread,
     FriendThreadMembership,
@@ -367,6 +369,167 @@ class ProjectChatRlsTests(_RoleMixin, TestCase):
         Tenant.objects.filter(pk=owner.pk).delete()
 
         self._assert_cascaded(project_id, thread_id, other)
+
+
+@override_settings(**SETTINGS)
+class ProjectChatWriteRlsTests(_RoleMixin, TestCase):
+    WRITE_RLS_OFF = ("tenants", "shared_goals", "content_reports", "friend_absorbed_items")
+
+    @contextlib.contextmanager
+    def _write_as(self, tenant_id=None):
+        with connection.cursor() as cur:
+            cur.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            for table in self.WRITE_RLS_OFF:
+                cur.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")
+            cur.execute("GRANT SELECT ON tenants TO app_user")
+            cur.execute("GRANT SELECT, INSERT ON content_reports TO app_user")
+            cur.execute("GRANT SELECT, UPDATE ON shared_goals TO app_user")
+            cur.execute("GRANT SELECT, UPDATE ON friend_absorbed_items TO app_user")
+            cur.execute("GRANT SELECT, UPDATE ON friend_messages TO app_user")
+        with self._app_user(tenant_id=tenant_id) as cur:
+            yield cur
+
+    def _assert_restricted_role(self, cur):
+        cur.execute("SELECT current_user")
+        self.assertEqual(cur.fetchone()[0], "app_user")
+        cur.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'friend_messages'::regclass")
+        self.assertEqual(cur.fetchone(), (True, True))
+
+    def person(self, name):
+        return _tenant(f"pc_write_rls_{name}")
+
+    def project(self, owner, title="Garden"):
+        return SharedGoal.objects.create(title=title, created_by=owner)
+
+    def member(self, project, tenant, *, status="active", role="member", left_at=None):
+        return SharedGoalMembership.objects.create(
+            shared_goal=project,
+            tenant=tenant,
+            user=tenant.user,
+            role=role,
+            status=status,
+            invited_by=None,
+            left_at=left_at,
+        )
+
+    def message(self, thread, sender, client_msg_id, text):
+        return FriendMessage.objects.create(
+            thread=thread,
+            sender_tenant=sender,
+            sender_user=sender.user,
+            client_msg_id=client_msg_id,
+            text=text,
+        )
+
+    def _thread_setup(self, prefix):
+        owner = self.person(f"{prefix}_owner")
+        member = self.person(f"{prefix}_member")
+        project = self.project(owner)
+        self.member(project, owner, role="owner")
+        self.member(project, member)
+        thread = project_services.open_project_chat(owner, project.id)
+        return owner, member, project, thread
+
+    def test_sender_deletes_own_project_message(self):
+        owner, _member, _project, thread = self._thread_setup("t1")
+        message = self.message(thread, owner, "t1-1", "delete me")
+        with self._write_as(owner.id) as cur:
+            self._assert_restricted_role(cur)
+            services.delete_friend_message(owner, str(thread.id), str(message.public_id))
+        message.refresh_from_db()
+        self.assertIsNotNone(message.deleted_at)
+        self.assertEqual(message.text, "")
+
+    def test_delete_keeps_text_when_message_was_reported(self):
+        owner, member, _project, thread = self._thread_setup("t2")
+        message = self.message(thread, owner, "t2-1", "reported text")
+        ContentReport.objects.create(
+            reporter_tenant=member,
+            reporter_user=member.user,
+            target_kind="friend_message",
+            friend_message=message,
+            status="hidden",
+            reason="spam",
+        )
+        with self._write_as(owner.id) as cur:
+            self._assert_restricted_role(cur)
+            services.delete_friend_message(owner, str(thread.id), str(message.public_id))
+        message.refresh_from_db()
+        self.assertIsNotNone(message.deleted_at)
+        self.assertEqual(message.text, "reported text")
+
+    def test_active_member_reports_project_message(self):
+        owner, member, _project, thread = self._thread_setup("t3")
+        message = self.message(thread, owner, "t3-1", "report me")
+        with self._write_as(member.id) as cur:
+            self._assert_restricted_role(cur)
+            circles.report_content(
+                member,
+                member.user,
+                target_kind="friend_message",
+                target_id=str(message.public_id),
+                reason="spam",
+            )
+        self.assertEqual(ContentReport.objects.filter(reporter_tenant=member, friend_message=message).count(), 1)
+
+    def test_report_locks_friend_message_row(self):
+        owner, member, _project, thread = self._thread_setup("t4")
+        message = self.message(thread, owner, "t4-1", "lock me")
+        with self._write_as(member.id) as cur:
+            self._assert_restricted_role(cur)
+            with CaptureQueriesContext(connection) as captured:
+                circles.report_content(
+                    member,
+                    member.user,
+                    target_kind="friend_message",
+                    target_id=str(message.public_id),
+                    reason="spam",
+                )
+            sqls = [query["sql"] for query in captured.captured_queries]
+        self.assertTrue(
+            any("friend_messages" in sql and "FOR UPDATE" in sql.upper() for sql in sqls),
+            "expected a friend_messages FOR UPDATE query",
+        )
+        self.assertEqual(ContentReport.objects.filter(reporter_tenant=member, friend_message=message).count(), 1)
+
+    def test_left_member_cannot_delete_or_report(self):
+        owner, leaver, project, thread = self._thread_setup("t5")
+        own_message = self.message(thread, leaver, "t5-own", "mine")
+        other_message = self.message(thread, owner, "t5-other", "theirs")
+        SharedGoalMembership.objects.filter(shared_goal=project, tenant=leaver).update(
+            status="left", left_at=timezone.now()
+        )
+        FriendThreadMembership.objects.filter(thread=thread, tenant=leaver).update(left_at=None)
+        reports_before = ContentReport.objects.count()
+
+        with self._write_as(leaver.id) as cur:
+            self._assert_restricted_role(cur)
+            with self.assertRaises(NotFound):
+                services.delete_friend_message(leaver, str(thread.id), str(own_message.public_id))
+            with self.assertRaises(NotFound):
+                circles.report_content(
+                    leaver,
+                    leaver.user,
+                    target_kind="friend_message",
+                    target_id=str(other_message.public_id),
+                    reason="spam",
+                )
+
+        own_message.refresh_from_db()
+        self.assertIsNone(own_message.deleted_at)
+        self.assertEqual(own_message.text, "mine")
+        self.assertEqual(ContentReport.objects.count(), reports_before)
+
+    def test_empty_tenant_guc_cannot_delete_message(self):
+        owner, _member, _project, thread = self._thread_setup("t6")
+        message = self.message(thread, owner, "t6-1", "keep me")
+        with self._write_as(None) as cur:
+            self._assert_restricted_role(cur)
+            with self.assertRaises(NotFound):
+                access.delete_own_project_message(owner, thread, message.public_id)
+        message.refresh_from_db()
+        self.assertIsNone(message.deleted_at)
+        self.assertEqual(message.text, "keep me")
 
 
 class ProjectChatRuleTablesTests(TestCase):
