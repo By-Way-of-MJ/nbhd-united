@@ -178,17 +178,15 @@ def _alert(summary: dict, *, apply: bool) -> None:
         from apps.common.operator_alert import send_operator_alert
 
         lines = [
-            f"⚠️ Orphaned-container reaper found {len(summary['orphans'])} container(s) with no Tenant row:",
+            "These servers in Azure belong to no account:",
             *[f"  • {n}" for n in summary["orphans"]],
-            f"Awake: {len(summary['awake'])} → hibernated {len(summary['hibernated'])}.",
+            f"Still running: {len(summary['awake'])}. Put to sleep now, to save money: {len(summary['hibernated'])}.",
         ]
         if not apply:
             lines.append(
-                "Full teardown is blocked by the prod CanNotDelete locks. "
-                "After lifting the relevant lock, run: "
-                "manage.py reap_orphaned_containers --apply"
+                "To delete them, first lift the Azure delete lock, then run: manage.py reap_orphaned_containers --apply"
             )
-        send_operator_alert("\n".join(lines), subject="NBHD orphan containers")
+        send_operator_alert("\n".join(lines), subject=f"NBHD: servers with no account ({len(summary['orphans'])})")
     except Exception:
         logger.exception("orphan_reaper: failed to send admin alert")
 

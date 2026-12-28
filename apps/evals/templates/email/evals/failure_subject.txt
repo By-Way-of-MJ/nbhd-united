@@ -1,1 +1,1 @@
-[eval {{ status|upper }}] {{ suite }} — {{ passed }}/{{ total }} passed
+NBHD self-test failed: {{ title }} ({{ passed }} of {{ total }} checks passed)

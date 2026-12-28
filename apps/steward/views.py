@@ -18,7 +18,7 @@ from rest_framework.views import APIView
 from apps.steward.app_status import build_app_status
 from apps.steward.auth import StewardAuthError, validate_owner_status_key, validate_steward_hmac
 from apps.steward.models import DigestRecord, EvidenceEvent, EvidenceSource
-from apps.steward.notify import send_urgent
+from apps.steward.notify import duration, send_urgent
 from apps.steward.services import (
     MAX_EVIDENCE_FINGERPRINT_LENGTH,
     generated_fingerprint,
@@ -138,8 +138,10 @@ def _send_recoveries(result) -> None:
         )
         try:
             send_urgent(
-                subject=f"Steward recovery: {expectation.subject}",
-                text=(f"Heartbeat resumed. Miss count: {expectation.miss_count}. Evidence age: {evidence_age_s}s."),
+                subject=f"Working again: {expectation.subject}",
+                text=(
+                    f"It reported in {duration(evidence_age_s)} ago.\nTimes it has gone quiet: {expectation.miss_count}"
+                ),
                 fingerprint=(f"steward-recovery:{expectation.pk}:{result.event.occurred_at.isoformat()}"),
             )
         except Exception as exc:

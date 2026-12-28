@@ -715,7 +715,7 @@ def run_slo_snapshot_suite(*, trigger: str = EvalRun.Trigger.MANUAL, now=None) -
 
 
 # --------------------------------------------------------------------------- #
-# Weekly digest (Monday readout — sends even when all-green).
+# Weekly series behind the Monday email (apps/steward/weekly_email.py).
 # --------------------------------------------------------------------------- #
 
 
@@ -770,78 +770,3 @@ def _metric_series(now):
                 series[cid]["latest"] = None if skipped else float(last["score"])
             series[cid]["breach_days"] = sum(1 for r in rows if not r["passed"])
     return len(runs), status_counts, series
-
-
-def _fmt(value) -> str:
-    """Compact number formatting for the digest table (int-ish shows no decimals)."""
-    if value is None:
-        return "-"
-    if float(value).is_integer():
-        return str(int(value))
-    return f"{float(value):.3f}".rstrip("0").rstrip(".")
-
-
-def build_weekly_digest(now=None) -> tuple[str, str]:
-    """Render the trailing-7-day SLO digest as ``(subject, plain_text_body)``.
-
-    A weekly READOUT, not an alarm: it renders and is sent even when every day was
-    green (the send lives in the task). Zero snapshots in the window is itself
-    surfaced as a finding (the nightly job is not running). Body carries only
-    metric ids, thresholds, and numbers — content-free by construction.
-    """
-    now = now or timezone.now()
-    thr = thresholds()
-    snapshot_count, status_counts, series = _metric_series(now)
-
-    ending = now.strftime("%Y-%m-%d")
-    lines = [
-        f"NBHD SLO weekly digest — 7 days ending {ending} UTC",
-        "",
-        f"Snapshots recorded: {snapshot_count} "
-        f"(pass={status_counts['pass']} degraded={status_counts['degraded']} "
-        f"fail={status_counts['fail']} error={status_counts['error']})",
-        "",
-    ]
-
-    if snapshot_count == 0:
-        lines += [
-            "No slo_snapshot runs in the last 7 days.",
-            "",
-            "That is itself a finding: the nightly snapshot task is not firing. "
-            "Confirm the QStash schedule for 'slo_snapshot' exists and is enabled.",
-        ]
-        return "[SLO digest] no snapshots in 7 days — nightly job not firing?", "\n".join(lines)
-
-    header = f"{'metric':<28}{'thresh':>10}{'latest':>10}{'min':>10}{'max':>10}{'meas':>8}{'breach':>8}"
-    lines.append(header)
-    lines.append("-" * len(header))
-    total_breach_days = 0
-    for cid in METRIC_IDS:
-        s = series[cid]
-        total_breach_days += s["breach_days"]
-        bound = ">=" if cid in _FLOOR_METRICS else "<="
-        thresh_col = f"{bound}{_fmt(thr[cid])}"
-        if s["latest"] is None and s["latest_skipped"]:
-            latest_col = "skip"
-        else:
-            latest_col = _fmt(s["latest"])
-        # measured-days out of snapshots: an all-week empty window reads 0/N here,
-        # not just one 'skip' in the latest column (digest honesty — a metric that
-        # was never measurable all week is its own finding).
-        meas_col = f"{s['measured_days']}/{snapshot_count}"
-        lines.append(
-            f"{cid:<28}{thresh_col:>10}{latest_col:>10}{_fmt(s['min']):>10}{_fmt(s['max']):>10}"
-            f"{meas_col:>8}{s['breach_days']:>8}"
-        )
-
-    lines += [
-        "-" * len(header),
-        "",
-        f"Total breach-metric-days in the last 7: {total_breach_days}.",
-        "'skip' = no data, OR not enough of it to measure honestly (reason + n in details).",
-        "'meas' = snapshots that actually measured the metric; 0/N means it was never measurable all week.",
-        "Thresholds are settings.EVAL_SLO_THRESHOLDS (code defaults otherwise); latencies in ms.",
-        "Detail: EvalRun/EvalResult rows for suite 'slo_snapshot'. Metadata only — no message content.",
-    ]
-    subject = f"[SLO digest] {snapshot_count} snapshots, {total_breach_days} breach-days (7d)"
-    return subject, "\n".join(lines)

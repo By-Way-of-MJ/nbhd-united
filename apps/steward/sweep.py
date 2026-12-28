@@ -11,7 +11,7 @@ from django.db.models import Max
 from django.utils import timezone
 
 from apps.steward.models import EvidenceEvent, Expectation
-from apps.steward.notify import send_urgent
+from apps.steward.notify import duration, send_urgent
 
 logger = logging.getLogger(__name__)
 
@@ -130,9 +130,10 @@ def _claim_sweep_work(now: datetime) -> tuple[list[PendingNotice], int]:
                         notices.append(
                             PendingNotice(
                                 expectation_id=expectation.pk,
-                                subject=f"Steward urgent: {expectation.subject}",
+                                subject=f"Deadline passed: {expectation.subject}",
                                 text=(
-                                    f"Deadline missed. Miss count: {expectation.miss_count}. Overdue age: {overdue_s}s."
+                                    f"This was due {duration(overdue_s)} ago and there is no sign that it happened.\n"
+                                    f"Times missed: {expectation.miss_count}"
                                 ),
                                 fingerprint=(f"steward-miss:{expectation.pk}:{expectation.miss_count}"),
                             )
@@ -175,11 +176,11 @@ def _claim_sweep_work(now: datetime) -> tuple[list[PendingNotice], int]:
                     notices.append(
                         PendingNotice(
                             expectation_id=expectation.pk,
-                            subject=f"Steward urgent: {expectation.subject}",
+                            subject=f"Gone quiet: {expectation.subject}",
                             text=(
-                                f"{expectation.kind.title()} missed. "
-                                f"Miss count: {expectation.miss_count}. "
-                                f"Overdue age: {overdue_s}s."
+                                "This should report in regularly and has stopped. "
+                                f"The last report is {duration(overdue_s)} late.\n"
+                                f"Times this has happened: {expectation.miss_count}"
                             ),
                             fingerprint=(f"steward-miss:{expectation.pk}:{expectation.miss_count}"),
                         )
@@ -202,11 +203,10 @@ def _claim_sweep_work(now: datetime) -> tuple[list[PendingNotice], int]:
                         notices.append(
                             PendingNotice(
                                 expectation_id=expectation.pk,
-                                subject=f"Steward recovery: {expectation.subject}",
+                                subject=f"Working again: {expectation.subject}",
                                 text=(
-                                    f"Heartbeat resumed. Miss count: "
-                                    f"{expectation.miss_count}. Evidence age: "
-                                    f"{evidence_age_s}s."
+                                    f"It reported in {duration(evidence_age_s)} ago.\n"
+                                    f"Times it has gone quiet: {expectation.miss_count}"
                                 ),
                                 fingerprint=(
                                     f"steward-recovery:{expectation.pk}:{expectation.last_satisfied_at.isoformat()}"

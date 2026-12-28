@@ -1,21 +1,8 @@
-{% if telegram_available %}LINE Messaging API Push quota is at {{ used }}/{{ limit }} ({{ used_pct }}%)
-for this billing cycle.
+NBHD has sent {{ used }} of the {{ limit }} LINE messages it may send this month ({{ used_pct }}%).
 
-When usage hits 100%, every Push message returns 429 until the cycle
-resets. Tenants whose preferred_channel is LINE will be auto-flipped to
-Telegram (if linked) and emailed; LINE-only tenants will be emailed a
-"connect Telegram" prompt.
+At 100%, LINE stops delivering our messages until the month resets.
+{% if telegram_available %}People who use LINE will be moved to Telegram if they have linked it. The
+others get an email that asks them to connect Telegram.{% else %}People who use LINE will get an email that asks them to use the NBHD app.
+Their settings stay as they are.{% endif %}
 
-To raise the cap, upgrade the LINE Messaging API plan in the Developers
-Console.
-
-— NBHD ops bot{% else %}LINE Messaging API Push quota is at {{ used }}/{{ limit }} ({{ used_pct }}%)
-for this billing cycle.
-
-When usage hits 100%, Push messages return 429 until the cycle resets.
-Affected tenants will be emailed to use the NBHD app. Channel preferences
-will stay unchanged.
-
-To raise the cap, upgrade the LINE Messaging API plan in the Developers Console.
-
-— NBHD ops bot{% endif %}
+To send more, upgrade the LINE Messaging API plan in the LINE Developers Console.

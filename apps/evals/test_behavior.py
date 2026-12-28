@@ -1930,4 +1930,4 @@ class BehaviorTaskTest(TestCase):
         ):
             eval_behavior_task(transport=BenignTransport(), judge=FakeJudge())
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("behavior", mail.outbox[0].subject)
+        self.assertIn("behavior", mail.outbox[0].body)

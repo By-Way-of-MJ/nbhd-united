@@ -46,10 +46,13 @@ class BuildAppStatusTests(_ChatFixtureMixin, TestCase):
             "slowest_replies",
             "failed_replies",
             "self_tests_cut_short",
+            "failing_self_tests",
+            "ai_cost",
+            "azure_cost",
         ):
             with self.subTest(check=check_id):
                 self.assertCheck(checks[check_id], "no_data", None)
-        self.assertEqual(nbhd["totals"], {"over_limit": 0, "ok": 1, "no_data": 5})
+        self.assertEqual(nbhd["totals"], {"over_limit": 0, "ok": 1, "no_data": 8})
 
     def test_messages_across_the_week_add_up_to_a_value(self):
         self._replies(8, days_ago=1)

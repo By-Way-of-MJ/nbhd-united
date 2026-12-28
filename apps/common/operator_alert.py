@@ -40,7 +40,7 @@ def _send_email(subject: str, message: str) -> bool:
         return False
 
 
-def send_operator_alert(message: str, *, subject: str = "NBHD Health Alert") -> str:
+def send_operator_alert(message: str, *, subject: str = "NBHD alert") -> str:
     """Deliver ``message`` to MJ. Never raises."""
     from apps.cron.views import _send_alert_via_pushover
 

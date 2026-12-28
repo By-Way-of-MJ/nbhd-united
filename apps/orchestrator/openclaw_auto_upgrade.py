@@ -503,12 +503,13 @@ def alert(tenant, *, outcome, action, guard, detail="") -> bool:
 
     short = str(tenant.id)[:8]
     lines = [
-        f"OpenClaw auto-upgrade (5.28 -> 9.4) stopped for tenant {short}.",
+        f"The automatic update of account {short}'s assistant (OpenClaw 5.28 to 9.4) stopped.",
+        f"It will not try again before {timezone.now() + FAILURE_COOLDOWN:%-d %B %Y, %H:%M} UTC.",
         "",
+        "Details",
         f"Outcome: {outcome.get('status')} at step {outcome.get('step') or '-'}",
         f"Reason code: {scrub(outcome.get('reason') or ','.join(sorted(outcome.get('reasons') or {})) or '-')}",
         f"Action taken: {action}; safe exit: {guard}",
-        f"Cooldown: skipped by auto-upgrade until {timezone.now() + FAILURE_COOLDOWN:%Y-%m-%d %H:%M} UTC",
     ]
     if detail:
         lines.append(f"Detail: {detail}")
@@ -521,11 +522,13 @@ def alert(tenant, *, outcome, action, guard, detail="") -> bool:
         "Runbook: docs/runbooks/openclaw-94-migration.md",
     ]
     if guard.startswith("failed"):
-        lines.insert(1, "ACTION NEEDED: the automatic safe exit did not complete; the tenant may be down or fenced.")
+        lines.insert(
+            1, "PLEASE CHECK: it could not go back to the old version by itself, so this assistant may be down."
+        )
     try:
         return (
             send_mail(
-                subject=f"[nbhd] OpenClaw auto-upgrade {action} for {short}",
+                subject=f"NBHD: an assistant update stopped (account {short})",
                 message="\n".join(lines),
                 from_email=None,
                 recipient_list=[owner],
