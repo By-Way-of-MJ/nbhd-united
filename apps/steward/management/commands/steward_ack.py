@@ -58,8 +58,8 @@ class Command(BaseCommand):
         for recovered in result.recovery_expectations:
             try:
                 send_urgent(
-                    subject=f"Steward recovery: {recovered.subject}",
-                    text=(f"Heartbeat acknowledged by MJ. Miss count: {recovered.miss_count}. Evidence age: 0s."),
+                    subject=f"Marked as working: {recovered.subject}",
+                    text=f"You marked this as working.\nTimes it has gone quiet: {recovered.miss_count}",
                     fingerprint=f"steward-recovery:{recovered.pk}:{now.isoformat()}",
                 )
             except Exception as exc:

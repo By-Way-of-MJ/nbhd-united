@@ -5,6 +5,7 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from django.db import transaction
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -14,15 +15,17 @@ from rest_framework.permissions import AllowAny
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
 
-from apps.steward.auth import StewardAuthError, validate_steward_hmac
+from apps.steward.app_status import build_app_status
+from apps.steward.auth import StewardAuthError, validate_owner_status_key, validate_steward_hmac
 from apps.steward.models import DigestRecord, EvidenceEvent, EvidenceSource
-from apps.steward.notify import send_urgent
+from apps.steward.notify import duration, send_urgent
 from apps.steward.services import (
     MAX_EVIDENCE_FINGERPRINT_LENGTH,
     generated_fingerprint,
     ingest_evidence,
     validate_payload_size,
 )
+from apps.tenants.middleware import set_rls_context
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +80,33 @@ class StewardFactsView(APIView):
         return response
 
 
+class AppStatusThrottle(AnonRateThrottle):
+    scope = "app_status"
+    rate = "30/min"
+
+
+class AppStatusView(APIView):
+    """Health numbers of the owner's apps, for the owner's private dashboard app."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+    throttle_classes = [AppStatusThrottle]
+
+    def get(self, request):
+        try:
+            validate_owner_status_key(request._request)
+        except StewardAuthError as exc:
+            return _auth_error_response(exc)
+
+        with transaction.atomic():
+            # The counts span every tenant; the flag ends with this transaction.
+            set_rls_context(service_role=True)
+            payload = build_app_status(timezone.now())
+        response = JsonResponse(payload)
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+
 def _auth_error_response(exc: StewardAuthError) -> JsonResponse:
     return JsonResponse({"error": str(exc)}, status=exc.status_code)
 
@@ -108,8 +138,10 @@ def _send_recoveries(result) -> None:
         )
         try:
             send_urgent(
-                subject=f"Steward recovery: {expectation.subject}",
-                text=(f"Heartbeat resumed. Miss count: {expectation.miss_count}. Evidence age: {evidence_age_s}s."),
+                subject=f"Working again: {expectation.subject}",
+                text=(
+                    f"It reported in {duration(evidence_age_s)} ago.\nTimes it has gone quiet: {expectation.miss_count}"
+                ),
                 fingerprint=(f"steward-recovery:{expectation.pk}:{result.event.occurred_at.isoformat()}"),
             )
         except Exception as exc:

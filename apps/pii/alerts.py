@@ -58,12 +58,22 @@ def send_rate_alert(
 
     from apps.transcripts.alerts import _send_alert
 
+    # "terminal": the repair job used up its tries, so the text stays as it is.
+    gave_up = kind == "terminal"
     counter_lines = "".join(f"{label}: {value}\n" for label, value in counters)
     return _send_alert(
         fingerprint=fingerprint,
         cooldown=RATE_COOLDOWN,
-        subject=f"[PII] Layer-1 {kind} rate above 1%",
-        body=f"Tenant ID: {tenant.id}\nWindow: {window}\n{counter_lines}",
+        subject=(
+            "NBHD: gave up hiding some personal details" if gave_up else "NBHD: hiding personal details often fails"
+        ),
+        body=(
+            "NBHD replaces names and other personal details in the text it saves.\n"
+            f"For one account, {count} of {attempts} tries "
+            f"{'failed for good and will not be tried again' if gave_up else 'did not work'}. "
+            f"That is above the {RATE_THRESHOLD_PERCENT}% limit.\n\n"
+            f"Details\nAccount: {tenant.id}\nPeriod: {window}\n{counter_lines}"
+        ),
     )
 
 

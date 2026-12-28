@@ -16,6 +16,15 @@ DeliveryClassification = Literal[
 ]
 
 
+def duration(seconds: int) -> str:
+    """A length of time in its largest whole unit: "3 hours", "1 day"."""
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = seconds // size
+            return f"{count} {unit}" + ("" if count == 1 else "s")
+    return "less than a minute"
+
+
 def _send_email(subject: str, text: str) -> DeliveryClassification:
     recipient = getattr(settings, "STEWARD_ALERT_EMAIL", "").strip()
     if not recipient:

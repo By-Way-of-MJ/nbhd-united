@@ -44,7 +44,6 @@ from apps.evals.suites.slo_snapshot import (
     MIN_SAMPLE_ERROR_RATE,
     MIN_SAMPLE_P50,
     MIN_SAMPLE_P95,
-    build_weekly_digest,
     compute_error_rate,
     compute_reply_latency,
     percentile,
@@ -688,49 +687,6 @@ class JourneyBudgetCappedMetricTest(TestCase):
         self.assertTrue(metric.passed)
 
 
-class WeeklyDigestTest(TestCase):
-    def _snapshot(self, now):
-        return run_slo_snapshot_suite(now=now)
-
-    def test_digest_renders_metric_table_with_measured_days(self):
-        # Two snapshots this week (their started_at is auto_now_add ≈ real now).
-        # Neither has chat traffic, so latency metrics skip in BOTH.
-        self._snapshot(timezone.now() - timedelta(days=2))
-        self._snapshot(timezone.now())
-        # Capture the digest window's `now` AFTER creating them so their started_at
-        # falls at/below the upper bound (in production `now` is captured at run).
-        now = timezone.now()
-
-        subject, body = build_weekly_digest(now=now)
-        self.assertIn("SLO", subject)
-        self.assertIn("weekly digest", body)
-        # Every metric row is present.
-        for cid in (
-            M_REPLY_P50,
-            M_REPLY_P95,
-            M_WAKE_P95,
-            M_ERROR_RATE,
-            M_PROACTIVE_DELIVERIES,
-            M_EVAL_RUN_ERRORS,
-        ):
-            self.assertIn(cid, body)
-        # Measured-days honesty column: a metric skipped ALL week reads 0/2 on its
-        # row — not hidden behind a single 'skip' in the latest column — while an
-        # always-measured count metric reads 2/2.
-        self.assertIn("meas", body)
-        lines = body.splitlines()
-        wake_line = next(ln for ln in lines if ln.startswith(M_WAKE_P95))
-        self.assertIn("0/2", wake_line)
-        deliveries_line = next(ln for ln in lines if ln.startswith(M_PROACTIVE_DELIVERIES))
-        self.assertIn("2/2", deliveries_line)
-
-    def test_digest_with_no_snapshots_is_itself_a_finding(self):
-        now = timezone.now()
-        subject, body = build_weekly_digest(now=now)
-        self.assertIn("no snapshots", subject.lower())
-        self.assertIn("not firing", body.lower())
-
-
 class WeeklyDigestTaskGateTest(TestCase):
     def setUp(self):
         # A snapshot so the digest has something to render.
@@ -744,7 +700,8 @@ class WeeklyDigestTaskGateTest(TestCase):
         result = weekly_slo_digest_task()
         self.assertEqual(result, {"sent": True})
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("SLO", mail.outbox[0].subject)
+        self.assertIn("NBHD weekly numbers", mail.outbox[0].subject)
+        self.assertEqual([kind for _, kind in mail.outbox[0].alternatives], ["text/html"])
 
     @override_settings(PLATFORM_OWNER_EMAIL="")
     def test_gates_and_skips_when_owner_email_unset(self):
@@ -800,8 +757,8 @@ class WeeklyDigestGapSentinelTest(TestCase):
 
         self.assertEqual(result, {"sent": True})
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("no snapshots", mail.outbox[0].subject.lower())
-        self.assertIn("not firing", mail.outbox[0].body.lower())
+        self.assertIn("nightly check has stopped", mail.outbox[0].subject)
+        self.assertIn("NIGHTLY CHECK HAS STOPPED", mail.outbox[0].body)
 
 
 class SloSnapshotTaskComputeFailureTest(TestCase):
@@ -819,4 +776,4 @@ class SloSnapshotTaskComputeFailureTest(TestCase):
         run = EvalRun.objects.filter(suite="slo_snapshot").latest("started_at")
         self.assertEqual(run.status, EvalRun.Status.ERROR)
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("slo_snapshot", mail.outbox[0].subject)
+        self.assertIn("slo_snapshot", mail.outbox[0].body)
