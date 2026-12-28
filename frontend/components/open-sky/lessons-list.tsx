@@ -219,7 +219,7 @@ export function LessonsList() {
       <OpenSkyPageHeader title="Constellation" subtitle="What I&rsquo;ve learned about you" />
       <div ref={listRef} tabIndex={-1} className="space-y-11 pt-2 outline-none">
         {waiting.length ? (
-          <Group title="Waiting for you" note="Nothing is shared until you approve it.">
+          <Group title="Waiting for you" note="Your assistant uses a lesson only after you approve it.">
             {waiting.map((lesson) => <WaitingLesson key={lesson.id} lesson={lesson} />)}
           </Group>
         ) : null}
