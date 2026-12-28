@@ -76,7 +76,9 @@ def _fake_redaction(text, tenant, **kwargs):
 
 def _direct_thread(a, b) -> FriendThread:
     edge = _edge(a, b)
-    return services.open_thread(a, str(edge.id))
+    thread = services.open_thread(a, str(edge.id))
+    thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
+    return thread
 
 
 def _rows_by_thread(tenant) -> dict:
@@ -93,6 +95,7 @@ class ReportTombstonesLedgerTest(TestCase):
         _profile(self.b, "bb")
         self.edge = _edge(self.a, self.b)
         self.thread = services.open_thread(self.a, str(self.edge.id))
+        self.thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
 
         self.reported_spark = _ready_shared_lesson(self.b, "reported spark")
         self.clean_spark = _ready_shared_lesson(self.b, "clean spark")

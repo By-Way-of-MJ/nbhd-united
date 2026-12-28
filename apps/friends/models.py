@@ -466,7 +466,9 @@ class FriendThreadMembership(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
     role = models.CharField(max_length=8, default="member")  # member | admin
     muted = models.BooleanField(default=False)  # mute APNs nudges
-    agent_absorb_enabled = models.BooleanField(default=True)  # mute MY agent's absorption of THIS thread
+    # Whether MY agent may read THIS thread. Private messages start off and each person
+    # turns it on; Circle threads set it explicitly from the choice made on joining.
+    agent_absorb_enabled = models.BooleanField(default=False)
     last_read_seq = models.BigIntegerField(default=0)  # unread counts
     last_absorbed_seq = models.BigIntegerField(default=0)  # idempotent agent-absorb cursor
     joined_at = models.DateTimeField(auto_now_add=True)

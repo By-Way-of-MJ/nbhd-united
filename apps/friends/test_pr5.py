@@ -368,6 +368,7 @@ class AbsorbTest(TestCase):
         _profile(self.b, "absorber")
         self.edge = _edge(self.a, self.b)
         self.thread = services.open_thread(self.a, str(self.edge.id))
+        self.thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
         with mock.patch("apps.friends.services._notify_friend_message"):
             services.send_friend_message(self.a, self.a.user, str(self.thread.id), "c1", "RAW my name is Kenji")
 

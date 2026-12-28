@@ -32,7 +32,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
+from django.db.models import Case, Count, Exists, F, Max, Min, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
@@ -248,6 +248,99 @@ def spark_counts_by_owner(viewer_tenant) -> dict:
     ONE grouped query (no per-neighbor N+1 for the home BFF). A badge count; it
     doesn't subtract the viewer's own reports (negligible for a badge)."""
     return run_together(spark_counts_plan(viewer_tenant, accepted_edges_qs(viewer_tenant)))[0]
+
+
+def neighbor_sparks_plan(viewer_tenant, edges) -> ReadPlan:
+    """``{owner_tenant_id: (total, new)}`` for the Neighborhood home. The same rows the
+    sparks list shows (reported ones left out). ``new`` = first shared after the viewer
+    last opened that neighbor's list; everything is new until they open it once."""
+    viewer_id = _tenant_id(viewer_tenant)
+    circle_ids = _active_circle_ids_qs(viewer_tenant)
+    visits = WormholeVisit.objects.filter(viewer_tenant_id=viewer_id).values_list("friendship_id", "last_visited_at")
+    yield [edges, circle_ids, visits]
+    if not edges:
+        return {}
+    owner_edge = {other_party_id(edge, viewer_id): edge.id for edge in edges}
+    grants = (
+        _visible_grants(list(owner_edge.values()), list(circle_ids))
+        .filter(shared_lesson__owner_tenant_id__in=list(owner_edge))
+        .exclude(shared_lesson_id__in=_reported_shared_lesson_ids(viewer_id))
+        .values("shared_lesson__owner_tenant_id", "shared_lesson_id")
+        .annotate(shared_at=Min("created_at"))
+        .order_by()
+    )
+    yield [grants]
+    opened = dict(visits)
+    out: dict = {}
+    for row in grants:
+        owner_id = row["shared_lesson__owner_tenant_id"]
+        last = opened.get(owner_edge[owner_id])
+        total, new = out.get(owner_id, (0, 0))
+        out[owner_id] = (total + 1, new + (last is None or row["shared_at"] > last))
+    return out
+
+
+def _visible_grants(friendship_ids, circle_ids) -> QuerySet:
+    audience = Q(friendship_id__in=friendship_ids)
+    if circle_ids:
+        audience |= Q(circle_id__in=circle_ids)
+    return LessonShareGrant.objects.filter(
+        audience, status=LessonShareGrant.Status.ACTIVE, shared_lesson__scrub_status=SharedLesson.ScrubStatus.READY
+    )
+
+
+def neighbor_spark_details(viewer_tenant, edge, snapshots) -> tuple[dict, object, dict]:
+    """What the sparks list says about already-visible ``snapshots`` of one neighbor:
+    ``({shared_lesson_id: shared_at}, last_opened_at_or_None, {shared_lesson_id: kept_status})``.
+    ``kept_status`` is the viewer's OWN copy (see :func:`adopt_shared_lesson`)."""
+    viewer_id = _tenant_id(viewer_tenant)
+    ids = [snapshot.id for snapshot in snapshots]
+    if not ids:
+        return {}, None, {}
+    circle_ids = _shared_active_circle_ids(viewer_id, other_party_id(edge, viewer_id))
+    shared_at = dict(
+        _visible_grants([edge.id], circle_ids)
+        .filter(shared_lesson_id__in=ids)
+        .values("shared_lesson_id")
+        .annotate(first=Min("created_at"))
+        .order_by()
+        .values_list("shared_lesson_id", "first")
+    )
+    visit = WormholeVisit.objects.filter(viewer_tenant_id=viewer_id, friendship=edge).first()
+    refs = {f"shared_lesson:{pk}": pk for pk in ids}
+    kept = {
+        refs[ref]: status
+        for ref, status in viewer_tenant.lessons.filter(source_ref__in=list(refs))
+        .exclude(status="dismissed")
+        .values_list("source_ref", "status")
+    }
+    return shared_at, visit.last_visited_at if visit else None, kept
+
+
+def crew_plan(viewer_tenant, my_memberships) -> ReadPlan:
+    """The people in my unfinished projects: ``(crew, invited)``, each
+    ``{tenant_id: [{mission_id, title}]}``, projects by title.
+
+    Crew = joined an active project I have also joined, so it always goes both ways.
+    Invited = people *I* invited who haven't answered, unless they are crew already.
+    Someone blocked in either direction appears in neither."""
+    viewer_id = _tenant_id(viewer_tenant)
+    mine = my_memberships.filter(shared_goal__status=SharedGoal.Status.ACTIVE).values("shared_goal_id")
+    rows = (
+        SharedGoalMembership.objects.filter(
+            Q(status="active") | Q(status="invited", invited_by_id=viewer_id), shared_goal_id__in=mine
+        )
+        .exclude(tenant_id=viewer_id)
+        .exclude(tenant_id__in=blocked_counterpart_ids(viewer_id, as_subquery=True))
+        .order_by("shared_goal__title", "shared_goal_id")
+        .values_list("tenant_id", "status", "shared_goal_id", "shared_goal__title")
+    )
+    yield [rows]
+    crew: dict = defaultdict(list)
+    invited: dict = defaultdict(list)
+    for tenant_id, status, goal_id, title in rows:
+        (crew if status == "active" else invited)[tenant_id].append({"mission_id": str(goal_id), "title": title})
+    return dict(crew), {tenant_id: goals for tenant_id, goals in invited.items() if tenant_id not in crew}
 
 
 def spark_counts_plan(viewer_tenant, edges) -> ReadPlan:

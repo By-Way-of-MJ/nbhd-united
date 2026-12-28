@@ -37,6 +37,7 @@ ALLOWED_NEIGHBOR_KEYS = {
     "avatar_hue",
     "photo_url",  # the person's own optional profile photo (neighbors may see it)
     "spark_count",
+    "new_spark_count",  # theirs shared with me since I last opened their list
     "in_my_sky",
     "has_unread_thread",
     "thread_id",

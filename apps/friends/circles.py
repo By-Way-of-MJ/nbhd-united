@@ -92,7 +92,7 @@ def _sync_circle_thread_membership(circle, tenant, user, *, active):
         return
     if active:
         membership, created = FriendThreadMembership.objects.get_or_create(
-            thread=thread, tenant=tenant, defaults={"user": user}
+            thread=thread, tenant=tenant, defaults={"user": user, "agent_absorb_enabled": True}
         )
         if not created and membership.left_at is not None:
             membership.left_at = None

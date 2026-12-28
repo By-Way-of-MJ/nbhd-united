@@ -550,18 +550,20 @@ def neighborhood_home(tenant, since=None) -> dict:
     pending = Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.PENDING)
     (
         (me, profiles, moments),
-        spark_counts,
+        sparks,
         thread_state,
         sky_ids,  # additive in_my_sky flag (Bounded Neighborhood; THE iOS flight contract)
         bonds,  # Web Neighborhood line thickness: a qualitative bucket, never a count.
         (reach, reach_total),  # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
+        (crew, crew_invited),  # The people in my unfinished projects, neighbors or not.
     ) = run_together(
         _home_people_plan(tenant, edges, pending, since=since),
-        access.spark_counts_plan(tenant, edges),
+        access.neighbor_sparks_plan(tenant, edges),
         access.direct_thread_state_plan(tenant),
         access.sky_friendship_ids_plan(tenant),
         access.bond_plan(tenant, edges, memberships=memberships),
         access.reach_plan(tenant, edges),
+        _crew_plan(tenant, edges, memberships),
         as_tenant=tenant,
     )
     if me is None:
@@ -571,11 +573,13 @@ def neighborhood_home(tenant, since=None) -> dict:
     for edge in edges:
         cid = edge.addressee_id if edge.requester_id == tenant.id else edge.requester_id
         state = thread_state.get(cid, {})
+        spark_count, new_spark_count = sparks.get(cid, (0, 0))
         neighbors.append(
             {
                 "friendship_id": str(edge.id),
                 **_profile_public(profiles.get(cid)),
-                "spark_count": spark_counts.get(cid, 0),
+                "spark_count": spark_count,
+                "new_spark_count": new_spark_count,
                 "in_my_sky": edge.id in sky_ids,
                 "bond": bonds.get(cid, access.BOND_LIGHT),
                 "friends_since": (edge.responded_at or edge.created_at).date().isoformat(),
@@ -606,6 +610,8 @@ def neighborhood_home(tenant, since=None) -> dict:
             "needs_consent": me.accepted_terms_version != FRIENDS_TERMS_VERSION,
         },
         "neighbors": neighbors,
+        "crew": crew,
+        "crew_invited": crew_invited,
         "reach_total": reach_total,
         "pending_in": pending_in,
         "pending_out": pending_out,
@@ -655,6 +661,29 @@ def _home_people_plan(tenant, edges, pending, *, since=None) -> ReadPlan:
         since=since,
     )
     return next(iter(mine), None), profiles, moments
+
+
+def _crew_plan(tenant, edges, memberships) -> ReadPlan:
+    """``(crew, invited)`` as the home sends them, by name. ``friendship_id`` is null for
+    someone in a project with me who isn't my neighbor yet; ``handle`` lets me wave."""
+    crew, invited = yield from access.crew_plan(tenant, memberships)
+    profile_rows = NeighborProfile.objects.filter(tenant_id__in=[*crew, *invited])
+    yield [profile_rows, edges]
+    profiles = {profile.tenant_id: profile for profile in profile_rows}
+    edge_ids = {_other_party(tenant, edge): str(edge.id) for edge in edges}
+
+    def people(projects_by_person):
+        rows = [
+            {
+                "friendship_id": edge_ids.get(person_id),
+                **_profile_public(profiles.get(person_id)),
+                "projects": projects,
+            }
+            for person_id, projects in projects_by_person.items()
+        ]
+        return sorted(rows, key=lambda row: ((row["display_name"] or "").casefold(), row["handle"] or ""))
+
+    return people(crew), people(invited)
 
 
 def _other_party(tenant, edge):
@@ -1113,6 +1142,13 @@ def friend_galaxy(viewer_tenant, friendship_id) -> dict:
     edge = access.assert_neighbors(viewer_tenant, friendship_id)  # party + accepted, else 403
     owner_id = access.other_party_id(edge, viewer_tenant)
     snapshots = list(access.shared_star_qs(viewer_tenant, owner_id))
+    shared_at, last_opened, kept = access.neighbor_spark_details(viewer_tenant, edge, snapshots)
+    # A share withdrawn between the two reads has no date left: leave it out.
+    snapshots = sorted(
+        (snap for snap in snapshots if snap.id in shared_at),
+        key=lambda snap: (shared_at[snap.id], str(snap.id)),
+        reverse=True,
+    )
 
     # Synthesize a stable integer cluster_id per distinct non-empty label within
     # the shared subset (SharedLesson carries a scrubbed label, not a numeric id).
@@ -1133,6 +1169,9 @@ def friend_galaxy(viewer_tenant, friendship_id) -> dict:
                 "star_stage": snap.star_stage or "proto",
                 "x": snap.position_x,
                 "y": snap.position_y,
+                "shared_at": _iso_z(shared_at[snap.id]),
+                "is_new": last_opened is None or shared_at[snap.id] > last_opened,
+                "kept": kept.get(snap.id),  # my own copy: "pending" | "approved" | null
             }
         )
 
@@ -1713,7 +1752,12 @@ def patch_thread_membership(tenant, thread_id, *, muted=None, agent_absorb_enabl
     fields = {}
     if muted is not None:
         fields["muted"] = bool(muted)
-    if agent_absorb_enabled is not None:
+    if agent_absorb_enabled is True:
+        # Learning starts now: messages sent while it was off are never handed over.
+        FriendThreadMembership.objects.filter(thread=thread, tenant=tenant, agent_absorb_enabled=False).update(
+            agent_absorb_enabled=True, last_absorbed_seq=access.latest_seq(thread)
+        )
+    elif agent_absorb_enabled is not None:
         fields["agent_absorb_enabled"] = bool(agent_absorb_enabled)
     if fields:
         FriendThreadMembership.objects.filter(thread=thread, tenant=tenant).update(**fields)
