@@ -10,6 +10,7 @@ from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
 
+from apps.steward.collectors.github_alerts import alert_if_github_check_broken
 from apps.steward.models import EvidenceEvent, Expectation
 from apps.steward.notify import send_urgent
 
@@ -276,6 +277,10 @@ def run_steward_sweep() -> dict[str, int]:
             "Steward sweep recorded %d new digest-class miss(es); no Phase 1 message sent",
             digest_misses,
         )
+    try:
+        alert_if_github_check_broken(now=evaluated_at)
+    except Exception as exc:
+        logger.error("Steward GitHub check alert raised error_class=%s", type(exc).__name__)
     _ping_deadman()
     from apps.steward.gate import record_sent
 
