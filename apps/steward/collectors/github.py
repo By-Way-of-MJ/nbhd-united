@@ -42,8 +42,8 @@ from apps.steward.trains import advance_train, ci_evidence_epoch
 logger = logging.getLogger(__name__)
 
 GITHUB_REPOS = [
-    ("performlikemj", "nbhd-united", "nbhd_united"),
-    ("performlikemj", "nbhd-ios", "nbhd_ios"),
+    ("By-Way-of-MJ", "nbhd-united", "nbhd_united"),
+    ("By-Way-of-MJ", "nbhd-ios", "nbhd_ios"),
     ("performlikemj", "sautai", "sautai"),
     ("performlikemj", "the-academy-watch", "academy_watch"),
 ]

@@ -13,6 +13,7 @@ from apps.evals.models import EvalResult, EvalRun
 from apps.evals.suites.slo_snapshot import SUITE as SLO_SUITE
 from apps.evals.suites.slo_snapshot import _metric_series
 from apps.friends.models import ContentReport
+from apps.steward.collectors.github import GITHUB_REPOS
 from apps.steward.collectors.openrouter import NULL_RATE_THRESHOLD_PCT
 from apps.steward.models import (
     AlertState,
@@ -378,6 +379,7 @@ def _openrouter_severe(since: datetime) -> list[dict[str, Any]]:
 
 def _stale_prs(now: datetime) -> list[dict[str, Any]]:
     stale_before = now - timedelta(days=7)
+    owners = {repo: owner for owner, repo, _product in GITHUB_REPOS}
     facts = []
     pull_requests = RepoPullRequest.objects.filter(
         state=RepoPullRequest.State.OPEN,
@@ -385,6 +387,7 @@ def _stale_prs(now: datetime) -> list[dict[str, Any]]:
         last_activity_at__lt=stale_before,
     ).order_by("repo", "last_activity_at", "number")
     for pull_request in pull_requests:
+        owner = owners.get(pull_request.repo, "performlikemj")
         facts.append(
             {
                 "id": f"pr:{pull_request.repo}:{pull_request.number}",
@@ -397,7 +400,7 @@ def _stale_prs(now: datetime) -> list[dict[str, Any]]:
                 "last_activity_at": _iso(pull_request.last_activity_at),
                 "quiet_seconds": _age_seconds(now, pull_request.last_activity_at),
                 "hint": "review, rebase, or close",
-                "link": f"https://github.com/performlikemj/{pull_request.repo}/pull/{pull_request.number}",
+                "link": f"https://github.com/{owner}/{pull_request.repo}/pull/{pull_request.number}",
                 "already_alerted": False,
             }
         )

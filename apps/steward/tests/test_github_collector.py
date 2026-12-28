@@ -8,6 +8,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.steward.collectors import github
+from apps.steward.facts import _stale_prs
 from apps.steward.models import (
     CollectorStatus,
     EvidenceEvent,
@@ -133,6 +134,51 @@ class GitHubCollectorTests(TestCase):
         self.assertEqual(status.last_error_class, "not_configured")
         self.assertIsNone(status.last_success_at)
         self.assertEqual(status.consecutive_failures, 1)
+
+    @override_settings(STEWARD_GITHUB_TOKEN="github_pat_FAKE_TEST_ONLY")
+    def test_requests_each_repo_at_its_current_owner(self):
+        # httpx does not follow GitHub's redirect for a transferred repo, so a stale owner fails the collection.
+        context, client = self._client(open_prs=[])
+        with patch("apps.steward.collectors.github.httpx.Client", return_value=context):
+            github.collect_github()
+
+        requested = {"/".join(call.args[0].split("/")[2:4]) for call in client.get.call_args_list}
+        self.assertEqual(
+            requested,
+            {
+                "By-Way-of-MJ/nbhd-united",
+                "By-Way-of-MJ/nbhd-ios",
+                "performlikemj/sautai",
+                "performlikemj/the-academy-watch",
+            },
+        )
+
+    def test_stale_pr_links_use_the_repo_owner(self):
+        old = datetime(2026, 7, 1, tzinfo=UTC)
+        for repo in ("nbhd-united", "sautai"):
+            RepoPullRequest.objects.create(
+                repo=repo,
+                number=5,
+                title="Quiet",
+                author="mj",
+                draft=False,
+                state=RepoPullRequest.State.OPEN,
+                opened_at=old,
+                last_activity_at=old,
+                is_dependabot=False,
+                head_ref="quiet",
+                synced_at=old,
+            )
+
+        links = [fact["link"] for fact in _stale_prs(datetime(2026, 7, 30, tzinfo=UTC))]
+
+        self.assertEqual(
+            links,
+            [
+                "https://github.com/By-Way-of-MJ/nbhd-united/pull/5",
+                "https://github.com/performlikemj/sautai/pull/5",
+            ],
+        )
 
     @override_settings(STEWARD_GITHUB_TOKEN="github_pat_FAKE_TEST_ONLY")
     @patch("apps.steward.collectors.github.GITHUB_REPOS", TEST_REPOS)
