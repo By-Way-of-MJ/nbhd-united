@@ -3,6 +3,7 @@
 (done note + the optional second look)."""
 
 from datetime import date, datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.test import TestCase, override_settings
@@ -62,7 +63,7 @@ class _Base(TestCase):
         return f"/api/v1/friends/missions/{self.goal.id}/{tail}"
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class SteppingBackTests(_Base):
     prefix = "sb"
 
@@ -165,7 +166,7 @@ class SteppingBackTests(_Base):
             projects.step_back(self.b, self.b.user, self.goal.id, {})
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class LeavingTests(_Base):
     prefix = "lv"
 
@@ -200,7 +201,7 @@ class LeavingTests(_Base):
 
     def test_leaving_a_mission_outside_the_rollout_pushes_nobody(self):
         with (
-            override_settings(PROJECTS_V2_TENANT_IDS=""),
+            patch("apps.friends.project_flags.projects_v2_enabled", return_value=False),
             _PushCapture(self) as cap,
             self.captureOnCommitCallbacks(execute=True),
         ):
@@ -233,7 +234,7 @@ class LeavingTests(_Base):
         self.assertEqual(self.member(self.b).role, "owner")
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class NotMeMaybeThemTests(_Base):
     prefix = "nm"
 
@@ -280,7 +281,7 @@ class NotMeMaybeThemTests(_Base):
         )
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ShowingTheWorkTests(_Base):
     prefix = "sw"
 
@@ -471,7 +472,7 @@ class ShowingTheWorkTests(_Base):
         step = self.step()
         self.give(step, self.a)
         projects.set_second_look(self.a, self.goal.id, step.id, True)
-        with override_settings(PROJECTS_V2_TENANT_IDS=str(self.a.id)):
+        with patch("apps.friends.project_flags.projects_v2_enabled", side_effect=lambda t: t.id == self.a.id):
             projects.complete(self.a, self.a.user, self.goal.id, step.id)
         self.assertEqual(self.fresh(step).status, "done")
 
@@ -501,7 +502,7 @@ class ShowingTheWorkTests(_Base):
             projects.question(self.c, self.c.user, self.goal.id, step.id, {})
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class MutingTests(_Base):
     prefix = "mu"
 
@@ -529,7 +530,7 @@ class MutingTests(_Base):
         self.assertEqual(len(cap.to(self.a)), 1)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class QuietStepTests(_Base):
     prefix = "qs"
 

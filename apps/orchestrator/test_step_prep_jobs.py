@@ -20,7 +20,7 @@ from apps.orchestrator.services import refresh_system_cron_rows_from_seed
 from apps.orchestrator.tool_policy import STEP_PREP_TOOLS, generate_tool_config
 
 
-@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True, STEP_PREP_TENANT_IDS="")
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class StepPrepJobTests(TestCase):
     def setUp(self):
         self.tenant = _tenant("prep_jobs")
@@ -31,7 +31,6 @@ class StepPrepJobTests(TestCase):
     @skipUnless(
         os.environ.get("OPENCLAW_CONTRACT_ROOT"), "Set OPENCLAW_CONTRACT_ROOT to the unpacked 2026.9.4 npm package"
     )
-    @override_settings(STEP_PREP_TENANT_IDS="*")
     def test_real_runtime_matcher_enforces_seeded_builtin_caps(self):
         script = Path(__file__).with_name("runtime-policy-check.mjs")
         result = subprocess.run(
@@ -44,15 +43,11 @@ class StepPrepJobTests(TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         print(result.stdout, end="")
 
-    def test_flagged_only_and_independent_of_scheduled_message_opt_in(self):
-        self.assertEqual(self.jobs(), {})
-        with override_settings(STEP_PREP_TENANT_IDS=str(self.tenant.id)):
-            self.tenant.scheduled_messages_opt_in = True
+    def test_every_account_gets_both_jobs_independent_of_scheduled_message_opt_in(self):
+        for opt_in in (False, True):
+            self.tenant.scheduled_messages_opt_in = opt_in
             self.assertEqual(set(self.jobs()), {"Step Prep", "Step Prep Update"})
-        with override_settings(STEP_PREP_TENANT_IDS="00000000-0000-0000-0000-000000000000"):
-            self.assertEqual(self.jobs(), {})
 
-    @override_settings(STEP_PREP_TENANT_IDS="*")
     def test_exact_tool_walls_silent_delivery_and_worker_model(self):
         jobs = self.jobs()
         for name, job in jobs.items():
@@ -83,28 +78,23 @@ class StepPrepJobTests(TestCase):
         self.assertIn("group:plugins", policy["allow"])
         self.assertTrue({tool for tools in STEP_PREP_TOOLS.values() for tool in tools}.isdisjoint(policy["deny"]))
 
-    def test_existing_tenant_converges_flag_on_refresh_and_flag_off_reaps(self):
-        refresh_system_cron_rows_from_seed(self.tenant)
+    def test_existing_tenant_converges_on_refresh(self):
         rows = CronJob.objects.filter(tenant=self.tenant, name__startswith="Step Prep")
         self.assertEqual(rows.count(), 0)
-        with override_settings(STEP_PREP_TENANT_IDS=str(self.tenant.id)):
-            refresh_system_cron_rows_from_seed(self.tenant)
-            self.assertEqual(rows.count(), 2)
-            before = list(rows.order_by("id").values_list("id", "data"))
-            refresh_system_cron_rows_from_seed(self.tenant)
-            self.assertEqual(list(rows.order_by("id").values_list("id", "data")), before)
-            # The platform must recognize our prompt as managed on later
-            # applies, rather than preserving an obsolete script as custom.
-            row = rows.get(name="Step Prep")
-            row.data["payload"]["message"] = "Background maintenance run. Obsolete prep script."
-            row.save(update_fields=["data"])
-            refresh_system_cron_rows_from_seed(self.tenant)
-            row.refresh_from_db()
-            self.assertEqual(row.data["payload"]["message"], self.jobs()["Step Prep"]["payload"]["message"])
         refresh_system_cron_rows_from_seed(self.tenant)
-        self.assertEqual(rows.count(), 0)
+        self.assertEqual(rows.count(), 2)
+        before = list(rows.order_by("id").values_list("id", "data"))
+        refresh_system_cron_rows_from_seed(self.tenant)
+        self.assertEqual(list(rows.order_by("id").values_list("id", "data")), before)
+        # The platform must recognize our prompt as managed on later
+        # applies, rather than preserving an obsolete script as custom.
+        row = rows.get(name="Step Prep")
+        row.data["payload"]["message"] = "Background maintenance run. Obsolete prep script."
+        row.save(update_fields=["data"])
+        refresh_system_cron_rows_from_seed(self.tenant)
+        row.refresh_from_db()
+        self.assertEqual(row.data["payload"]["message"], self.jobs()["Step Prep"]["payload"]["message"])
 
-    @override_settings(STEP_PREP_TENANT_IDS="*")
     def test_builtin_and_typed_tools_allow_survive_real_row_render_and_signing(self):
         refresh_system_cron_rows_from_seed(self.tenant)
         control = create_typed_cron(

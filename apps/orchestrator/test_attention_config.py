@@ -122,7 +122,7 @@ class AttentionConfigTests(SimpleTestCase):
         # Captured before Job C from 8afa16112fe98b9ffdfd7018a9e4d6ef6872e34d.
         # Clock fixed to 2026-11-01 08:00 UTC; every prompt byte is pinned.
         # Re-captured 2026-11-02 when seed prompts stopped pointing at the
-        # retired FINAL STEP.
+        # retired FINAL STEP. Step Prep added when it stopped being per-account.
         expected = {
             "Morning Briefing": "1932c7364ee5248d6351f2f0a207c7caeb8b7a2e9e3a2796a26b3bbafcc5a4ee",
             "Evening Check-in": "398ef4a1cd1597eed2c1b01f3527c7fa160dc56f7167f96c97d22f8ac834628c",
@@ -131,6 +131,8 @@ class AttentionConfigTests(SimpleTestCase):
             "Week Ahead Review": "b06a913fbe4f20ee8da453af33606ae0c8882b91e06b34375cfc7410a7303991",
             "Project Check-in": "a17cd24854cc958402cc41223bf92800c3c04598379f115e204bcd915c1a1399",
             "Background Tasks": "e5212badd1d433bd1c981ee06874ceb7ac2fd4264ddb1c0729c4aeadc4c23bc7",
+            "Step Prep": "85b18bdf772fb4ff38499545312f788c1389f347fe8f95c86e5b9245d38c1abb",
+            "Step Prep Update": "8fae87211a424a69347d5356ff78f1f9d889ce5cfc4b0dc1211f17ecbaab45c1",
             "Heartbeat Check-in": "f6ed9943a5492b33dd48b5c1826a1da594050b4864a642d96f3a7b60057e0b19",
         }
         jobs = build_cron_seed_jobs(self.tenant)

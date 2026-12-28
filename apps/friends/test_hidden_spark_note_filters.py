@@ -155,7 +155,7 @@ class LedgerReportedSourcesTest(TestCase):
         self.assertIn(str(self.b_item.id), ids)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class FailClosedViewerTest(TestCase):
     def test_viewer_parameters_have_no_default(self):
         viewer_params = {
@@ -177,7 +177,7 @@ class FailClosedViewerTest(TestCase):
             access.notes_for_display(goal, step=step)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ReportedNoteReadersTest(TestCase):
     def setUp(self):
         self.a = _tenant("hf2_note_a")

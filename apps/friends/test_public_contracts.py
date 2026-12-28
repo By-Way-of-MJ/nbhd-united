@@ -121,7 +121,7 @@ ASSIGNMENT = {
 }
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class PublicContractTests(TestCase):
     @classmethod
     def setUpTestData(cls):

@@ -13,7 +13,7 @@ from apps.tenants.models import Tenant
 from apps.tenants.services import create_tenant
 
 
-@override_settings(ATTENTION_HOLD_TENANT_IDS="*", PROJECTS_V2_TENANT_IDS="*")
+@override_settings(ATTENTION_HOLD_TENANT_IDS="*")
 class EnvelopeTripsTest(TestCase):
     def setUp(self):
         tenant = create_tenant(display_name="Trips", telegram_chat_id=920100)

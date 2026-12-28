@@ -6501,10 +6501,6 @@ class RuntimeStepPrepNextView(RLSRequestTransactionMixin, KnownValueResponseGuar
         tenant, failure = _load_tenant_or_404(tenant_id)
         if failure is not None or tenant is None:
             return failure
-        from apps.router.chat_gates import _tenant_allowed
-
-        if not _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS"):
-            return Response(status=status.HTTP_404_NOT_FOUND)
         from apps.friends import project_prep
 
         return Response(project_prep.runtime_next(tenant, request.data, update=self.update))
@@ -6525,10 +6521,6 @@ class RuntimeStepPrepSaveView(APIView):
         tenant, failure = _load_tenant_or_404(tenant_id)
         if failure is not None or tenant is None:
             return failure
-        from apps.router.chat_gates import _tenant_allowed
-
-        if not _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS"):
-            return Response(status=status.HTTP_404_NOT_FOUND)
         blocked = assert_write_allowed_for_document_turn(tenant)
         if blocked is not None:
             return blocked
@@ -6549,10 +6541,6 @@ class RuntimeStepPrepReportView(RLSRequestTransactionMixin, APIView):
         tenant, failure = _load_tenant_or_404(tenant_id)
         if failure is not None or tenant is None:
             return failure
-        from apps.router.chat_gates import _tenant_allowed
-
-        if not _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS"):
-            return Response(status=status.HTTP_404_NOT_FOUND)
         from apps.friends import project_prep
 
         record_runtime_write_activity(tenant)

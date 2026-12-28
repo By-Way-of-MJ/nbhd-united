@@ -572,8 +572,6 @@ def snapshot(models):
 
 
 @override_settings(
-    PROJECTS_V2_TENANT_IDS="*",
-    STEP_PREP_TENANT_IDS="*",
     NBHD_DISABLE_BACKGROUND_THREADS=True,
     CHAT_SURFACES_TENANT_IDS="*",
     CHAT_SHAPE_TENANT_IDS="*",

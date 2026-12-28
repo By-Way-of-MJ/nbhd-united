@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from django.apps import apps
 from django.db import connection
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -21,7 +21,6 @@ from .models import SharedGoalMembership, SharedGoalStep, SharedGoalStepAssignme
 from .test_pr6 import _edge, _profile, _tenant
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*")
 class ProjectAPITests(TestCase):
     def setUp(self):
         self.a, self.b, self.c = [_tenant("proj_" + n) for n in "abc"]
@@ -717,17 +716,18 @@ class ProjectAPITests(TestCase):
         for method, url in self.write_routes():
             self.assertIn(getattr(client, method)(url, {}, format="json").status_code, [401, 403])
 
-    def test_flag_off_404_on_all_new_routes_and_payload(self):
-        with override_settings(PROJECTS_V2_TENANT_IDS=""):
-            self.assertFalse(TenantSerializer(self.a).data["projects_v2_enabled"])
-            self.assertEqual(self.client.get(self.base + "plan/").status_code, 404)
-            for method, url in self.write_routes():
-                self.assertEqual(getattr(self.client, method)(url, {}, format="json").status_code, 404)
-            self.assertEqual(self.client.get(self.base).status_code, 200)
-        with override_settings(PROJECTS_V2_TENANT_IDS=f"{self.b.id}, {self.a.id}"):
-            self.assertTrue(TenantSerializer(self.a).data["projects_v2_enabled"])
-        with override_settings(PROJECTS_V2_TENANT_IDS=str(self.c.id)):
-            self.assertFalse(TenantSerializer(self.a).data["projects_v2_enabled"])
+    def test_every_account_has_projects_without_any_setting(self):
+        for tenant in (self.a, self.b, self.c):
+            self.assertIs(TenantSerializer(tenant).data["projects_v2_enabled"], True)
+        self.assertEqual(self.client.get(self.base + "plan/").status_code, 200)
+
+    def test_the_moderation_switch_still_closes_every_project_route(self):
+        self.a.neighborhood_enabled = False
+        self.a.save(update_fields=["neighborhood_enabled"])
+        client = self.jwt(self.a)
+        self.assertEqual(client.get(self.base + "plan/").status_code, 403)
+        for method, url in self.write_routes():
+            self.assertEqual(getattr(client, method)(url, {}, format="json").status_code, 403)
 
     def test_stranger_cannot_read_or_mutate_any_route(self):
         client = self.jwt(self.c)

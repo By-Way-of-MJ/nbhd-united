@@ -44,7 +44,7 @@ class _PushCapture:
         return [c for c in self.calls if c["user"].id == tenant.user.id]
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectPushTests(TestCase):
     def setUp(self):
         self.a, self.b, self.c = [_tenant("p1b_" + n) for n in "abc"]
@@ -125,9 +125,8 @@ class ProjectPushTests(TestCase):
         self.assertEqual([c["user"].id for c in reached], [self.a.user.id])
         self.assertIn("Beds built", reached[0]["body"])
 
-    @override_settings(PROJECTS_V2_TENANT_IDS="")
     def test_cannot_ask_someone_whose_app_cannot_answer(self):
-        with override_settings(PROJECTS_V2_TENANT_IDS=f"{self.a.id}"):
+        with patch("apps.friends.project_flags.projects_v2_enabled", side_effect=lambda t: t.id == self.a.id):
             step = self.step()
             res = self._client(self.a).post(
                 f"/api/v1/friends/missions/{self.goal.id}/steps/{step.id}/ask/",
@@ -143,7 +142,7 @@ class ProjectPushTests(TestCase):
         return client
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class DueNudgeTests(TestCase):
     def setUp(self):
         self.a, self.b = _tenant("due_a"), _tenant("due_b")
@@ -192,7 +191,7 @@ class DueNudgeTests(TestCase):
         self.assertEqual(len(cap.to(self.b)), 2)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class MomentsGoalLinkAndPrivacyTests(TestCase):
     def setUp(self):
         self.a, self.b = _tenant("gl_a"), _tenant("gl_b")

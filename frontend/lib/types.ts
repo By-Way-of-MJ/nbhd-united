@@ -83,7 +83,7 @@ export interface Tenant {
   byo_models_enabled: boolean;
   neighborhood_enabled: boolean;
   friends_enabled: boolean;
-  /** Projects v2 (plan · timeline · people) — per-tenant gate PROJECTS_V2_TENANT_IDS. Missing = off. */
+  /** Projects v2 (plan · timeline · people) — on for every account. Missing = off. */
   projects_v2_enabled?: boolean;
 }
 

@@ -13,7 +13,7 @@ from datetime import timedelta
 from unittest import mock
 from unittest.mock import patch
 
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
 from rest_framework.test import APIClient
@@ -321,6 +321,7 @@ class DigestTest(TestCase):
         self.mission = services.create_mission(self.a, self.a.user, str(self.edge.id), title="July Steps")
         services.join_mission(self.b, self.b.user, str(self.mission.id))
 
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
     def test_idempotent_per_member_window(self):
         with mock.patch("apps.friends.digest._deliver_digest") as deliver:
             first = digest.run_weekly_mission_digest()
@@ -329,6 +330,7 @@ class DigestTest(TestCase):
         self.assertEqual(second["sent"], 0)  # CAS prevents a double-nudge
         self.assertEqual(deliver.call_count, 2)
 
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
     def test_left_member_gets_no_digest(self):
         services.leave_mission(self.b, str(self.mission.id))
         with mock.patch("apps.friends.digest._deliver_digest") as deliver:
@@ -358,7 +360,7 @@ class DigestTest(TestCase):
         sent = []
         with (
             mock.patch("apps.friends.digest._deliver_text", side_effect=lambda t, text: sent.append((t.id, text))),
-            override_settings(PROJECTS_V2_TENANT_IDS=str(self.b.id)),
+            mock.patch("apps.friends.digest.projects_v2_enabled", side_effect=lambda t: t.id == self.b.id),
         ):
             result = digest.run_weekly_mission_digest()
         self.assertEqual((result["sent"], result["skipped_projects_v2"]), (1, 1))
@@ -443,6 +445,7 @@ class DigestTest(TestCase):
 
 
 class EnvelopeMissionsTest(TestCase):
+    @patch("apps.friends.envelope._projects_enabled", new=lambda tenant: False)
     def test_renders_active_missions_and_hides_after_leave(self):
         a = _tenant("em_a")
         b = _tenant("em_b")

@@ -26,7 +26,7 @@ def _step_ref(step):
 # apps/friends/test_mission_lifecycle_be2.py (tenants/profiles/edge from test_pr6,
 # create_mission + join_mission, and projects.add_owned_step as at lines 293/321)
 # and the ask/accept helpers in ProjectAPITests in apps/friends/test_projects_v2.py.
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class StepAdoptsExistingTodoTests(TestCase):
     def setUp(self):
         cache.clear()

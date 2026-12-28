@@ -1,11 +1,11 @@
 # Private step preparation
 
-For tenants in `STEP_PREP_TENANT_IDS`, Start and an answered prep choice request
+Start and an answered prep choice each request
 one bounded research run after the write commits. The request finishes without
 waiting for a container wake or a share write. Existing working preparations,
 Stop, and shared notes do not request a run. Notes remain on the daily update job.
 
-The scheduler locks the tenant only while checking the flag, budget, pending
+The scheduler locks the tenant only while checking the budget, pending
 one-shot and rolling limit, and creating its claim. It permits one pending
 `Step Prep Now ` job and at most six claims per tenant in 24 hours, including
 failed wakes. Disabled and spent claims survive gateway cache refreshes so the

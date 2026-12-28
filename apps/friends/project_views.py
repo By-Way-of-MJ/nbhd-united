@@ -7,7 +7,6 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.router.chat_gates import _tenant_allowed
 from apps.tenants.authentication import JWTAuthenticationWithRLS
 
 from . import access, project_notes, project_prep
@@ -334,12 +333,6 @@ class StepNotePhotoView(ProjectView):
 
 
 class StepPrepView(ProjectView):
-    def get_tenant(self, request):
-        tenant = getattr(request.user, "tenant", None)
-        if not _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS"):
-            raise NotFound("No such endpoint.")
-        return super().get_tenant(request)
-
     def post(self, request, mission_id, step_id):
         prep = project_prep.start(self.get_tenant(request), request.user, mission_id, step_id)
         return Response(project_prep.payload(prep))

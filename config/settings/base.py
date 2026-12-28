@@ -1180,6 +1180,4 @@ if SENTRY_DSN and not _SENTRY_RUNNING_TESTS:
 # See ``config/test_runner.py`` for the full rationale.
 TEST_RUNNER = "config.test_runner.QuietCronSignalRunner"
 
-PROJECTS_V2_TENANT_IDS = env("PROJECTS_V2_TENANT_IDS", default="")
-STEP_PREP_TENANT_IDS = env("STEP_PREP_TENANT_IDS", default="")
 PROJECT_QUIET_PUSH_TENANT_IDS = env("PROJECT_QUIET_PUSH_TENANT_IDS", default="")

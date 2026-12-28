@@ -2338,12 +2338,11 @@ def build_cron_seed_jobs(tenant: Tenant) -> list[dict]:
 
     # Homework follows the Project Check-in window, with a separate slot per
     # tool wall. No shared preamble: it asks for unrelated journal/mission reads.
-    if _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS"):
-        checkin_hour = (tenant.heartbeat_start_hour + tenant.heartbeat_window_hours // 2) % 24
-        for offset, update in ((1, False), (2, True)):
-            job = step_prep_job(update=update)
-            job["schedule"] = {"kind": "cron", "expr": f"0 {(checkin_hour + offset) % 24} * * *", "tz": user_tz}
-            jobs.append(job)
+    checkin_hour = (tenant.heartbeat_start_hour + tenant.heartbeat_window_hours // 2) % 24
+    for offset, update in ((1, False), (2, True)):
+        job = step_prep_job(update=update)
+        job["schedule"] = {"kind": "cron", "expr": f"0 {(checkin_hour + offset) % 24} * * *", "tz": user_tz}
+        jobs.append(job)
 
     # Opt-in tenants choose their own scheduled messages, so none of the
     # generic user-facing ones are seeded (and the reaper never re-creates

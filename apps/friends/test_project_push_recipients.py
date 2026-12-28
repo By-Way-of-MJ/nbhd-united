@@ -18,7 +18,7 @@ from .test_pr6 import _completed, _edge, _profile, _tenant
 NOW = datetime(2026, 12, 17, 9, tzinfo=UTC)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", PROJECT_QUIET_PUSH_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(PROJECT_QUIET_PUSH_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectPushRecipientsTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -192,7 +192,11 @@ class ProjectPushRecipientsTests(TestCase):
         steps = [self.new_step("holder") for _ in range(5)]
 
         def surfaces():
-            with override_settings(PROJECTS_V2_TENANT_IDS="", PROJECT_QUIET_PUSH_TENANT_IDS=""):
+            with (
+                override_settings(PROJECT_QUIET_PUSH_TENANT_IDS=""),
+                patch("apps.friends.digest.projects_v2_enabled", return_value=False),
+                patch("apps.friends.project_flags.projects_v2_enabled", return_value=False),
+            ):
                 section = digest._digest_section(viewer, self.goal, NOW)
                 # It reads the clock itself; without this the 7-day window slides past NOW.
                 with patch("django.utils.timezone.now", return_value=NOW):
@@ -238,7 +242,10 @@ class ProjectPushRecipientsTests(TestCase):
         self.assertIn("1 note(s)", after["projects"][0]["member_notes"])
         self.assertIn("crew 2%", after["crew"])
         self.assertEqual(after["panel"]["steps_open"], 1)
-        with override_settings(PROJECTS_V2_TENANT_IDS="", PROJECT_QUIET_PUSH_TENANT_IDS=""):
+        with (
+            override_settings(PROJECT_QUIET_PUSH_TENANT_IDS=""),
+            patch("apps.friends.digest.projects_v2_enabled", return_value=False),
+        ):
             digest.run_weekly_mission_digest(now=NOW)
         self.assertEqual(
             ProactiveOutbound.objects.get(tenant=viewer, job_name="_mission:digest").message_text, before["digest"]
@@ -390,8 +397,9 @@ class MixedMissionDigestTests(TestCase):
         self.assertEqual(status["overall_pct"], round(100 / 21))
 
     def test_mixed_digest_omits_protected_activity_streaks_and_quiet_week_suggestions(self):
-        with override_settings(
-            PROJECTS_V2_TENANT_IDS=str(self.v2.pk), PROJECT_QUIET_PUSH_TENANT_IDS=str(self.quiet.pk)
+        with (
+            override_settings(PROJECT_QUIET_PUSH_TENANT_IDS=str(self.quiet.pk)),
+            patch("apps.friends.digest.projects_v2_enabled", side_effect=lambda t: t.pk == self.v2.pk),
         ):
             digest.run_weekly_mission_digest(now=NOW)
         rows = ProactiveOutbound.objects.filter(channel="app", job_name="_mission:digest")
@@ -405,7 +413,8 @@ class MixedMissionDigestTests(TestCase):
         self.assertNotIn("@digest_quiet", text)
         self.assertIn("You: showed up 0/7 days", rows.get(tenant=self.quiet).message_text)
 
-    @override_settings(PROJECTS_V2_TENANT_IDS="", PROJECT_QUIET_PUSH_TENANT_IDS="")
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
+    @override_settings(PROJECT_QUIET_PUSH_TENANT_IDS="")
     def test_unflagged_weekly_counts_and_streaks_keep_the_original_window(self):
         self.goal.target = {"cadence": "weekly"}
         self.goal.save(update_fields=["target"])
@@ -415,7 +424,8 @@ class MixedMissionDigestTests(TestCase):
         self.assertIn("@digest_legacy: showed up 2/28 days, 1-day streak", text)
         self.assertIn("@digest_quiet had a quieter week", text)
 
-    @override_settings(PROJECTS_V2_TENANT_IDS="", PROJECT_QUIET_PUSH_TENANT_IDS="*")
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
+    @override_settings(PROJECT_QUIET_PUSH_TENANT_IDS="*")
     def test_wildcard_keeps_only_own_count_even_with_missing_profile(self):
         anonymous = _tenant("missing_profile")
         SharedGoalMembership.objects.create(shared_goal=self.goal, tenant=anonymous, user=anonymous.user)

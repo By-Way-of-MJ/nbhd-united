@@ -56,7 +56,7 @@ class _NotesFixture:
         return self.base + f"notes/{note['id']}/"
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True, OPENAI_API_KEY="test-key")
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True, OPENAI_API_KEY="test-key")
 class StepNotesTests(_NotesFixture, TestCase):
     def test_create_list_author_identity_activity_and_oldest_first(self):
         first = self.post().json()
@@ -386,7 +386,7 @@ class StepNotesTests(_NotesFixture, TestCase):
             self.assertEqual(cur.fetchall(), [(["app_user"],)] * 8)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class NoteTransactionTests(_NotesFixture, TransactionTestCase):
     def test_moderation_outside_transaction_and_departure_rechecked(self):
         def moderate(_):
