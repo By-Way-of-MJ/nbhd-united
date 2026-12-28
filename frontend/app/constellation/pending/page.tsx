@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useState } from "react";
 
 import { Lesson } from "@/lib/types";
-import { useApproveLessonMutation, useDismissLessonMutation, usePendingLessonsQuery } from "@/lib/queries";
+import { useApproveLessonMutation, useDismissLessonMutation, usePendingLessonsQuery, useTenantQuery } from "@/lib/queries";
 
 function formatDate(dateString: string): string {
   const date = new Date(dateString);
@@ -12,7 +13,18 @@ function formatDate(dateString: string): string {
   return date.toLocaleString();
 }
 
-export default function PendingLessonQueuePage() {
+/** Open Sky approves lessons at the top of /constellation; old links land there. */
+export default function PendingLessonsPage() {
+  const router = useRouter();
+  const { data: tenant } = useTenantQuery();
+  const redesigned = !!tenant?.web_redesign;
+  useEffect(() => {
+    if (redesigned) router.replace("/constellation");
+  }, [redesigned, router]);
+  return !tenant || redesigned ? null : <PendingLessonQueue />;
+}
+
+function PendingLessonQueue() {
   const { data: items = [], isLoading, error: queryError } = usePendingLessonsQuery();
   const approveMutation = useApproveLessonMutation();
   const dismissMutation = useDismissLessonMutation();

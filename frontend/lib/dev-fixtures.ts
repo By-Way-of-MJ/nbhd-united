@@ -12,6 +12,7 @@
  * `?fixture=task-failure` rejects the first complete/reopen to check rollback.
  * `?fixture=logged-out` renders public pages without fixture authentication.
  * `?fixture=big` gives /constellation a real-account-sized sky (263 lessons, 53 clusters).
+ * `?fixture=lesson-failure` rejects every lesson approve, dismiss, edit and delete.
  * `?fixture=journal-long` adds afternoon/evening entries for phone scroll checks.
  * `?fixture=v1` is a tenant without Projects v2 (the older project panel).
  * Telegram fixtures: `?fixture=tg-off`, `tg-on`, `tg-absent`, `tg-off-linked`,
@@ -30,7 +31,7 @@ import { clusterFixture, clusterInviteCode, clusterLeft, clusterRemoved, cluster
 import { hasProjectFixture, projectFixture, projectFixtureTitle } from "./dev-fixtures-projects";
 import { splitJournalBlocks } from "./journal-blocks";
 import { localMonday } from "./horizons-tasks";
-import type { JournalTask } from "./types";
+import type { JournalTask, Lesson } from "./types";
 
 type Json = unknown;
 
@@ -488,10 +489,31 @@ const SKY_MEANING: Record<string, string[]> = {
   family: ["partner", "kids", "family", "bedtime", "dinner"],
   focus: ["deep work", "focus", "first hour", "one task"],
 };
-const skyPending = [
-  { id: 2950, text: "Morning pages go easier with the window open.", context: "", tags: [], cluster_id: null, cluster_label: "", source_type: "journal", source_ref: "", status: "pending", suggested_at: isoAt(-1, 21), approved_at: null, created_at: isoAt(-1, 21) },
-  { id: 2951, text: "Ask the question you think is obvious.", context: "", tags: [], cluster_id: null, cluster_label: "", source_type: "conversation", source_ref: "", status: "pending", suggested_at: isoAt(-2, 18), approved_at: null, created_at: isoAt(-2, 18) },
-  { id: 2952, text: "Leave the bike by the door and you'll ride it.", context: "", tags: [], cluster_id: null, cluster_label: "", source_type: "journal", source_ref: "", status: "pending", suggested_at: isoAt(-2, 9), approved_at: null, created_at: isoAt(-2, 9) },
+// The Constellation list (approved, by theme) and what waits for approval.
+// Writes are in-memory, like the rest of this file.
+const LESSON_ROWS: [string, number, string][] = [
+  ["Cooking for friends", 4, "Pick one dish you know and one you don't."],
+  ["Cooking for friends", 17, "Ask about allergies when you send the invitation."],
+  ["Cooking for friends", 38, "Six people is the most your table takes comfortably."],
+  ["Swimming", 7, "Morning swims happen. Evening swims get cancelled."],
+  ["Swimming", 25, "Pack the bag the night before."],
+  ["Getting things done", 10, "Errands go faster when they're all on one street."],
+  ["Getting things done", 30, "Two tasks before lunch is a good day."],
+  ["", 5, "The river path floods after heavy rain."],
+  ["", 12, "You write more when the phone is in another room."],
+  ["", 19, "Sol prefers a call to a long message."],
+  ["", 23, "The bike shop is quietest on Wednesdays."],
+  ["", 32, "Buy train tickets three weeks ahead."],
+  ["", 43, "Repot the fern in spring, not winter."],
+  ["", 50, "A short walk clears your head better than coffee."],
+];
+const LESSON_THEMES = [...new Set(LESSON_ROWS.map(([theme]) => theme))];
+let approvedLessons: Lesson[] = LESSON_ROWS.map(([theme, age, text], i) => ({
+  id: 3000 + i, text, context: "", tags: [], cluster_id: theme ? LESSON_THEMES.indexOf(theme) + 1 : null, cluster_label: theme, source_type: "journal", source_ref: "", status: "approved", suggested_at: isoAt(-age, 9), approved_at: isoAt(-age, 9), created_at: isoAt(-age, 9),
+}));
+let pendingLessons: Lesson[] = [
+  { id: 2950, text: "Soak the beans the night before. They cook in half the time.", context: "From the dinner you planned with the swim club.", tags: [], cluster_id: null, cluster_label: "", source_type: "journal", source_ref: "", status: "pending", suggested_at: isoAt(-1, 21), approved_at: null, created_at: isoAt(-1, 21) },
+  { id: 2951, text: "Call the library first. They hold books for a week.", context: "From your errands on Tuesday.", tags: [], cluster_id: null, cluster_label: "", source_type: "conversation", source_ref: "", status: "pending", suggested_at: isoAt(-6, 18), approved_at: null, created_at: isoAt(-6, 18) },
 ];
 
 // `?fixture=big`: the shape of a real, active account — 263 lessons in 53
@@ -1016,9 +1038,26 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
   if (p === "/api/v1/friends/mission-actions/") {
     return json(isEmpty ? [] : [{ id: "ga-1", mission_id: "m-3", mission_title: "Morning walks", suggested: { title: "Look up the river loop distance", description: "", due_date: null }, created_at: isoAt(-1, 12) }]);
   }
-  if (p === "/api/v1/lessons/" && url.searchParams.get("status") === "approved") return json([]);
+  if (p === "/api/v1/lessons/" && url.searchParams.get("status") === "approved") return json(isEmpty ? [] : approvedLessons);
   if (p === "/api/v1/friends/profile/") return json({ handle: "yuki", display_name: "Yuki", bio: "", avatar_hue: 260, discoverable: true });
-  if (p === "/api/v1/lessons/pending/") return json(isEmpty ? [] : skyPending);
+  if (p === "/api/v1/lessons/pending/") return json(isEmpty ? [] : pendingLessons);
+  const lessonWrite = /^\/api\/v1\/lessons\/(\d+)\/(?:(approve|dismiss)\/)?$/.exec(p);
+  if (lessonWrite) {
+    const id = Number(lessonWrite[1]);
+    if (fixtureMode() === "lesson-failure") throw new Error("Fixture: lesson write failed.");
+    if (method === "DELETE") {
+      approvedLessons = approvedLessons.filter((l) => l.id !== id);
+      return json(null);
+    }
+    if (lessonWrite[2]) {
+      const found = pendingLessons.find((l) => l.id === id);
+      pendingLessons = pendingLessons.filter((l) => l.id !== id);
+      if (found && lessonWrite[2] === "approve") approvedLessons = [{ ...found, status: "approved", approved_at: new Date().toISOString() }, ...approvedLessons];
+      return json(found ?? null);
+    }
+    approvedLessons = approvedLessons.map((l) => (l.id === id ? { ...l, text: String(bodyOf(init).text ?? l.text) } : l));
+    return json(approvedLessons.find((l) => l.id === id) ?? null);
+  }
   if (p === "/api/v1/core/sessions/") {
     return json(isEmpty ? [] : [{
       id: "med-1", date: isoDay(0), status: "ready", completed_at: null,

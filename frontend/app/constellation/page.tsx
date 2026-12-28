@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { OpenSkyConstellation } from "@/components/open-sky/night-sky";
+import { LessonsList } from "@/components/open-sky/lessons-list";
 import { useConstellationQuery, useDeleteLessonMutation, usePendingLessonsQuery, useTenantQuery } from "@/lib/queries";
 import { withTagClusters } from "@/lib/constellation-data";
 import {
@@ -353,8 +353,8 @@ const EMPTY_CONSTELLATION: ConstellationData = { nodes: [], edges: [], affinity_
 export default function ConstellationPage() {
   const { data: tenant } = useTenantQuery();
   if (!tenant) return <div className="flex items-center justify-center py-20"><p className="text-sm text-ink-muted">Loading your constellation...</p></div>;
-  // Open Sky: the whole page is one night sky. Everyone else keeps the graph.
-  return tenant?.web_redesign ? <OpenSkyConstellation /> : <ConstellationGraph />;
+  // Open Sky: a quiet list of lessons by theme. Everyone else keeps the graph.
+  return tenant.web_redesign ? <LessonsList /> : <ConstellationGraph />;
 }
 
 function ConstellationGraph() {

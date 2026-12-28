@@ -178,6 +178,7 @@ import {
   approveLesson,
   dismissLesson,
   deleteLesson,
+  updateLesson,
   fetchNeighborhood,
   fetchNeighborhoodHome,
   setInMySky,
@@ -2041,11 +2042,33 @@ export function usePendingLessonsQuery() {
   });
 }
 
+/** Every approved lesson, with the theme the server placed it in. */
+export function useLessonsQuery() {
+  return useQuery({
+    queryKey: ["lessons-approved"],
+    queryFn: () => fetchLessons("approved"),
+    staleTime: 60_000,
+    enabled: isLoggedIn(),
+  });
+}
+
+export function useUpdateLessonMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, text }: { id: number; text: string }) => updateLesson(id, { text }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["lessons-approved"] });
+      void qc.invalidateQueries({ queryKey: ["constellation"] });
+    },
+  });
+}
+
 export function useApproveLessonMutation() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: approveLesson,
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["lessons-approved"] });
       void qc.invalidateQueries({ queryKey: ["pending-lessons"] });
       void qc.invalidateQueries({ queryKey: ["constellation"] });
     },
@@ -2067,6 +2090,7 @@ export function useDeleteLessonMutation() {
   return useMutation({
     mutationFn: deleteLesson,
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["lessons-approved"] });
       void qc.invalidateQueries({ queryKey: ["constellation"] });
       void qc.invalidateQueries({ queryKey: ["pending-lessons"] });
     },
