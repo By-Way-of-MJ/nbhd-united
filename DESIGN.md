@@ -353,7 +353,7 @@ The logged-in app for tenants with `web_redesign` (per-tenant gate `WEB_REDESIGN
 - One serif page title per screen (`.os-page-title`, Instrument Serif upright). Everything else Plus Jakarta Sans; numbers `tabular-nums` (`.os-num`).
 - One accent (`--os-accent #C4BBFF`) for links, selection, focus and the primary action. Teal (`--os-done`) only means done; amber (`--os-attn`) only means attention.
 - Buttons: `.os-btn` outline capsule (primary), `.os-btn-text` (secondary), `GhostCircleButton` (outline circle + word under it) for big actions. **Never filled.**
-- Constellation (`components/open-sky/lessons-list.tsx`) is a 640px list, not a picture: serif group headings, hairline rows, a native `<dialog>` before a permanent delete.
+- Constellation (`components/open-sky/lessons-list.tsx`) is a 640px list, not a picture, and every account gets it, in both shells: serif group headings, hairline rows, a native `<dialog>` before a permanent delete.
 - No gradients on UI, no glows / halos, no blur washes (the phone bar's backdrop blur is the one functional exception), no emoji.
 - Text contrast: ink `#E2E8F0`, muted α .80, faint α .62, labels α .78 (raised on iOS after "hard to read" — keep them).
 - Navigation: desktop 240 px text rail (current = white + accent tick), tablet icon rail, phone web = floating capsule bar (Overview, Log, People, More) with 12 px labels, safe areas and `100dvh`.

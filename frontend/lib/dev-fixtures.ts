@@ -86,7 +86,7 @@ const tenant = {
   pending_deletion: false,
   deletion_scheduled_at: null,
   platform_budget_exceeded: false,
-  constellation_enabled: true,
+  constellation_enabled: false,
   finance_enabled: false,
   gravity_available: false,
   fuel_enabled: true,

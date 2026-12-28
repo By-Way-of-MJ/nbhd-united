@@ -52,7 +52,8 @@ interface Section {
 export function openSkySections(tenant: Tenant | null | undefined): Section[] {
   const items: Section[] = [{ href: "/overview", label: "Overview", icon: IconOverview }];
   items.push({ href: "/journal", label: "Journal", icon: IconJournal });
-  if (tenant?.constellation_enabled) items.push({ href: "/constellation", label: "Constellation", icon: IconConstellation });
+  // For everyone: `constellation_enabled` only gates the iPhone app's star map.
+  items.push({ href: "/constellation", label: "Constellation", icon: IconConstellation });
   items.push({ href: "/horizons", label: "Horizons", icon: IconHorizons });
   if (tenant?.fuel_enabled) {
     items.push({ href: "/fuel", label: "Fuel", icon: IconFuel });
