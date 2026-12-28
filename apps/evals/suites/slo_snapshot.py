@@ -268,12 +268,12 @@ def percentile(values: list[float], p: float) -> float | None:
     return float(ordered[lo]) + (float(ordered[hi]) - float(ordered[lo])) * frac
 
 
-def _window(now):
-    """The ``[now - WINDOW_HOURS, now]`` bounds, inclusive of the upper edge."""
-    return now - timedelta(hours=WINDOW_HOURS), now
+def _window(now, hours: int = WINDOW_HOURS):
+    """The ``[now - hours, now]`` bounds, inclusive of the upper edge."""
+    return now - timedelta(hours=hours), now
 
 
-def compute_reply_latency(now) -> dict | None:
+def compute_reply_latency(now, hours: int = WINDOW_HOURS) -> dict | None:
     """(p50, p95, n) of REAL-tenant, tenant-produced, WARM ready-turn latency (ms).
 
     METADATA ONLY: selects ``created_at`` / ``replied_at`` — never a body column.
@@ -295,7 +295,7 @@ def compute_reply_latency(now) -> dict | None:
     What survives the exclusion is the honest signal, and it is not comfortable: two
     turns took 70.4s and 61.9s on ALREADY-WARM containers that day. Those are real.
     """
-    since, until = _window(now)
+    since, until = _window(now, hours)
     # ONE scan, split in Python. Two queries (warm rows, then a COUNT of woken ones)
     # would read the table at two instants, so a turn landing between them would make
     # ``n`` and ``n_woken`` describe different windows. Cosmetic — it could never affect
@@ -348,7 +348,7 @@ def compute_reply_latency(now) -> dict | None:
     }
 
 
-def compute_wake_latency_p95(now) -> dict | None:
+def compute_wake_latency_p95(now, hours: int = WINDOW_HOURS) -> dict | None:
     """(p95, n) of wake-path latency (``waking_at`` → ``replied_at``, ms), 24h.
 
     Only turns that actually woke a hibernated container have ``waking_at`` set,
@@ -370,7 +370,7 @@ def compute_wake_latency_p95(now) -> dict | None:
 
     So: read this as a max-wake alarm, not a percentile, until the fleet is far larger.
     """
-    since, until = _window(now)
+    since, until = _window(now, hours)
     rows = AppChatMessage.objects.filter(
         tenant__is_synthetic=False,
         status=AppChatMessage.Status.READY,
@@ -391,7 +391,7 @@ def compute_wake_latency_p95(now) -> dict | None:
     return {"p95": percentile(latencies, 95), "n": len(latencies)}
 
 
-def compute_error_rate(now) -> dict | None:
+def compute_error_rate(now, hours: int = WINDOW_HOURS) -> dict | None:
     """(rate, errors, total) over FINISHED real turns in the window.
 
     Denominator is terminal turns (``ready`` or ``error``) — a still-``pending``
@@ -405,7 +405,7 @@ def compute_error_rate(now) -> dict | None:
     ceiling from a single observation; the floor keeps the rate from gating until
     its denominator is large enough for the configured threshold to be meaningful.
     """
-    since, until = _window(now)
+    since, until = _window(now, hours)
     terminal = AppChatMessage.objects.filter(
         tenant__is_synthetic=False,
         source=AppChatMessage.Source.TENANT,
