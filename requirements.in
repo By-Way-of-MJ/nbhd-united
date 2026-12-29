@@ -1,5 +1,5 @@
 # Core
-Django>=6.1.3,<6.2
+Django>=6.1.4,<6.2
 djangorestframework>=3.18.3
 django-cors-headers
 django-environ
@@ -22,6 +22,10 @@ app-store-server-library>=3.1.2
 # Telegram
 python-telegram-bot>=22.8
 qrcode[pil]
+
+# Images (user photo uploads, apps/friends/photos.py). 13.0 fixes memory-corruption
+# bugs in the native decoders that an uploaded file can reach.
+pillow>=13.0.0
 
 # AI / LLM
 litellm>=1.111.1,<1.111.2  # 1.82.8 compromised — supply chain attack
@@ -74,7 +78,7 @@ azure-keyvault-keys>=4.12.0,<5
 # Pure Python, zero transitive dependencies — pinned exactly, and BOTH this file
 # and requirements.txt are hand-edited: pip-compile on macOS strips the
 # platform-specific pins this Linux-deployed lockfile needs.
-pypdf==6.17.0
+pypdf==7.4.2
 
 # Charts (server-side rendering for chat channels)
 matplotlib

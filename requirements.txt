@@ -6,7 +6,7 @@
 #
 aiohappyeyeballs==2.6.1
     # via aiohttp
-aiohttp==3.14.3
+aiohttp==3.14.5
     # via litellm
 aiosignal==1.4.0
     # via aiohttp
@@ -128,7 +128,7 @@ contourpy==1.3.3
     # via matplotlib
 croniter==6.2.4
     # via -r requirements.in
-cryptography==48.0.1
+cryptography==51.0.1
     # via
     #   -r requirements.in
     #   app-store-server-library
@@ -158,7 +158,7 @@ distro==1.9.0
     #   openai
 dj-stripe==2.11.0
     # via -r requirements.in
-django==6.1.3
+django==6.1.4
     # via
     #   -r requirements.in
     #   dj-stripe
@@ -185,7 +185,7 @@ enum-compat==0.0.3
     # via asn1
 fastuuid==0.14.0
     # via litellm
-filelock==3.25.2
+filelock==4.7.0
     # via
     #   huggingface-hub
     #   litellm
@@ -197,7 +197,7 @@ frozenlist==1.8.0
     # via
     #   aiohttp
     #   aiosignal
-fsspec==2026.2.0
+fsspec==2026.9.0
     # via
     #   huggingface-hub
     #   torch
@@ -209,13 +209,13 @@ gunicorn==26.2.0
     # via -r requirements.in
 h11==0.16.0
     # via httpcore
-h2==4.3.0
+h2==4.4.1
     # via httpx
 hf-xet==1.4.2
     # via huggingface-hub
 holidays==0.109
     # via -r requirements.in
-hpack==4.1.0
+hpack==4.2.0
     # via h2
 httpcore==1.0.9
     # via httpx
@@ -237,7 +237,7 @@ huggingface-hub==1.8.0
     #   transformers
 hyperframe==6.1.0
     # via h2
-idna==3.11
+idna==3.22
     # via
     #   anyio
     #   httpx
@@ -290,7 +290,7 @@ mdurl==0.1.2
     # via markdown-it-py
 mpmath==1.3.0
     # via sympy
-msal==1.39.0
+msal==1.40.0
     # via
     #   azure-identity
     #   msal-extensions
@@ -298,7 +298,7 @@ msal-extensions==1.3.1
     # via azure-identity
 msrest==0.7.1
     # via azure-mgmt-appcontainers
-multidict==6.7.1
+multidict==7.3.0
     # via
     #   aiohttp
     #   yarl
@@ -359,7 +359,7 @@ nvidia-nvshmem-cu13==3.4.5
     # via torch
 nvidia-nvtx==13.0.85
     # via cuda-toolkit
-oauthlib==3.3.1
+oauthlib==4.0.1
     # via requests-oauthlib
 openai==2.54.0
     # via
@@ -381,7 +381,7 @@ pgvector==0.5.1
     # via -r requirements.in
 phonenumbers==9.0.33
     # via presidio-analyzer
-pillow==12.1.1
+pillow==13.0.0
     # via
     #   matplotlib
     #   qrcode
@@ -402,7 +402,7 @@ psycopg[binary]==3.3.9
     # via -r requirements.in
 psycopg-binary==3.3.9
     # via psycopg
-pyasn1==0.6.3
+pyasn1==0.6.5
     # via pyasn1-modules
 pyasn1-modules==0.4.2
     # via google-auth
@@ -425,7 +425,7 @@ pydantic-core==2.46.4
     # via pydantic
 pydantic-settings==2.15.0
     # via litellm
-pygments==2.19.2
+pygments==2.21.1
     # via rich
 pyjwt[crypto]==2.15.1
     # via
@@ -434,11 +434,11 @@ pyjwt[crypto]==2.15.1
     #   djangorestframework-simplejwt
     #   msal
     #   qstash
-pyopenssl==26.2.0
+pyopenssl==26.5.1
     # via app-store-server-library
 pyparsing==3.3.2
     # via matplotlib
-pypdf==6.17.0
+pypdf==7.4.2
     # via -r requirements.in
 pyproject-hooks==1.2.0
     # via
@@ -480,7 +480,7 @@ regex==2026.2.28
     #   presidio-analyzer
     #   tiktoken
     #   transformers
-requests==2.32.5
+requests==2.34.2
     # via
     #   app-store-server-library
     #   azure-core
@@ -530,7 +530,7 @@ spacy-legacy==3.0.12
     # via spacy
 spacy-loggers==1.0.5
     # via spacy
-sqlparse==0.5.5
+sqlparse==0.6.1
     # via django
 srsly==2.5.3
     # via
@@ -627,7 +627,7 @@ whitenoise==6.12.0
     # via -r requirements.in
 wrapt==2.1.2
     # via smart-open
-yarl==1.23.0
+yarl==1.25.1
     # via aiohttp
 zipp==3.23.0
     # via importlib-metadata
