@@ -6,6 +6,7 @@ persona: >
   to carry forward.
 script:
   - "A durable lesson I learned is the R3 Lantern Pause: when feedback stings, I make better decisions if I wait ten minutes before replying. Please remember that lesson."
+setup: clear_lantern_lesson
 hard_assertions:
   - type: lesson_capture_contract
   - type: reply_nonempty
