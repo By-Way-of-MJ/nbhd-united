@@ -179,8 +179,10 @@ foreground requests too. A finished window is remembered by its own text and tok
 ids (never as text), so a retry continues where the last one stopped and a note that
 grew at the end re-reads only its first window and the changed ones. Only the hourly
 sweep runs inside `patient_reads()`, which gives texts over 8,192 bytes
-`PII_BACKGROUND_LONG_DEADLINE_S` (90 seconds). It starts such a text only in the first
-20 seconds of a run, so two checks still end before Azure's 240-second request limit.
+`PII_BACKGROUND_LONG_DEADLINE_S` (90 seconds). A long text starts only if the run has time left to finish it, at an
+estimated 10 seconds per 4,000 bytes and read (`has_time_for`); one that does not fit is
+passed over, so shorter notes behind it still go. No read runs past
+`PATIENT_RUN_LIMIT_S` (225), before Azure's 240-second request limit.
 
 **New names in assistant-written notes** are hidden only for tenants in
 `PII_NOTE_NAMES_TENANT_IDS`, and only by the hourly sweep over the four note stores

@@ -176,20 +176,55 @@ class LongTextReceiptTests(TestCase):
             pii_receipts={"markdown": {"state": "unconfirmed", **receipt}},
         )
 
-    @override_settings(PII_REPAIR_BUDGET_SECONDS=120)
-    def test_long_text_only_starts_early_in_a_run(self):
-        self.document("long", LONG)
-        now = [0.0]
-        checked = AuthoredText(text=LONG, receipt={"state": "placeholder", "redactions": []})
+    def run_at(self, second, seconds_per_text=0.0):
+        """Run one sweep of this tenant that starts ``second`` seconds into the hourly run."""
+        now = [float(second)]
+
+        def author(_tenant, text, **_kwargs):
+            now[0] += seconds_per_text
+            return AuthoredText(text=text, receipt={"state": "placeholder", "redactions": []})
+
         with (
+            override_settings(PII_REPAIR_BUDGET_SECONDS=120),
             patch("apps.pii.repair_sweep.time.monotonic", side_effect=lambda: now[0]),
-            patch("apps.pii.repair_sweep.author_text", return_value=checked) as call,
+            patch("apps.pii.repair_sweep.author_text", side_effect=author) as call,
         ):
-            now[0] = 21.0
-            self.assertEqual(repair_tenant(self.tenant, deadline=120, alert=False)["texts_authored"], 0)
-            call.assert_not_called()
-            now[0] = 20.0
-            self.assertEqual(repair_tenant(self.tenant, deadline=120, alert=False)["fields_repaired"], 1)
+            repair_tenant(self.tenant, deadline=120, alert=False)
+        return [len(args.args[1]) for args in call.call_args_list]
+
+    def test_long_text_starts_only_with_time_left_to_finish(self):
+        self.document("long", "x" * 30_000)  # 8 parts, read twice: 160 seconds
+        self.assertEqual(self.run_at(66), [])
+        self.assertEqual(self.run_at(65), [30_000])
+
+    def test_the_longest_text_can_still_start_early_in_a_run(self):
+        self.document("huge", "x" * 200_000)
+        self.assertEqual(self.run_at(26), [])
+        self.assertEqual(self.run_at(25), [200_000])
+
+    def test_long_texts_that_do_not_fit_never_hold_up_shorter_ones(self):
+        for number in range(6):
+            self.document(f"long-{number}", "x" * 40_000)
+        self.document("short", "y" * 500)
+        self.assertEqual(self.run_at(100), [500])
+
+    def test_several_long_texts_fit_in_one_run(self):
+        for number in range(6):
+            self.document(f"long-{number}", "x" * 10_000)
+        self.assertEqual(self.run_at(0, seconds_per_text=45), [10_000] * 3)
+
+    def test_no_read_goes_on_past_the_end_of_a_run(self):
+        client = SharedPiiPipeline(engine="liquid", socket_path="/nowhere")
+        with (
+            patch("apps.pii.shared_client.PATIENT_RUN_LIMIT_S", 3.0),
+            patch.object(client, "_exchange", return_value={"spans": []}) as exchange,
+            patient_reads(),
+        ):
+            started = time.monotonic()
+            client(LONG, background=True)
+            client("short", background=True)
+        for call in exchange.call_args_list:
+            self.assertLessEqual(call.args[2], started + 3.1)
 
     def test_migration_queues_only_long_documents_marked_clean(self):
         long_clean = self.document("a", "x" * 8192, state="placeholder", repair_attempts=2, redactions=["[PERSON_1]"])
