@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from apps.pii.config import DEFAULT_DETECTOR_ENGINE, resolve_detector_engine
-from apps.pii.liquid_engine import REPLY_MARGIN_S, _LiquidPiiPipeline
+from apps.pii.liquid_engine import MODEL_TOKEN_LIMIT, REPLY_MARGIN_S, _LiquidPiiPipeline, _LongRead
 from apps.pii.shared_client import (
     DEFAULT_SOCKET_PATH,
     MAX_REQUEST_BYTES,
@@ -66,6 +66,8 @@ class _Job:
     scope: str | None = None
     texts: list[str] | None = None
     prepared: int = 0
+    reading: _LongRead | None = None
+    reading_ms: float = 0.0
     done: threading.Event = field(default_factory=threading.Event)
     response: dict[str, Any] | None = None
     cancelled: bool = False
@@ -275,6 +277,7 @@ class SharedDetectorServer:
             _env_limit("PII_SHARED_CACHE_MAX", DEFAULT_CACHE_MAX) if cache_max is None else cache_max
         )
         self._batch_max = _env_limit("PII_SHARED_BATCH_MAX", DEFAULT_BATCH_MAX)
+        self._window_s = 0.0  # How long the last full window took to read.
         self.pipeline_loader = pipeline_loader or _local_pipeline_loader
         self.configure_runtime = configure_runtime
         self.ready = threading.Event()
@@ -450,6 +453,9 @@ class SharedDetectorServer:
             if job.texts is not None:
                 self._prepare(job, queue_ms)
                 continue
+            if job.reading is not None:
+                self._read_part(job, queue_ms)
+                continue
             # A concurrent save may have had the same text answered while this
             # job waited in the queue.
             remembered = self._answers.get(job.scope, job.text)
@@ -465,6 +471,9 @@ class SharedDetectorServer:
                     queue_depth=job.queue_depth,
                 )
                 continue
+            if self._open_long_read(job):
+                self._read_part(job, queue_ms)
+                continue
             outcome = "ok"
             span_count = 0
             exception_name = None
@@ -472,7 +481,7 @@ class SharedDetectorServer:
 
             def window_deadline(completed: int, total: int) -> None:
                 nonlocal cut_short
-                cut_short = True
+                cut_short = completed < total
                 self._log_window_deadline(completed, total)
 
             try:
@@ -493,14 +502,7 @@ class SharedDetectorServer:
                 if len(raw_spans) > MAX_SPANS:
                     raise ValueError("span cap exceeded")
                 spans = [self._normalize_span(span, len(job.text)) for span in raw_spans]
-                response = {"v": PROTOCOL_VERSION, "engine": self.engine, "spans": spans}
-                if len(_encode_response(response)) - 4 > MAX_RESPONSE_BYTES:
-                    response = {"v": PROTOCOL_VERSION, "error": "too_large"}
-                elif not cut_short:
-                    # Long text that ran out of time has unchecked windows, so
-                    # its answer is never remembered.
-                    self._answers.put(job.scope, job.text, spans)
-                job.response = response
+                job.response = self._answer(job, spans, complete=not cut_short)
                 span_count = len(spans)
             except Exception as exc:
                 outcome = "inference_failed"
@@ -522,6 +524,97 @@ class SharedDetectorServer:
                     exception_name=exception_name,
                 )
                 job.done.set()
+
+    def _answer(self, job: _Job, spans: list[dict[str, Any]], *, complete: bool) -> dict[str, Any]:
+        response: dict[str, Any] = {"v": PROTOCOL_VERSION, "engine": self.engine, "spans": spans}
+        if not complete:
+            # Unread windows may hold names. Say so, and never remember the
+            # answer, or the caller would record the text as fully checked.
+            response["complete"] = False
+        if len(_encode_response(response)) - 4 > MAX_RESPONSE_BYTES:
+            return {"v": PROTOCOL_VERSION, "error": "too_large"}
+        if complete:
+            self._answers.put(job.scope, job.text, spans)
+        return response
+
+    def _open_long_read(self, job: _Job) -> bool:
+        """Whether this is background text to read one window per turn."""
+        if (
+            not job.background
+            or not isinstance(self._pipeline, _LiquidPiiPipeline)
+            # A token is at least one byte, so this text fits in one window.
+            or _utf8_length(job.text) < MODEL_TOKEN_LIMIT
+        ):
+            return False
+        try:
+            job.reading = self._pipeline.long_read(job.text, expect_s=self._window_s)
+        except Exception:
+            # The ordinary path below reports and logs the same failure.
+            return False
+        return job.reading is not None
+
+    def _read_part(self, job: _Job, queue_ms: float) -> None:
+        """Read one window of a long background text, then go to the back of the queue.
+
+        A window takes about ten seconds in production, so a waiting chat message
+        waits for one window at most, never for a whole note.
+        """
+        reading = job.reading
+        assert reading is not None
+
+        def remembered(kind: str, key: str, read: Callable[[], list[dict[str, Any]]]) -> list[dict[str, Any]]:
+            scope = f"{job.scope}#{kind}" if job.scope else None
+            spans = self._answers.get(scope, key)
+            if spans is None:
+                window_started = time.monotonic()
+                spans = read()
+                self._window_s = time.monotonic() - window_started
+                self._answers.put(scope, key, spans)
+            return spans
+
+        deadline = job.deadline - REPLY_MARGIN_S
+        outcome = "ok"
+        span_count = 0
+        exception_name = None
+        started = time.monotonic()
+        try:
+            while not reading.done and reading.has_time(deadline):
+                reading.step(remembered)
+                if reading.done or not reading.has_time(deadline):
+                    break
+                job.queued_at = time.monotonic()
+                job.reading_ms += (job.queued_at - started) * 1000
+                try:
+                    self._jobs.put_nowait(job)
+                    return
+                except queue.Full:
+                    started = job.queued_at
+            if not reading.completed:
+                raise TimeoutError
+            if not reading.done:
+                outcome = "partial"
+                self._log_window_deadline(reading.completed, reading.total)
+            spans = [self._normalize_span(span, len(job.text)) for span in reading.result()]
+            if len(spans) > MAX_SPANS:
+                raise ValueError("span cap exceeded")
+            job.response = self._answer(job, spans, complete=reading.done)
+            span_count = len(spans)
+        except Exception as exc:
+            outcome = "inference_failed"
+            exception_name = type(exc).__name__
+            job.response = {"v": PROTOCOL_VERSION, "error": "inference_failed"}
+        finished = time.monotonic()
+        self._log_event(
+            outcome="expired" if job.cancelled else outcome,
+            text_length=len(job.text),
+            queue_ms=queue_ms,
+            inference_ms=job.reading_ms + (finished - started) * 1000,
+            total_ms=(finished - job.received_at) * 1000,
+            span_count=0 if job.cancelled else span_count,
+            queue_depth=job.queue_depth,
+            exception_name=exception_name,
+        )
+        job.done.set()
 
     def _run_size(self, texts: list[str]) -> int:
         """How many of these texts (shortest first) to read in the next run; 0 for none."""

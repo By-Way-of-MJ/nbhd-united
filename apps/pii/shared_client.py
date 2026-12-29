@@ -10,6 +10,8 @@ import socket
 import struct
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from apps.pii.config import DEFAULT_DETECTOR_ENGINE, resolve_detector_engine
@@ -25,6 +27,11 @@ MAX_SPANS = 4096
 PREPARE_MAX_TEXTS = 64
 PREPARE_MAX_CHARS = 255
 _PREPARE_DEADLINE_S = 5.0
+# Texts above this size may need more than two model windows. The hourly sweep
+# gives them a longer limit, see ``patient_reads``.
+LONG_TEXT_BYTES = 8192
+DEFAULT_LONG_DEADLINE_S = 90.0
+_patient: ContextVar[bool] = ContextVar("pii_patient_reads", default=False)
 _BREAKER_FAILURE_LIMIT = 3
 _BREAKER_OPEN_S = 30.0
 _SERVER_ERRORS = {
@@ -60,12 +67,38 @@ class SharedPiiError(Exception):
         self.outcome = outcome
 
 
+class PartialSpans(list):
+    """Spans from a read that ran out of time, so part of the text is unchecked.
+
+    Callers still hide what was found, but must not record the text as checked.
+    """
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         value = float(os.environ.get(name, str(default)))
     except (TypeError, ValueError):
         return default
     return value if math.isfinite(value) and value > 0 else default
+
+
+def is_long_text(text: str) -> bool:
+    return len(text.encode("utf-8", "surrogatepass")) > LONG_TEXT_BYTES
+
+
+@contextmanager
+def patient_reads():
+    """Give long background texts time to be read to the end.
+
+    Only for a scheduled job, where nobody waits. Other background callers can
+    run inside a web request, so they keep the normal limit; a text they could
+    not finish is reported as unchecked and the sweep picks it up.
+    """
+    token = _patient.set(True)
+    try:
+        yield
+    finally:
+        _patient.reset(token)
 
 
 def _remaining(deadline: float) -> float:
@@ -240,7 +273,12 @@ class SharedPiiPipeline:
             raise
         if not background:
             self._record_success(generation, half_open)
-        self._log_call(outcome="ok", started=started, text_length=text_length, span_count=len(spans))
+        self._log_call(
+            outcome="partial" if isinstance(spans, PartialSpans) else "ok",
+            started=started,
+            text_length=text_length,
+            span_count=len(spans),
+        )
         return spans
 
     def detect_ephemeral(self, text: str, *, deadline: float) -> list[dict[str, Any]]:
@@ -310,7 +348,12 @@ class SharedPiiPipeline:
     ) -> list[dict[str, Any]]:
         if len(text.encode("utf-8")) + 128 > MAX_REQUEST_BYTES:
             raise SharedPiiError("shared detector request exceeds byte cap", outcome="too_large")
-        request_budget = _env_float("PII_BACKGROUND_DEADLINE_S", 30.0) if background else self.deadline_s
+        if not background:
+            request_budget = self.deadline_s
+        elif _patient.get() and is_long_text(text):
+            request_budget = _env_float("PII_BACKGROUND_LONG_DEADLINE_S", DEFAULT_LONG_DEADLINE_S)
+        else:
+            request_budget = _env_float("PII_BACKGROUND_DEADLINE_S", 30.0)
         own_deadline = time.monotonic() + request_budget
         deadline = own_deadline if deadline is None else min(deadline, own_deadline)
         response = self._exchange(
@@ -327,7 +370,7 @@ class SharedPiiPipeline:
             raise SharedPiiError("shared detector returned an invalid span list", outcome="bad_response")
         spans = [_validate_span(span, len(text)) for span in raw_spans]
         _remaining(deadline)
-        return spans
+        return spans if response.get("complete", True) else PartialSpans(spans)
 
     def _exchange(self, fields: dict[str, Any], answer: str, deadline: float) -> dict[str, Any]:
         """Send one request and return its validated envelope, holding ``answer``."""
@@ -375,7 +418,10 @@ class SharedPiiPipeline:
             error = response["error"]
             outcome = error if error in _DIRECT_SERVER_OUTCOMES else "bad_response"
             raise SharedPiiError(f"shared detector returned {error}", outcome=outcome)
-        if set(response) != {"v", "engine", answer}:
+        # ``complete`` is only ever sent as False, with spans from a partial read.
+        if response.get("complete", False) is not False or set(response) - (
+            {"complete"} if answer == "spans" else set()
+        ) != {"v", "engine", answer}:
             raise SharedPiiError("shared detector returned an invalid response shape", outcome="bad_response")
         if response["engine"] != self.engine:
             raise SharedPiiError("shared detector response engine mismatch", outcome="engine_mismatch")

@@ -166,12 +166,21 @@ running baseline merely to reserve time for optional windows. Client limits rema
 5 seconds foreground and 30 seconds background. These are local-socket margins,
 not an absolute guarantee against scheduling delays or unusually slow inference.
 
-Expected production consequence (not measured in production): at roughly
-2.7–5.3 seconds per full window, a foreground over-length message will almost
-always return exactly origin/main's baseline in about the same inference time;
-window 2 will not fit. A background request with 30 seconds can usually complete
-all 3–4 windows. Queue time and latency outliers can still exhaust either budget.
-An unexpired long request retains the worker across admitted windows.
+Measured in production (2026-12-25 to 29): about 10 seconds per full window, not the
+2.7–5.3 first estimated. So 30 seconds reads two windows and no more, and a
+foreground over-length message does not finish even one within its 5 seconds.
+
+**Long background text is read one window per turn.** After each window the job goes
+to the back of the queue (`_read_part`), so a waiting chat message waits for one
+window, not a whole note. If time still runs out, the reply carries
+`"complete": false`; the client returns `PartialSpans`, whatever was found is still
+hidden, and the text's receipt is `unconfirmed`, never `placeholder`. This holds for
+foreground requests too. A finished window is remembered by its own text and token
+ids (never as text), so a retry continues where the last one stopped and a note that
+grew at the end re-reads only its first window and the changed ones. Only the hourly
+sweep runs inside `patient_reads()`, which gives texts over 8,192 bytes
+`PII_BACKGROUND_LONG_DEADLINE_S` (90 seconds). It starts such a text only in the first
+20 seconds of a run, so two checks still end before Azure's 240-second request limit.
 
 Shared foreground/ephemeral requests retain the 5-second client limit and caller
 deadline clamp. `PII_BACKGROUND_DEADLINE_S=30` sets a separate per-request limit
@@ -182,16 +191,13 @@ This prevents expected background queue/long-text timeouts from disabling chat.
 all residual checks. Repair scalar and JSON-leaf authoring already use that writer.
 Owner/runtime authoring, chat and ephemeral callers keep foreground defaults.
 
-The 30-second default allows roughly 3–4 windows for a 6000-token text: using the
-prior production CPU-scaling estimate of 2.7–5.3 seconds/window suggests 8–21 seconds
-of inference plus some queue headroom. This is an estimate, not a production SLA;
-local inference is synchronous and cannot be forcibly interrupted by the client.
+Local inference is synchronous and cannot be forcibly interrupted by the client.
 The former estimated-chunk settings and 60-second client whole-text budget are gone.
 
 The repair sweep retains `PII_REPAIR_BUDGET_SECONDS=120`, checked before each new
 string/JSON leaf and shared across tenants. Unstarted work is untouched and incurs
 no attempt. An admitted field may finish after that budget, potentially requiring
-two 30-second background detector requests plus database work. No orchestrator
+two background detector requests (30 seconds each, 90 for long text) plus database work. No orchestrator
 code or automatic-path fixture pin is changed.
 
 R1–R5 evidence stays in `scratch/pii-chunking/`; historical measurement scripts
