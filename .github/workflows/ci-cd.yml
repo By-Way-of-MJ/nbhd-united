@@ -342,6 +342,9 @@ jobs:
       PII_DETECTOR_TRANSPORT: shared
       PII_GOLDEN_EXPECTED_MISSES: fuel-catalog-control-002,fuel-catalog-control-004,control-018
       PII_PROVISIONAL_TENANT_IDS: ${{ vars.PII_PROVISIONAL_TENANT_IDS }}
+      # Hides new names in assistant-written notes. MJ's account only; set the
+      # repository variable to "none" to switch it off at the next release.
+      PII_NOTE_NAMES_TENANT_IDS: ${{ vars.PII_NOTE_NAMES_TENANT_IDS || '148ccf1c-ef13-47f8-ada1-a98fa90e14a0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -586,7 +589,8 @@ jobs:
             --django-base-url https://nbhd-django-westus2.victoriousocean-5cdd2683.westus2.azurecontainerapps.io \
             --pii-detector-engine ${{ env.PII_DETECTOR_ENGINE }} \
             --pii-detector-transport ${{ env.PII_DETECTOR_TRANSPORT }} \
-            --pii-provisional-tenant-ids ${{ env.PII_PROVISIONAL_TENANT_IDS }}
+            --pii-provisional-tenant-ids ${{ env.PII_PROVISIONAL_TENANT_IDS }} \
+            --pii-note-names-tenant-ids ${{ env.PII_NOTE_NAMES_TENANT_IDS }}
           az containerapp update \
             --name ${{ env.ACA_APP }} \
             --resource-group ${{ env.AZURE_RG }} \

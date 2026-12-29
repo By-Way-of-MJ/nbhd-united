@@ -53,6 +53,10 @@ def _positive_int_env(name: str, default: int) -> int:
 PII_PROVISIONAL_TENANT_IDS = frozenset(
     value.strip() for value in env("PII_PROVISIONAL_TENANT_IDS", default="").split(",") if value.strip()
 )
+# Tenants whose assistant-written notes get new people's names hidden by the hourly sweep.
+PII_NOTE_NAMES_TENANT_IDS = frozenset(
+    value.strip() for value in env("PII_NOTE_NAMES_TENANT_IDS", default="").split(",") if value.strip()
+)
 PII_PROVISIONAL_SWEEP_ENABLED = env.bool("PII_PROVISIONAL_SWEEP_ENABLED", default=False)
 PII_PROVISIONAL_TTL_HOURS = _positive_int_env("PII_PROVISIONAL_TTL_HOURS", 72)
 

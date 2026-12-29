@@ -102,6 +102,7 @@ def main() -> None:
         default=DEFAULT_DETECTOR_TRANSPORT,
     )
     parser.add_argument("--pii-provisional-tenant-ids", default="")
+    parser.add_argument("--pii-note-names-tenant-ids", default="")
     args = parser.parse_args()
 
     app = json.loads(args.spec.read_text())
@@ -116,6 +117,7 @@ def main() -> None:
             "PII_DETECTOR_ENGINE": args.pii_detector_engine,
             "PII_DETECTOR_TRANSPORT": args.pii_detector_transport,
             "PII_PROVISIONAL_TENANT_IDS": args.pii_provisional_tenant_ids,
+            "PII_NOTE_NAMES_TENANT_IDS": args.pii_note_names_tenant_ids,
         },
     )
     args.spec.write_text(json.dumps(app, separators=(",", ":")))
