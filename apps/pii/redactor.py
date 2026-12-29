@@ -2413,7 +2413,11 @@ def _detect_pii(
                 model_results = pii_pipeline(detect_text)
             if monotonic() >= deadline:
                 raise TimeoutError("Redaction deadline exceeded")
-        _neural_detector_outcome.available = True
+        from apps.pii.shared_client import PartialSpans
+
+        # A read that ran out of time still hides what it found, but the text
+        # must not be recorded as checked: a name may sit in the unread part.
+        _neural_detector_outcome.available = not isinstance(model_results, PartialSpans)
     except Exception as exc:
         _neural_detector_outcome.available = False
         if deadline is not None and (isinstance(exc, TimeoutError) or getattr(exc, "outcome", None) == "timeout"):

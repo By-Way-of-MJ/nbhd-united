@@ -20,6 +20,7 @@ from django.utils import timezone
 from apps.fuel.authoring import logged_actuals_paths, restore_logged_actuals
 from apps.pii.alerts import send_rate_alert
 from apps.pii.authoring import _aggregate_json_receipts, author_json_paths, author_text
+from apps.pii.shared_client import is_long_text, patient_reads
 from apps.pii.store_registry import CARDIO_TRAVERSAL_VERSION, PlaceholderStore, registered_stores, rewrite_json_path
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,9 @@ DEFAULT_TENANT_TEXT_BUDGET = 4
 MAX_DETECTOR_CALLS_PER_TEXT = 2
 MAX_DETECTOR_CALLS_PER_SWEEP = DEFAULT_TEXT_BUDGET * MAX_DETECTOR_CALLS_PER_TEXT
 MAX_REPAIR_ATTEMPTS = 3
+# A long text may take two 90-second checks. Starting one only this early in a
+# run keeps the whole request under Azure's 240-second limit.
+LONG_TEXT_LATEST_START_S = 20
 _PARTIAL_JSON_REASON = "repair-batch-partial"
 _PARTIAL_JSON_PROGRESS = "repair_progress"
 
@@ -59,8 +63,18 @@ class _DetectorWorkBudget:
             return 0
         return max(0, self.limit - self.used)
 
-    def reserve_text(self) -> bool:
+    def reserve_text(self, text: Any = "") -> bool:
         if self.remaining <= 0:
+            return False
+        if (
+            self.deadline is not None
+            and isinstance(text, str)
+            and is_long_text(text)
+            and self.deadline - time.monotonic() < settings.PII_REPAIR_BUDGET_SECONDS - LONG_TEXT_LATEST_START_S
+        ):
+            # Reading it now could outlast the request. Stop here rather than skip
+            # it: a JSON cursor counts texts in order, and the next run starts on it.
+            self.limit = self.used
             return False
         self.used += 1
         return True
@@ -177,7 +191,7 @@ def _author_json_chunk(
         nonlocal leaves_seen, texts_authored
         leaf_index = leaves_seen
         leaves_seen += 1
-        if leaf_index < cursor or not budget.reserve_text():
+        if leaf_index < cursor or not budget.reserve_text(text):
             return text
         authored = author_text(
             tenant,
@@ -411,7 +425,7 @@ def repair_tenant(
                 old_state = old_receipt.get("state") if isinstance(old_receipt, dict) else None
                 if old_state not in REPAIR_STATES:
                     continue
-                if not budget.reserve_text():
+                if not budget.reserve_text(getattr(row, field)):
                     break
                 totals["fields_attempted"] += 1
                 attempted_fields.append(field)
@@ -753,4 +767,5 @@ def sweep_placeholder_repairs(
 
 def placeholder_repair_sweep_task() -> dict[str, int]:
     """QStash entrypoint for the hourly, retry/DLQ-backed repair sweep."""
-    return sweep_placeholder_repairs()
+    with patient_reads():
+        return sweep_placeholder_repairs()
