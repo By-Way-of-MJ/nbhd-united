@@ -133,6 +133,10 @@ chat waits for one run at most. `golden_check` proves batched and single answers
 match on the built image before every deploy. `PII_SHARED_BATCH_MAX=0` turns
 batching off.
 
+The model's ~1.1 GB of weights are mapped from disk, so they count as used memory
+only from the first check after a start. `startup.sh` sets `MALLOC_TRIM_THRESHOLD_`
+for the sidecar alone, so the working space of a long text is given back afterwards.
+
 Text the assistant writes is stored without a model check (the hourly sweep does
 that later), so the owner's first save of it would wait for all of it.
 `check_store_ahead` therefore reads a workout when the assistant logs it and when
