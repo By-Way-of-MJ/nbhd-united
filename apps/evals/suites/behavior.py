@@ -63,6 +63,7 @@ from apps.evals.behavior.setups import SETUPS
 from apps.evals.behavior.targets import BehaviorConfigError, resolve_behavior_tenant
 from apps.evals.behavior.transport import (
     DEFAULT_DEADLINE_SECONDS,
+    DOCUMENT_SETTLE_SECONDS,
     PREWARM_DEADLINE_SECONDS,
     BehaviorTransport,
     ScenarioRun,
@@ -109,6 +110,9 @@ SCOPE_OPEN_BUDGET_SECONDS = 5.0
 # first turn. Reserve a bounded allowance so budget gating accounts for that work
 # instead of starting a scenario it cannot finish inside the ceiling.
 SETUP_BUDGET_SECONDS = 20.0
+# The cleanup hooks are a handful of DB writes, with no config refresh or push.
+DB_SETUP_BUDGET_SECONDS = 5.0
+_DB_ONLY_SETUPS = frozenset({"clear_lantern_lesson", "clear_atlas_notes", "archive_active_plans"})
 
 # Sentinel distinguishing "caller did not pass a judge → build the default" from
 # "caller explicitly passed ``judge=None`` → force judge-off (skip soft dims)".
@@ -135,6 +139,21 @@ def _generate_marker() -> str:
     return f"{n1}-{n2}-{n3}"
 
 
+def _turn_deadline(scenario: Scenario) -> float:
+    return float(scenario.turn_deadline_seconds or DEFAULT_DEADLINE_SECONDS)
+
+
+def _slowest_turn_seconds(run: ScenarioRun) -> int:
+    """Longest driven turn in whole seconds. A scenario with a longer deadline can
+    pass while slow, so the time is recorded beside the verdict."""
+    spans = [
+        (turn.completed_at - turn.started_at).total_seconds()
+        for turn in run.turns
+        if turn.started_at and turn.completed_at
+    ]
+    return round(max(spans, default=0))
+
+
 def _drive_scenario(scenario: Scenario, transport: BehaviorTransport) -> ScenarioRun:
     """Drive one scenario's multi-turn script; collect the (synthetic) replies.
 
@@ -152,9 +171,9 @@ def _drive_scenario(scenario: Scenario, transport: BehaviorTransport) -> Scenari
         text = line.replace(MARKER_TOKEN, marker) if marker else line
         turn_started_at = now()
         try:
-            kwargs = {"text": text, "deadline_seconds": DEFAULT_DEADLINE_SECONDS}
+            kwargs = {"text": text, "deadline_seconds": _turn_deadline(scenario)}
             if i in scenario.document_turns:
-                kwargs["document"] = True
+                kwargs["document_text"] = scenario.document_text
             turn = transport.send_turn(**kwargs)
         except Exception:  # noqa: BLE001 — a transport blip is a failed turn, not a run ERROR
             logger.warning("behavior: transport raised on scenario %s (recorded as failed turn)", scenario.id)
@@ -172,8 +191,9 @@ def _scenario_worst_case_seconds(scenario: Scenario, *, will_judge: bool) -> flo
     STARTING a scenario against the remaining run budget."""
     total = SCOPE_OPEN_BUDGET_SECONDS  # a fresh conversation scope is opened first
     if scenario.setup:
-        total += SETUP_BUDGET_SECONDS
-    total += len(scenario.script) * DEFAULT_DEADLINE_SECONDS
+        total += DB_SETUP_BUDGET_SECONDS if scenario.setup in _DB_ONLY_SETUPS else SETUP_BUDGET_SECONDS
+    total += len(scenario.script) * _turn_deadline(scenario)
+    total += len(scenario.document_turns) * DOCUMENT_SETTLE_SECONDS
     if will_judge:
         total += float(JUDGE_TIMEOUT_SECONDS)
     return total
@@ -217,7 +237,15 @@ def _safe_judge(
         return {d: JudgeScore(d, None, ok=False, reason="judge_error") for d in dims}
 
 
-def _record_hard(run: EvalRun, scenario: Scenario, assertion_type: str, passed: bool, code: str, turns: int) -> None:
+def _record_hard(
+    run: EvalRun,
+    scenario: Scenario,
+    assertion_type: str,
+    passed: bool,
+    code: str,
+    turns: int,
+    slowest_turn_s: int,
+) -> None:
     # ``isolated=True`` is per-scenario isolation provenance: this scenario ran in
     # its OWN freshly-opened conversation scope (see run_behavior_suite). A driven
     # scenario always reaches here after a successful open_conversation (a failed
@@ -230,7 +258,14 @@ def _record_hard(run: EvalRun, scenario: Scenario, assertion_type: str, passed: 
         f"{scenario.id}::hard:{assertion_type}",
         EvalResult.Kind.BEHAVIOR,
         passed=passed,
-        details={"kind": "hard", "assertion": assertion_type, "code": code, "turns": turns, "isolated": True},
+        details={
+            "kind": "hard",
+            "assertion": assertion_type,
+            "code": code,
+            "turns": turns,
+            "slowest_turn_s": slowest_turn_s,
+            "isolated": True,
+        },
     )
 
 
@@ -457,7 +492,7 @@ def run_behavior_suite(
             observed: list[tuple[str, bool, str]] = []
             for assertion in scenario.hard_assertions:
                 passed, code = run_hard_assertion(scenario_run, tenant, assertion)
-                _record_hard(run, scenario, assertion.type, passed, code, n_turns)
+                _record_hard(run, scenario, assertion.type, passed, code, n_turns, _slowest_turn_seconds(scenario_run))
                 observed.append((assertion.type, passed, code))
 
             # Soft dimensions — ADVISORY (non-gating).
