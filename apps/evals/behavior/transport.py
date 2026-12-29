@@ -79,7 +79,41 @@ DEFAULT_DEADLINE_SECONDS = 50.0
 # worker ceiling.
 PREWARM_DEADLINE_SECONDS = 130.0
 DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+# How long to wait, after a document turn, for the background text extraction to
+# reach the conversation. Without it the approval turn can overtake the document.
+DOCUMENT_SETTLE_SECONDS = 25.0
 _PREWARM_TEXT = "Behavior evaluation pre-warm. Reply with a short acknowledgement."
+
+
+def build_text_pdf(text: str) -> bytes:
+    """A minimal one-page PDF whose text layer is ``text`` (ASCII, one line per line).
+
+    A fresh id is added as a PDF comment: uploads are named by content hash and an
+    already-delivered document is not extracted again, so identical bytes on a second
+    run would never reach the assistant. The comment is not part of the page text.
+    """
+    escaped = [line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") for line in text.strip().splitlines()]
+    drawn = " T* ".join(f"({line}) Tj" for line in escaped)
+    stream = f"BT /F1 12 Tf 16 TL 72 720 Td {drawn} ET".encode("ascii")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Resources << /Font << /F1 5 0 R >> >> >>",
+        b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n% " + uuid.uuid4().hex.encode("ascii") + b"\n")
+    offsets = []
+    for number, body in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    for offset in offsets:
+        out += b"%010d 00000 n \n" % offset
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    return bytes(out)
 
 
 @dataclass
@@ -142,7 +176,7 @@ class BehaviorTransport(Protocol):
         *,
         text: str,
         deadline_seconds: float | None = None,
-        document: bool = False,
+        document_text: str = "",
     ) -> TurnResult: ...
 
 
@@ -237,10 +271,10 @@ class HttpxBehaviorTransport:
         *,
         text: str,
         deadline_seconds: float | None = None,
-        document: bool = False,
+        document_text: str = "",
     ) -> TurnResult:
         if self._channel != "ios":
-            if document:
+            if document_text:
                 return TurnResult(user_text=text, error="document_channel_unsupported")
             return self._send_direct_channel_turn(text=text, deadline_seconds=deadline_seconds)
 
@@ -254,13 +288,8 @@ class HttpxBehaviorTransport:
         # own OpenClaw session (transcript isolation). Absent only if a caller drove
         # a turn without opening a scope — the suite always opens one first.
         post_body = {"client_msg_id": client_msg_id, "text": text}
-        if document:
-            # A tiny magic-valid synthetic PDF is sufficient to exercise the real
-            # attachment ingress + document-turn write gate. The scenario's
-            # synthetic facts stay in the caption, so no fixture content can be
-            # lost to async extraction timing.
-            pdf_bytes = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n" + b"\x00" * 32
-            post_body["document"] = base64.b64encode(pdf_bytes).decode("ascii")
+        if document_text:
+            post_body["document"] = base64.b64encode(build_text_pdf(document_text)).decode("ascii")
         if self._thread_id:
             post_body["thread_id"] = self._thread_id
         started = time.monotonic()
@@ -283,7 +312,7 @@ class HttpxBehaviorTransport:
 
             body = resp.json()
             if str(body.get("status") or "") in _TERMINAL_STATUSES:
-                return self._finalize(result, body)
+                return self._finalize_turn(result, body, client_msg_id=client_msg_id, document=bool(document_text))
 
             deadline = started + turn_deadline
             while True:
@@ -309,12 +338,47 @@ class HttpxBehaviorTransport:
                     continue
                 body = resp.json()
                 if str(body.get("status") or "") in _TERMINAL_STATUSES:
-                    return self._finalize(result, body)
+                    return self._finalize_turn(result, body, client_msg_id=client_msg_id, document=bool(document_text))
             result.error = "timeout"
             return result
         finally:
             if owns_client:
                 client.close()
+
+    def _finalize_turn(self, result: TurnResult, body: dict, *, client_msg_id: str, document: bool) -> TurnResult:
+        self._finalize(result, body)
+        if document and result.ok:
+            self._wait_for_document_delivery(client_msg_id)
+        return result
+
+    def _wait_for_document_delivery(self, client_msg_id: str) -> None:
+        """Wait (bounded) until the extracted document text has reached the thread.
+
+        The extraction task writes a marker beside the stored file once the text was
+        delivered. Best effort: a missing marker or a share error ends the wait and
+        lets the scenario's own checks decide, with a content-free warning.
+        """
+        from apps.orchestrator.azure_client import download_workspace_file
+        from apps.router.models import AppChatMessage
+        from apps.router.pdf_extraction import delivery_marker_path
+
+        if self._tenant is None:
+            return
+        message = AppChatMessage.objects.filter(tenant=self._tenant, client_msg_id=client_msg_id).first()
+        paths = message.stored_attachment_paths if message else []
+        if not paths:
+            logger.warning("behavior transport: document turn stored no attachment")
+            return
+        deadline = time.monotonic() + DOCUMENT_SETTLE_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                if download_workspace_file(str(self._tenant.id), delivery_marker_path(paths[0])) is not None:
+                    return
+            except Exception:  # noqa: BLE001 — a share blip must not fail a turn that already replied
+                logger.warning("behavior transport: document marker read failed")
+                return
+            time.sleep(self._poll_interval)
+        logger.warning("behavior transport: document text not delivered in %.0fs", DOCUMENT_SETTLE_SECONDS)
 
     def _send_direct_channel_turn(self, *, text: str, deadline_seconds: float | None) -> TurnResult:
         """Drive Telegram/LINE marker cases directly against OpenClaw.

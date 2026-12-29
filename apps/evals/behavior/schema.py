@@ -50,7 +50,13 @@ VALID_CHANNELS: frozenset[str] = frozenset({"ios", "telegram", "line"})
 # Optional per-scenario setup hooks (implemented in setups.py, called by the suite
 # right before the scenario is driven). A fixture naming any other hook is
 # rejected at load — a typo must never silently start from a stale state.
-VALID_SETUPS: frozenset[str] = frozenset({"reset_timezone_tokyo"})
+VALID_SETUPS: frozenset[str] = frozenset(
+    {"reset_timezone_tokyo", "clear_lantern_lesson", "clear_atlas_notes", "archive_active_plans"}
+)
+
+# Ceiling for a scenario's own ``turn_deadline_seconds``: scope open + a DB-only
+# setup + one turn must still fit the suite's 140s scenario budget.
+MAX_TURN_DEADLINE_SECONDS = 120
 
 # The placeholder a scenario script uses to plant a fresh per-run marker.
 MARKER_TOKEN = "{{marker}}"
@@ -59,7 +65,18 @@ MARKER_TOKEN = "{{marker}}"
 # the chassis' 64-char cap without truncation-collisions (record() truncates).
 _MAX_ID_LEN = 32
 _ALLOWED_TOP_KEYS = frozenset(
-    {"id", "persona", "script", "hard_assertions", "soft_dimensions", "channel", "document_turns", "setup"}
+    {
+        "id",
+        "persona",
+        "script",
+        "hard_assertions",
+        "soft_dimensions",
+        "channel",
+        "document_turns",
+        "document_text",
+        "setup",
+        "turn_deadline_seconds",
+    }
 )
 
 
@@ -91,6 +108,10 @@ class Scenario:
     document_turns: tuple[int, ...] = ()
     # Name of the per-scenario setup hook to call before driving (None = none).
     setup: str | None = None
+    # Lines printed on the PDF attached to every ``document_turns`` turn.
+    document_text: str = ""
+    # Per-turn poll deadline for legitimately long work (None = the warm default).
+    turn_deadline_seconds: int | None = None
 
     @property
     def uses_marker(self) -> bool:
@@ -216,6 +237,29 @@ def parse_scenario(data: object, *, source: str) -> Scenario:
         "document turns use the attachment-capable iOS control-plane path",
     )
 
+    document_text = data.get("document_text", "")
+    _require(isinstance(document_text, str), source, "'document_text' must be a string")
+    assert isinstance(document_text, str)
+    _require(
+        bool(document_text.strip()) == bool(document_turns),
+        source,
+        "'document_turns' and a non-empty 'document_text' must be given together — a blank PDF "
+        "asks the assistant to read something that is not there",
+    )
+    _require(document_text.isascii(), source, "'document_text' must be ASCII (it is drawn with a built-in PDF font)")
+
+    turn_deadline = data.get("turn_deadline_seconds")
+    _require(
+        turn_deadline is None
+        or (
+            isinstance(turn_deadline, int)
+            and not isinstance(turn_deadline, bool)
+            and 0 < turn_deadline <= MAX_TURN_DEADLINE_SECONDS
+        ),
+        source,
+        f"'turn_deadline_seconds' must be an integer from 1 to {MAX_TURN_DEADLINE_SECONDS}",
+    )
+
     raw_hard = data.get("hard_assertions")
     _require(
         isinstance(raw_hard, list) and len(raw_hard) > 0,
@@ -254,6 +298,8 @@ def parse_scenario(data: object, *, source: str) -> Scenario:
         channel=channel,
         document_turns=document_turns,
         setup=raw_setup,
+        document_text=document_text.strip(),
+        turn_deadline_seconds=turn_deadline,
     )
 
 
