@@ -237,7 +237,7 @@ def _project_context(tenant, membership, today) -> dict:
         p.tenant_id: p.handle
         for p in NeighborProfile.objects.filter(
             tenant_id__in=access.mission_memberships().filter(shared_goal=goal).values("tenant_id")
-        )
+        ).exclude(tenant_id__in=access.blocked_by_viewer_ids(tenant, as_subquery=True))
     }
     steps = {s["id"]: s for s in plan["steps"]}
     # My own private Task behind each step I hold: its description is my notes on it.

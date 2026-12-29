@@ -5,7 +5,11 @@ iOS opens the project, the step, or the ask sheet. Rules:
 
 * Lock-screen privacy: a body carries names and step/project titles only — never a
   note, a counter-offer reason, or assistant text.
-* Respect ``SharedGoalMembership.muted`` and friends blocks; never push the actor.
+* Respect ``SharedGoalMembership.muted``; never push the actor.
+* A block hides the person, never the state of the work. Between two people where
+  either blocked the other, news about the work goes out as ``nameless``: fixed words,
+  no name, and no title (the other person may have written it). Everything personal
+  (notes, questions, invitations) stays silent.
 * Off the request thread (after commit) and best-effort: a push failure never breaks
   the write that caused it.
 """
@@ -65,9 +69,20 @@ def _name(tenant_id) -> str:
 
 
 def _deliver(
-    memberships, *, ptype: str, body: str, mission_id, step_id=None, actor_tenant_id=None, answer=None, collapse_id=None
+    memberships,
+    *,
+    ptype: str,
+    body: str,
+    mission_id,
+    step_id=None,
+    actor_tenant_id=None,
+    answer=None,
+    collapse_id=None,
+    nameless: str | None = None,
 ) -> int:
-    """Synchronous core (tests call it directly). Returns how many users were pushed."""
+    """Synchronous core (tests call it directly). Returns how many users were pushed.
+    ``nameless`` is what someone blocked from the actor (either way) hears instead of
+    ``body``; without it they hear nothing."""
     from apps.common.apns import apns_configured
 
     if not apns_configured():
@@ -91,14 +106,17 @@ def _deliver(
     if step_id:
         extra["step_id"] = str(step_id)
     for membership in memberships:
-        if membership.muted or membership.tenant_id == actor_tenant_id or membership.tenant_id in blocked:
+        if membership.muted or membership.tenant_id == actor_tenant_id:
+            continue
+        text = nameless if membership.tenant_id in blocked else body
+        if text is None:
             continue
         try:
             if not needs_attention and _tenant_allowed(membership.tenant, "PROJECT_QUIET_PUSH_TENANT_IDS"):
                 continue
             _push_to_user_devices(
                 membership.user,
-                body=body,
+                body=text,
                 thread_id=None,
                 collapse_id=(collapse_id or f"{ptype}-{step_id or mission_id}")[:64],
                 content_available=True,
@@ -221,18 +239,19 @@ def notify_step_ask(goal, step, membership_ids, actor_tenant) -> None:
             mission_id=goal.id,
             step_id=step.id,
             actor_tenant_id=actor_tenant.id,
+            nameless="Someone asked you to take a step in a shared project.",
         )
 
     _dispatch(fn)
 
 
 def _change_members(goal, ids, actor_id):
-    """Only eligible targets should consume a ten-minute window."""
+    """Only eligible targets should consume a ten-minute window. These pushes name
+    nobody and nothing, so a block makes no difference."""
     from . import access
 
-    excluded = access.blocked_counterpart_ids(actor_id) | {actor_id}
     for member in _members(goal, ids=ids, statuses=("active", "invited")):
-        if member.muted or member.tenant_id in excluded:
+        if member.muted or member.tenant_id == actor_id:
             continue
         if member.status == "invited":
             try:
@@ -340,6 +359,13 @@ _ANSWER_TEXT = {
     "no": "can’t take “{title}” this time",
     "other": "can’t take “{title}” — maybe someone else can",
 }
+_NAMELESS_ANSWER = {
+    "yes": "A step you asked about has someone on it now.",
+    "dates": "New dates were suggested for a step you asked about.",
+    "smaller": "Someone can take part of a step you asked about.",
+    "no": "A step you asked about still needs someone.",
+    "other": "A step you asked about still needs someone.",
+}
 
 
 def notify_step_answer(goal, step, answer: str, responder_tenant, asker_tenant_id) -> None:
@@ -366,6 +392,7 @@ def notify_step_answer(goal, step, answer: str, responder_tenant, asker_tenant_i
             step_id=step.id,
             actor_tenant_id=responder_tenant.id,
             answer=answer,
+            nameless=_NAMELESS_ANSWER.get(answer),
         )
 
     _dispatch(fn)
@@ -395,6 +422,7 @@ def notify_step_unblocked(goal, step_id, blocker_title: str, actor_tenant) -> No
             mission_id=goal.id,
             step_id=step.id,
             actor_tenant_id=actor_tenant.id if actor_tenant else None,
+            nameless="You can start your next step. Everything before it is done.",
         )
 
     _dispatch(fn)
@@ -409,6 +437,7 @@ def notify_milestone_reached(goal, milestone_title: str, actor_tenant) -> None:
             body=body,
             mission_id=goal.id,
             actor_tenant_id=actor_tenant.id if actor_tenant else None,
+            nameless="A shared project reached a milestone.",
         )
 
     _dispatch(fn)
@@ -440,6 +469,9 @@ def notify_stepped_back(goal, steps, actor_tenant) -> None:
             mission_id=goal.id,
             step_id=step_id,
             actor_tenant_id=actor_tenant.id,
+            nameless="A step in a shared project is open again."
+            if len(titles) == 1
+            else f"{len(titles)} steps in a shared project are open again.",
         )
 
     _dispatch(fn)
@@ -464,6 +496,7 @@ def notify_member_left(goal, actor_tenant, *, released_count: int, heir_membersh
                 body=f"{who} left “{title}”{tail}.{extra}",
                 mission_id=goal.id,
                 actor_tenant_id=actor_tenant.id,
+                nameless=f"Someone left a shared project{tail}.{extra}",
             )
 
     _dispatch(fn)
@@ -478,6 +511,7 @@ def notify_now_owner(goal, membership_id, actor_tenant) -> None:
             body=body,
             mission_id=goal.id,
             actor_tenant_id=actor_tenant.id,
+            nameless="You’re helping look after a shared project now.",
         )
 
     _dispatch(fn)
@@ -509,6 +543,7 @@ def notify_step_needs_look(goal, step, actor_tenant) -> None:
             mission_id=goal.id,
             step_id=step.id,
             actor_tenant_id=actor_tenant.id,
+            nameless="A finished step in a shared project needs a look.",
         )
 
     _dispatch(fn)
@@ -526,6 +561,7 @@ def notify_step_confirmed(goal, step, actor_tenant) -> None:
             mission_id=goal.id,
             step_id=step.id,
             actor_tenant_id=actor_tenant.id,
+            nameless="A step you finished got its second look. It’s done.",
         )
 
     _dispatch(fn)
@@ -560,6 +596,7 @@ def notify_finish_ask(goal, actor_tenant) -> None:
             body=body,
             mission_id=goal.id,
             actor_tenant_id=actor_tenant.id,
+            nameless="Every step in a shared project is done. You can mark it finished.",
         )
 
     _dispatch(fn)

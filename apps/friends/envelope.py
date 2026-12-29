@@ -129,9 +129,14 @@ def _handles_plan(tenant, edges, sparks) -> ReadPlan:
 
 
 def _creator_handles(tenant, memberships):
-    """``(tenant_id, handle)`` of whoever started the projects ``tenant`` did not."""
+    """``(tenant_id, handle)`` of whoever started the projects ``tenant`` did not,
+    leaving out anyone ``tenant`` blocked."""
     creators = {m.shared_goal.created_by_id for m in memberships} - {tenant.id}
-    return NeighborProfile.objects.filter(tenant_id__in=creators).values_list("tenant_id", "handle")
+    return (
+        NeighborProfile.objects.filter(tenant_id__in=creators)
+        .exclude(tenant_id__in=access.blocked_by_viewer_ids(tenant, as_subquery=True))
+        .values_list("tenant_id", "handle")
+    )
 
 
 @register_section(

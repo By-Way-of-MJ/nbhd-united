@@ -291,13 +291,13 @@ class ProjectPushRecipientsTests(TestCase):
         self.assert_recipients("step_cancelled", "holder", "asked", "pending")
 
     @override_settings(PROJECT_QUIET_PUSH_TENANT_IDS="")
-    def test_cancellation_still_respects_mute_and_blocks_at_delivery(self):
+    def test_cancellation_respects_mute_at_delivery_and_a_block_hides_nothing_nameless(self):
         with self.captureOnCommitCallbacks(execute=True):
             projects.delete_step(self.owner, self.goal.pk, self.step.pk)
             SharedGoalMembership.objects.filter(pk=self.members["asked"].pk).update(muted=True)
             edge = self.owner.waves_sent.get(addressee=self.members["holder"].tenant)
             services.respond_to_wave(self.owner, edge.pk, "block")
-        self.assert_recipients("step_cancelled", "pending")
+        self.assert_recipients("step_cancelled", "pending", "holder")
 
     def test_edit_rechecks_targets_and_does_not_pick_up_later_asks(self):
         with self.captureOnCommitCallbacks(execute=True):

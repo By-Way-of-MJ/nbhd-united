@@ -135,6 +135,8 @@ MATRIX = (
     Route("invite", "POST", M + "members/", OWNERS, {"member_friendship_ids": ["{edge}"]}),
     Route("remove", "POST", M + "members/{membership_id}/remove/", OWNERS, VERSION),
     Route("cancel", "POST", M + "members/{membership_id}/cancel-invite/", OWNERS, VERSION),
+    Route("block-options", "GET", M + "members/{membership_id}/block/", ACTIVE),
+    Route("block", "POST", M + "members/{membership_id}/block/", ACTIVE),
     Route("finish", "POST", M + "finish/", OWNERS, VERSION),
     Route("ask-finish", "POST", M + "ask-finish/", ("member",)),
     Route("reopen-project", "POST", M + "reopen/", OWNERS, VERSION),

@@ -88,7 +88,8 @@ class UnblockView(FriendsView):
     def post(self, request, friendship_id):
         tenant = self.get_tenant(request)
         edge = services.unblock(tenant, friendship_id)
-        return Response({"friendship_id": str(edge.id), "status": edge.status})
+        # Always the same answer: the edge itself stays blocked if they blocked me too.
+        return Response({"friendship_id": str(edge.id), "status": "revoked"})
 
 
 class ProfileView(FriendsView):

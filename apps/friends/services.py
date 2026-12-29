@@ -318,16 +318,51 @@ def respond_to_wave(tenant, friendship_id, action: str) -> Friendship:
         return edge
 
     if action == "block":
-        if edge.status == Friendship.Status.BLOCKED:
-            return edge  # idempotent
-        edge.status = Friendship.Status.BLOCKED
-        edge.blocked_by = tenant
-        edge.responded_at = now
-        edge.save(update_fields=["status", "blocked_by", "responded_at"])
-        _purge_absorbed_between(tenant.id, _edge_other_party_id(edge, tenant.id))  # PR10: block = purge now
-        return edge
+        return _block_edge(tenant, edge.id)
 
     raise ValidationError("Unknown action.")
+
+
+@transaction.atomic
+def _block_edge(tenant, edge_id) -> Friendship:
+    """Record ``tenant``'s own block on the edge. Idempotent. If the other side
+    blocked first, both now stand, and nothing tells ``tenant`` about theirs."""
+    edge = Friendship.objects.select_for_update().get(id=edge_id)
+    now = timezone.now()
+    if edge.status == Friendship.Status.BLOCKED:
+        if edge.blocked_by_id != tenant.id and edge.also_blocked_at is None:
+            edge.also_blocked_at = now
+            edge.save(update_fields=["also_blocked_at"])
+        return edge
+    edge.status = Friendship.Status.BLOCKED
+    edge.blocked_by = tenant
+    edge.also_blocked_at = None
+    edge.responded_at = now
+    edge.save(update_fields=["status", "blocked_by", "also_blocked_at", "responded_at"])
+    _purge_absorbed_between(tenant.id, _edge_other_party_id(edge, tenant.id))  # PR10: block = purge now
+    return edge
+
+
+def block_person(tenant, user, other) -> Friendship:
+    """Block someone who may never have been a neighbor, so the pair may have no edge
+    yet. The caller has already established that ``tenant`` may see ``other``."""
+    pair = compute_pair_key(tenant.id, other.id)
+    edge = Friendship.objects.filter(pair_key=pair).first()
+    if edge is None:
+        try:
+            with transaction.atomic():
+                return Friendship.objects.create(
+                    requester=tenant,
+                    addressee=other,
+                    requested_by=user,
+                    requested_via="project",
+                    status=Friendship.Status.BLOCKED,
+                    blocked_by=tenant,
+                    responded_at=timezone.now(),
+                )
+        except IntegrityError:  # a wave or a block landed first
+            edge = Friendship.objects.get(pair_key=pair)
+    return _block_edge(tenant, edge.id)
 
 
 def _edge_other_party_id(edge, tenant_id):
@@ -345,15 +380,25 @@ def _purge_absorbed_between(a_id, b_id) -> None:
     ).update(purged_at=timezone.now())
 
 
+@transaction.atomic
 def unblock(tenant, friendship_id) -> Friendship:
-    """Lift a block. ONLY the blocker (``blocked_by``) may unblock; a non-party or
-    the blocked side gets 404 (no-reveal — the block was never disclosed to them).
-    Flips to ``revoked`` (NOT accepted): the relationship must be re-waved to
-    resume, so unblocking never silently restores a connection. Idempotent."""
+    """Lift ``tenant``'s own block; a non-party or the blocked side gets 404
+    (no-reveal — the block was never disclosed to them). Flips to ``revoked`` (NOT
+    accepted): the relationship must be re-waved to resume, so unblocking never
+    silently restores a connection. If the other side blocked too, theirs stays."""
     edge = _load_edge_for_party(tenant, friendship_id)
-    if edge.status != Friendship.Status.BLOCKED or edge.blocked_by_id != tenant.id:
+    edge = Friendship.objects.select_for_update().get(id=edge.id)
+    first = edge.blocked_by_id == tenant.id
+    if edge.status != Friendship.Status.BLOCKED or not (first or edge.also_blocked_at):
         # Not a block this tenant owns — don't confirm one exists.
         raise NotFound("No such block.")
+    if edge.also_blocked_at:
+        if first:
+            edge.blocked_by_id = _edge_other_party_id(edge, tenant.id)
+            edge.responded_at = edge.also_blocked_at
+        edge.also_blocked_at = None
+        edge.save(update_fields=["blocked_by", "responded_at", "also_blocked_at"])
+        return edge
     edge.status = Friendship.Status.REVOKED
     edge.blocked_by = None
     edge.revoked_at = timezone.now()
@@ -504,18 +549,24 @@ def _profile_public(profile) -> dict:
 
 
 def blocked_list(tenant) -> list[dict]:
-    """Neighbors THIS tenant has blocked (``blocked_by == tenant``) — the iOS
-    Settings Blocked-list. Only the blocker sees their own blocks."""
-    edges = list(Friendship.objects.filter(blocked_by=tenant, status=Friendship.Status.BLOCKED))
+    """People THIS tenant has blocked — the iOS Settings Blocked-list. Only the
+    blocker sees their own blocks."""
+    edges = list(
+        Friendship.objects.filter(
+            Q(blocked_by=tenant) | Q(Q(requester=tenant) | Q(addressee=tenant), also_blocked_at__isnull=False),
+            status=Friendship.Status.BLOCKED,
+        )
+    )
     other_ids = {(e.addressee_id if e.requester_id == tenant.id else e.requester_id): e for e in edges}
     profiles = {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in=other_ids.keys())}
     out = []
     for other_id, edge in other_ids.items():
+        blocked_at = edge.responded_at if edge.blocked_by_id == tenant.id else edge.also_blocked_at
         out.append(
             {
                 "friendship_id": str(edge.id),
                 **_profile_public(profiles.get(other_id)),
-                "blocked_at": edge.responded_at.isoformat() if edge.responded_at else None,
+                "blocked_at": blocked_at.isoformat() if blocked_at else None,
             }
         )
     return out
@@ -750,6 +801,7 @@ def _open_project_asks(tenant):
         return []
     return (
         access.my_open_project_asks(tenant)
+        .annotate(asker_hidden=Q(asked_by_id__in=access.blocked_by_viewer_ids(tenant, as_subquery=True)))
         .select_related("step", "step__shared_goal")
         .order_by(F("asked_at").desc(nulls_last=True))[:20]
     )
@@ -763,6 +815,7 @@ def _project_ask_moments(asks, profiles, *, since=None) -> list[dict]:
         if since is not None and stamp <= since:
             continue
         asker = profiles.get(row.asked_by_id)
+        name = asker.display_name if asker and asker.display_name else "A neighbor"
         out.append(
             {
                 "id": f"project_ask:{row.id}",
@@ -773,7 +826,8 @@ def _project_ask_moments(asks, profiles, *, since=None) -> list[dict]:
                 "step_id": str(row.step_id),
                 "project_title": row.step.shared_goal.title,
                 "step_title": row.step.title,
-                "asked_by_name": asker.display_name if asker and asker.display_name else "A neighbor",
+                # I blocked them: the step still needs my answer, so only the name goes.
+                "asked_by_name": "Someone" if row.asker_hidden else name,
             }
         )
     return out

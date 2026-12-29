@@ -94,6 +94,9 @@ class Friendship(models.Model):
     pair_key = models.CharField(max_length=73, unique=True, editable=False)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     blocked_by = models.ForeignKey(Tenant, on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    # Set when the OTHER side blocked too. Each side's block is their own: lifting
+    # one leaves the second standing, and neither is told about the other's.
+    also_blocked_at = models.DateTimeField(null=True, blank=True)
     requested_via = models.CharField(max_length=16, default="handle")  # handle | link | qr | referral
     invite = models.ForeignKey("FriendInvite", on_delete=models.SET_NULL, null=True, blank=True)
     invite_note = models.CharField(max_length=280, blank=True)

@@ -70,7 +70,11 @@ class CrewTest(TestCase):
         garden = _project("Garden", self.me, self.maya, self.sam)
         maya, sam = self.home()["crew"]
         self.assertEqual((maya["display_name"], maya["friendship_id"]), ("Maya", str(self.edge.id)))
-        self.assertEqual(maya["projects"], [{"mission_id": str(garden.id), "title": "Garden"}])
+        membership = garden.memberships.get(tenant=self.maya)
+        self.assertEqual(
+            maya["projects"],
+            [{"mission_id": str(garden.id), "title": "Garden", "membership_id": str(membership.id)}],
+        )
         # In the project through someone else: crew, with a handle to wave at, but no edge.
         self.assertEqual((sam["friendship_id"], sam["handle"]), (None, "sam"))
         self.assertEqual(_names(self.home(self.sam)["crew"]), ["Maya", "Me"])
@@ -120,13 +124,16 @@ class CrewTest(TestCase):
         self.assertEqual((_names(home["crew"]), home["crew_invited"]), (["Maya"], []))
         self.assertEqual([p["title"] for p in home["crew"][0]["projects"]], ["Garden"])
 
-    def test_a_block_hides_both_from_each_other(self):
+    def test_a_block_hides_the_person_from_whoever_blocked_and_gives_nothing_away(self):
         _project("Garden", self.me, self.maya, self.sam)
         self.edge.status = Friendship.Status.BLOCKED
         self.edge.blocked_by = self.maya
         self.edge.save()
-        self.assertEqual(_names(self.home()["crew"]), ["Sam"])
         self.assertEqual(_names(self.home(self.maya)["crew"]), ["Sam"])
+        # Still in the project together, so vanishing from my list would tell me.
+        maya, sam = self.home()["crew"]
+        self.assertEqual((maya["display_name"], maya["friendship_id"]), ("Maya", None))
+        self.assertEqual(sam["display_name"], "Sam")
 
     def test_other_peoples_projects_never_show(self):
         _project("Private", self.maya, self.sam)

@@ -170,6 +170,31 @@ def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QueryS
     return ids if as_subquery else set(ids)
 
 
+def blocked_by_viewer_ids(viewer_tenant, *, as_subquery=False) -> set | QuerySet:
+    """Tenant ids the viewer blocked THEMSELVES. A project shows its blocker "someone
+    else" in place of these people. The blocked side still sees the blocker's name:
+    if it vanished there too, the block would give itself away."""
+    vid = _tenant_id(viewer_tenant)
+    ids = Friendship.objects.filter(
+        Q(blocked_by_id=vid) | Q(Q(requester_id=vid) | Q(addressee_id=vid), also_blocked_at__isnull=False),
+        status=Friendship.Status.BLOCKED,
+    ).values_list(Case(When(requester_id=vid, then="addressee_id"), default="requester_id"), flat=True)
+    return ids if as_subquery else set(ids)
+
+
+def standing_block(viewer_tenant, mission_id, membership_id) -> Friendship | None:
+    """My own block on someone from a project I was once in, or None. Lets the request
+    that blocked them and left the project be sent again after a lost answer."""
+    vid = _tenant_id(viewer_tenant)
+    rows = mission_memberships().filter(shared_goal_id=mission_id)
+    other_id = rows.filter(pk=membership_id).exclude(tenant_id=vid).values_list("tenant_id", flat=True).first()
+    if other_id is None or not rows.filter(tenant_id=vid).exists():
+        return None
+    if other_id not in blocked_by_viewer_ids(vid):
+        return None
+    return Friendship.objects.get(pair_key=compute_pair_key(vid, other_id))
+
+
 def _is_blocked_pair(a_id, b_id) -> bool:
     """True iff a ``blocked`` edge exists between the two tenants (either who)."""
     edge = Friendship.objects.filter(pair_key=compute_pair_key(a_id, b_id)).first()
@@ -319,11 +344,12 @@ def neighbor_spark_details(viewer_tenant, edge, snapshots) -> tuple[dict, object
 
 def crew_plan(viewer_tenant, my_memberships) -> ReadPlan:
     """The people in my unfinished projects: ``(crew, invited)``, each
-    ``{tenant_id: [{mission_id, title}]}``, projects by title.
+    ``{tenant_id: [{mission_id, title, membership_id}]}``, projects by title.
 
     Crew = joined an active project I have also joined, so it always goes both ways.
     Invited = people *I* invited who haven't answered, unless they are crew already.
-    Someone blocked in either direction appears in neither."""
+    People I blocked appear in neither. Someone who blocked ME stays (they are still in
+    the project): dropping out of this list would tell me about it."""
     viewer_id = _tenant_id(viewer_tenant)
     mine = my_memberships.filter(shared_goal__status=SharedGoal.Status.ACTIVE).values("shared_goal_id")
     rows = (
@@ -331,15 +357,17 @@ def crew_plan(viewer_tenant, my_memberships) -> ReadPlan:
             Q(status="active") | Q(status="invited", invited_by_id=viewer_id), shared_goal_id__in=mine
         )
         .exclude(tenant_id=viewer_id)
-        .exclude(tenant_id__in=blocked_counterpart_ids(viewer_id, as_subquery=True))
+        .exclude(tenant_id__in=blocked_by_viewer_ids(viewer_id, as_subquery=True))
         .order_by("shared_goal__title", "shared_goal_id")
-        .values_list("tenant_id", "status", "shared_goal_id", "shared_goal__title")
+        .values_list("tenant_id", "status", "shared_goal_id", "shared_goal__title", "id")
     )
     yield [rows]
     crew: dict = defaultdict(list)
     invited: dict = defaultdict(list)
-    for tenant_id, status, goal_id, title in rows:
-        (crew if status == "active" else invited)[tenant_id].append({"mission_id": str(goal_id), "title": title})
+    for tenant_id, status, goal_id, title, membership_id in rows:
+        (crew if status == "active" else invited)[tenant_id].append(
+            {"mission_id": str(goal_id), "title": title, "membership_id": str(membership_id)}
+        )
     return dict(crew), {tenant_id: goals for tenant_id, goals in invited.items() if tenant_id not in crew}
 
 
@@ -1868,6 +1896,12 @@ def _bind_children(actor, action, scope, grant):
                 raise Forbidden("Only the author can edit this note.")
             if member.role != "owner" or (note["author__role"] == "owner" and note["author__status"] == "active"):
                 raise Forbidden("You cannot delete this person's note.")
+    elif action in {A.BLOCK_OPTIONS, A.BLOCK}:
+        # Anyone in the project's roster but me, whatever became of their membership.
+        grant.target = _item(
+            mission_memberships().filter(shared_goal=goal).exclude(tenant_id=member.tenant_id),
+            scope.get("membership_id"),
+        )
     elif action in {A.REMOVE, A.CANCEL, A.PROMOTE}:
         targets = mission_memberships().filter(shared_goal=goal)
         if action == A.PROMOTE:
@@ -2436,6 +2470,12 @@ def _step_snapshot_fields(row):
     return fields
 
 
+# Someone the viewer blocked, inside a project they still share: hide the person,
+# never the state of the work. App versions without ``hidden`` show the name as is.
+HIDDEN_NAME = "Someone else"
+HIDDEN_PERSON = {"handle": None, "display_name": HIDDEN_NAME, "hue": 210, "photo_url": None, "hidden": True}
+
+
 @planned
 def project_snapshot(goal, *, viewer) -> ReadPlan:
     """Eager control-plane data; mute and archive preferences are private to the viewer.
@@ -2446,9 +2486,10 @@ def project_snapshot(goal, *, viewer) -> ReadPlan:
     blocked = blocked_counterpart_ids(viewer, as_subquery=True)
     visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     memberships = mission_memberships().filter(shared_goal=goal)
-    members = memberships.annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id))).values(
-        "id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked"
-    )
+    members = memberships.annotate(
+        finish_asked=Exists(recent_finish_asks(goal, viewer_id)),
+        hidden=Q(tenant_id__in=blocked_by_viewer_ids(viewer, as_subquery=True)),
+    ).values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked", "hidden")
     assignments = project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
     milestone_rows = project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
     profile_rows = NeighborProfile.objects.filter(tenant_id__in=memberships.values("tenant_id"))
@@ -2506,6 +2547,8 @@ def project_snapshot(goal, *, viewer) -> ReadPlan:
             "hue": profile.avatar_hue if profile else 210,
             "photo_url": photo_url(profile),
         }
+        if member["hidden"]:
+            person.update(HIDDEN_PERSON)
         if member["id"] == viewer_membership_id:
             person.update(
                 muted=member["muted"],
