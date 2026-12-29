@@ -31,7 +31,9 @@ _PREPARE_DEADLINE_S = 5.0
 # gives them a longer limit, see ``patient_reads``.
 LONG_TEXT_BYTES = 8192
 DEFAULT_LONG_DEADLINE_S = 90.0
-_patient: ContextVar[bool] = ContextVar("pii_patient_reads", default=False)
+# Azure ends a request after 240 seconds. A scheduled run stops reading before that.
+PATIENT_RUN_LIMIT_S = 225.0
+_patient_until: ContextVar[float | None] = ContextVar("pii_patient_reads_until", default=None)
 _BREAKER_FAILURE_LIMIT = 3
 _BREAKER_OPEN_S = 30.0
 _SERVER_ERRORS = {
@@ -92,13 +94,14 @@ def patient_reads():
 
     Only for a scheduled job, where nobody waits. Other background callers can
     run inside a web request, so they keep the normal limit; a text they could
-    not finish is reported as unchecked and the sweep picks it up.
+    not finish is reported as unchecked and the sweep picks it up. No read goes on
+    past ``PATIENT_RUN_LIMIT_S``, counted from the start of the block.
     """
-    token = _patient.set(True)
+    token = _patient_until.set(time.monotonic() + PATIENT_RUN_LIMIT_S)
     try:
         yield
     finally:
-        _patient.reset(token)
+        _patient_until.reset(token)
 
 
 def _remaining(deadline: float) -> float:
@@ -350,11 +353,13 @@ class SharedPiiPipeline:
             raise SharedPiiError("shared detector request exceeds byte cap", outcome="too_large")
         if not background:
             request_budget = self.deadline_s
-        elif _patient.get() and is_long_text(text):
+        elif _patient_until.get() is not None and is_long_text(text):
             request_budget = _env_float("PII_BACKGROUND_LONG_DEADLINE_S", DEFAULT_LONG_DEADLINE_S)
         else:
             request_budget = _env_float("PII_BACKGROUND_DEADLINE_S", 30.0)
         own_deadline = time.monotonic() + request_budget
+        if background and (until := _patient_until.get()) is not None:
+            own_deadline = min(own_deadline, until)
         deadline = own_deadline if deadline is None else min(deadline, own_deadline)
         response = self._exchange(
             {

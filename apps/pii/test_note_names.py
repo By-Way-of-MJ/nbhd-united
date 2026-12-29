@@ -1,6 +1,7 @@
 """New people's names in assistant-written notes are hidden for listed tenants only."""
 
 import re
+import time
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -156,6 +157,15 @@ class NoteNamesTests(TestCase):
             with patch("apps.pii.repair_sweep.author_text") as call:
                 self.sweep(row)
             call.assert_not_called()
+
+    def test_a_note_that_does_not_fit_now_waits_for_the_next_run(self):
+        row = self.note("Kenji\n" + "long line\n" * 1500)  # 4 parts, read three times: 120 seconds
+        with self.on(), override_settings(PII_REPAIR_BUDGET_SECONDS=120):
+            self.tenant.refresh_from_db()
+            with patch("apps.pii.repair_sweep.author_text") as call:
+                repair_tenant(self.tenant, deadline=time.monotonic() + 10, alert=False)
+                call.assert_not_called()
+            self.assertTrue(self.sweep(row)["people_checked"])
 
     def test_only_the_sweep_over_notes_hides_people(self):
         with self.on():
