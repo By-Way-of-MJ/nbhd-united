@@ -18,6 +18,7 @@ from django.db.models import Case, IntegerField, Q, Value, When
 from django.utils import timezone
 
 from apps.fuel.authoring import logged_actuals_paths, restore_logged_actuals
+from apps.pii import note_names
 from apps.pii.alerts import send_rate_alert
 from apps.pii.authoring import _aggregate_json_receipts, author_json_paths, author_text
 from apps.pii.shared_client import is_long_text, patient_reads
@@ -201,6 +202,7 @@ def _author_json_chunk(
             field=field,
             live=False,
             model_label=model_label,
+            **({"hide_people": True} if note_names.enabled(tenant, model_label) else {}),
         )
         texts_authored += 1
         leaf_receipts.append(authored.receipt)
@@ -343,6 +345,37 @@ def _repair_query(fields: tuple[str, ...], receipts_field: str) -> Q:
     return query
 
 
+def _reopened(receipt: Any) -> Any:
+    """A note that was given up on over a possible name gets a fresh set of tries.
+
+    Only for tenants whose new names are hidden, and only until the note has been
+    read that way once.
+    """
+    if (
+        isinstance(receipt, dict)
+        and receipt.get("state") == "terminal"
+        and receipt.get("terminal_from") == "residual"
+        and not receipt.get("people_checked")
+    ):
+        kept = {k: v for k, v in receipt.items() if k not in ("repair_attempts", "terminal_from", "terminal_reason")}
+        return {**kept, "state": "residual"}
+    return receipt
+
+
+def _reopen_query(fields: tuple[str, ...], receipts_field: str) -> Q:
+    query = Q()
+    for field in fields:
+        path = f"{receipts_field}__{field}"
+        query |= Q(
+            **{
+                f"{path}__state": "terminal",
+                f"{path}__terminal_from": "residual",
+                f"{path}__people_checked__isnull": True,
+            }
+        )
+    return query
+
+
 def _receipt_state_query(fields: tuple[str, ...], receipts_field: str, state: str) -> Q:
     query = Q()
     for field in fields:
@@ -389,9 +422,13 @@ def repair_tenant(
     for store in _rotated_stores(store_offset):
         if remaining_rows <= 0 or budget.remaining <= 0:
             break
+        hide_people = note_names.enabled(tenant, store.model_label)
+        wanted = _repair_query(store.receipt_fields, store.receipts_field)
+        if hide_people:
+            wanted |= _reopen_query(store.receipt_fields, store.receipts_field)
         rows = (
             store.model.objects.filter(tenant=tenant)
-            .filter(_repair_query(store.receipt_fields, store.receipts_field))
+            .filter(wanted)
             .annotate(
                 _repair_priority=Case(
                     When(
@@ -412,6 +449,8 @@ def repair_tenant(
             snapshot = _source_snapshot(row, store)
             receipts = copy.deepcopy(getattr(row, store.receipts_field, {}) or {})
             original_receipts = copy.deepcopy(receipts)
+            if hide_people:
+                receipts = {field: _reopened(receipt) for field, receipt in receipts.items()}
             changed_fields: list[str] = []
             attempted_fields: list[str] = []
             repaired_fields = 0
@@ -438,6 +477,7 @@ def repair_tenant(
                         field=field,
                         live=False,
                         model_label=store.model_label,
+                        **({"hide_people": True} if hide_people else {}),
                     )
                 except Exception:
                     totals["errors"] += 1

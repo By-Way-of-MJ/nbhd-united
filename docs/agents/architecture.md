@@ -182,6 +182,17 @@ sweep runs inside `patient_reads()`, which gives texts over 8,192 bytes
 `PII_BACKGROUND_LONG_DEADLINE_S` (90 seconds). It starts such a text only in the first
 20 seconds of a run, so two checks still end before Azure's 240-second request limit.
 
+**New names in assistant-written notes** are hidden only for tenants in
+`PII_NOTE_NAMES_TENANT_IDS`, and only by the hourly sweep over the four note stores
+(`apps/pii/note_names.py`). Everyone else keeps the old rule: a new name is flagged
+(`residual`), not hidden. Listed tenants' notes are also read line by line, because one
+full read misses more names and joins neighbours. Only people are hidden, never places,
+the owner's own name, or a one-word name that is also an everyday word ("Will"): hiding
+that would rewrite the word in every note. New entries carry `minted_from: "note"` and
+`minted_at`, so they can be counted or undone. Notes given up on earlier over a possible
+name are read once more. The deploy workflow sets the list; the repository variable of
+the same name overrides it (`none` switches it off at the next release).
+
 Shared foreground/ephemeral requests retain the 5-second client limit and caller
 deadline clamp. `PII_BACKGROUND_DEADLINE_S=30` sets a separate per-request limit
 for background calls, still clamped by any shorter caller deadline. Background
