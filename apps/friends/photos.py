@@ -31,6 +31,9 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_PIXELS = 40_000_000
 MIN_SIDE = 96
 OUTPUT_SIDE = 512
+# The upload's bytes pick the native decoder, so only everyday photo types are
+# tried. JPEG also covers MPO, which some phones write for depth photos.
+ALLOWED_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP")
 MODERATION_MODEL = "omni-moderation-latest"
 
 
@@ -55,11 +58,11 @@ def normalize(raw: bytes, *, note=False) -> bytes:
     if len(raw) > MAX_UPLOAD_BYTES:
         raise ValidationError("That photo is too large. Please choose one under 10 MB.")
     try:
-        with Image.open(io.BytesIO(raw)) as probe:
+        with Image.open(io.BytesIO(raw), formats=ALLOWED_FORMATS) as probe:
             if probe.width * probe.height > MAX_PIXELS:
                 raise ValidationError("That photo is too large. Try a smaller one.")
             probe.verify()
-        image = Image.open(io.BytesIO(raw))
+        image = Image.open(io.BytesIO(raw), formats=ALLOWED_FORMATS)
         image.load()
     except Image.DecompressionBombError as exc:
         raise ValidationError("That photo is too large. Try a smaller one.") from exc
