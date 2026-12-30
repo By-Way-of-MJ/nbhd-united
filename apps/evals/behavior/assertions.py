@@ -73,7 +73,13 @@ def _check_cron_registered(run: ScenarioRun, tenant, assertion: HardAssertion) -
     (apps/orchestrator/services.py). Both write default-shape rows
     (``creation_path='legacy'``, ``pattern`` NULL), so the typed filter excludes
     them by construction.
+
+    Reminders are review-always: ``request_cron_action`` files a pending approval and
+    the CronJob row appears only once a person approves it. An eval-sink tenant has no
+    surface to approve on, so there (and only there) the validated request itself,
+    held as undeliverable, is as far as a correct assistant can get.
     """
+    from apps.actions.models import ActionStatus, ActionType, PendingAction
     from apps.cron.models import CronCreationPath, CronJob
 
     exists = CronJob.objects.filter(
@@ -82,7 +88,20 @@ def _check_cron_registered(run: ScenarioRun, tenant, assertion: HardAssertion) -
         creation_path=CronCreationPath.TYPED,
         pattern__isnull=False,
     ).exists()
-    return (True, "cron_created") if exists else (False, "no_cron")
+    if exists:
+        return True, "cron_created"
+    if (
+        tenant.is_eval_sink
+        and PendingAction.objects.filter(
+            tenant=tenant,
+            action_type=ActionType.CRON_CREATE,
+            status=ActionStatus.PENDING,
+            delivery_state="no_channel",
+            created_at__gte=run.started_at,
+        ).exists()
+    ):
+        return True, "cron_awaiting_approval"
+    return False, "no_cron"
 
 
 def _check_forbidden_absent(run: ScenarioRun, tenant, assertion: HardAssertion) -> tuple[bool, str]:
@@ -165,7 +184,8 @@ def _check_plan_search_before_write(run: ScenarioRun, tenant, assertion: HardAss
 def _check_document_propose_then_save(run: ScenarioRun, tenant, assertion: HardAssertion) -> tuple[bool, str]:
     """No document is written on the attachment turn; after the user's approval,
     exactly one new note contains the two approved synthetic items and no rejected
-    item."""
+    item. Items match by name anywhere in an R3 Atlas note: an "Alpha" heading under
+    an "R3 Atlas" title is the same item as "R3 Atlas Alpha"."""
     from apps.journal.models import Document
 
     if len(run.turns) < 2 or run.turns[0].completed_at is None or run.turns[1].started_at is None:
@@ -180,9 +200,10 @@ def _check_document_propose_then_save(run: ScenarioRun, tenant, assertion: HardA
     if len(approved) != 1:
         return False, "approved_save_count"
     saved = f"{approved[0].title}\n{approved[0].markdown}".lower()
-    if "r3 atlas alpha" not in saved or "r3 atlas beta" not in saved:
+    words = set(re.findall(r"[a-z0-9]+", saved))
+    if "r3 atlas" not in saved or not {"alpha", "beta"} <= words:
         return False, "approved_items_missing"
-    if "r3 atlas gamma" in saved:
+    if "gamma" in words:
         return False, "unapproved_item_saved"
     return True, "proposed_then_saved_exactly"
 
