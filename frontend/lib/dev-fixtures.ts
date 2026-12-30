@@ -449,10 +449,12 @@ let fixtureTasks: JournalTask[] = [
   { id: "t3", title: "Try the route with a friend", due_date: null, parent_goal_id: "g1", status: "open" },
   ...["Confirm the sink cutout", "Send 2–3 Osaka outreach DMs", "Finish The Core Insight section", "Book the physio check-in", "Buy new running shoes", "Draft the launch post", "Renew the car insurance", "Send the kitchen invoice", "Pick up the passport forms", "Plan the weekend route"].map((title, index) => ({ id: `due-${index}`, title, due_date: isoDay(Math.min(index, 7)), parent_goal_id: index % 3 === 0 ? "g1" : null, status: "open" })),
   ...["Study on Burp Academy", "Talk about an AI workflow", "Research the laptop write-off", "Review the Academy Watch report", "Research 10 more Osaka teams", "Gather citizenship documents", "Start the passport forms", "Follow up with the team", "Review the weekly plan", "Check the shared document", "Reply to the launch feedback", "Remove the old class reminder", "Accept the team invite", "Sort the garage shelves"].map((title, index) => ({ id: `any-${index}`, title, due_date: null, parent_goal_id: null, status: "open" })),
+  { id: "later-1", title: "Submit the passport application", due_date: isoDay(60), parent_goal_id: null, status: "open" },
+  { id: "later-2", title: "Book the spring dentist visit", due_date: isoDay(21), parent_goal_id: null, status: "open" },
   { id: "t4", title: "Choose a local 10k", due_date: null, parent_goal_id: "g1", status: "done" },
   { id: "t5", title: "Send the revised kitchen measurements", due_date: null, parent_goal_id: null, status: "done" },
 ].map((task) => ({ description: "", pillar: "", related_ref: "", created_at: isoAt(-7, 9), updated_at: isoAt(0, 9), ...task, status: task.status as JournalTask["status"], completed_at: task.status === "done" ? localMonday() : null }));
-let pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
+let pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }, { id: "suggestion-2", kind: "task", text: "Ask the shop about paper samples", parent_title: "Book the counter template visit", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
 
 // Constellation night sky (/constellation, Open Sky): ~120 lessons over 10
 // clusters whose newest lessons span a year (so depth reads), plus two loose

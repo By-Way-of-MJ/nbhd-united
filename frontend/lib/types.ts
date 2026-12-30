@@ -662,6 +662,8 @@ export interface HorizonsPendingExtraction {
   id: string;
   kind: "goal" | "task";
   text: string;
+  /** Title of the task this is a step for, when it is one. */
+  parent_title?: string | null;
   confidence: string;
   source_date: string | null;
   created_at: string;
