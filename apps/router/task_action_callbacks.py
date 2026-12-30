@@ -23,6 +23,7 @@ from django.utils import timezone
 from apps.common.eval_sink import blocks_real_transport_for_identifier
 from apps.journal.models import PendingTaskAction
 from apps.journal.reconciliation import undo_task_action
+from apps.router.extraction_callbacks import drop_button_row
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -110,7 +111,8 @@ def handle_task_action_callback(update: dict, tenant: Tenant) -> JsonResponse:
     action.resolved_at = timezone.now()
     action.save(update_fields=["status", "resolved_at"])
 
-    _edit_message(chat_id, message_id, f"~{label}~ — undone")
+    if not drop_button_row(callback_query, action_id):
+        _edit_message(chat_id, message_id, f"~{label}~ — undone")
     return _answer_callback(callback_id, "Undone!")
 
 

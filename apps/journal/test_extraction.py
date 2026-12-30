@@ -13,7 +13,7 @@ from apps.journal.extraction import (
     _is_duplicate,
     run_extraction_for_tenant,
 )
-from apps.journal.models import DailyNote, Document, PendingExtraction
+from apps.journal.models import DailyNote, Document, Goal, PendingExtraction, Task
 from apps.lessons.models import Lesson
 from apps.tenants.models import Tenant, User
 
@@ -130,25 +130,22 @@ class TestRunExtractionForTenant(TestCase):
     )
     @patch("apps.journal.extraction._deliver_summary_telegram")
     @patch("django.conf.settings.TELEGRAM_BOT_TOKEN", "test-token", create=True)
-    def test_auto_adds_items(self, mock_summary, mock_llm):
+    def test_proposes_goals_and_tasks_but_adds_lessons(self, mock_summary, mock_llm):
         result = run_extraction_for_tenant(self.tenant)
         self.assertEqual(result["lessons"], 1)
         self.assertEqual(result["goals"], 1)
         self.assertEqual(result["tasks"], 1)
         self.assertIsNone(result["skipped"])
-        # All items should be auto-approved
-        pendings = PendingExtraction.objects.filter(tenant=self.tenant)
-        self.assertEqual(pendings.count(), 3)
-        for p in pendings:
-            self.assertEqual(p.status, PendingExtraction.Status.APPROVED)
+        statuses = dict(PendingExtraction.objects.filter(tenant=self.tenant).values_list("kind", "status"))
+        self.assertEqual(statuses, {"lesson": "approved", "goal": "pending", "task": "pending"})
         # Lesson should be created immediately
         self.assertTrue(Lesson.objects.filter(tenant=self.tenant).exists())
-        # Goals doc should exist with content
-        doc = Document.objects.get(tenant=self.tenant, kind=Document.Kind.GOAL, slug="goals")
-        self.assertIn("first paying", doc.markdown)
-        # Tasks doc should exist with content
-        doc = Document.objects.get(tenant=self.tenant, kind=Document.Kind.TASKS, slug="tasks")
-        self.assertIn("IFSI compliance", doc.markdown)
+        # Nothing reaches the goal or task lists until the user says yes
+        self.assertFalse(
+            Document.objects.filter(tenant=self.tenant, kind__in=[Document.Kind.GOAL, Document.Kind.TASKS]).exists()
+        )
+        self.assertFalse(Goal.objects.filter(tenant=self.tenant).exists())
+        self.assertFalse(Task.objects.filter(tenant=self.tenant).exists())
 
     @patch(
         "apps.journal.extraction._call_extraction_llm",
@@ -161,7 +158,8 @@ class TestRunExtractionForTenant(TestCase):
         # Should be called exactly once with all items
         mock_summary.assert_called_once()
         items = mock_summary.call_args[0][2]
-        self.assertEqual(len(items), 3)
+        self.assertEqual([p.kind for p in items], ["lesson"])
+        self.assertEqual([p.kind for p in mock_summary.call_args.kwargs["proposals"]], ["goal", "task"])
 
     @patch(
         "apps.journal.extraction._call_extraction_llm",
@@ -230,7 +228,11 @@ class TestRunExtractionForTenant(TestCase):
         kwargs = mock_proactive.call_args.kwargs
         self.assertEqual(kwargs["channel"], "app")
         self.assertEqual(kwargs["channel_user_id"], str(self.tenant.user_id))
-        self.assertIn("From today", kwargs["message_text"])
+        text = kwargs["message_text"]
+        self.assertIn("want me to add these?", text)
+        self.assertIn("Nothing is added until you say yes", text)
+        added = text.split("I added:")[1]
+        self.assertNotIn("IFSI", added)  # the task is asked about, not reported as added
 
     @patch(
         "apps.journal.extraction._call_extraction_llm",
@@ -428,3 +430,156 @@ class TestExtractionUndo(TestCase):
         resp = handle_extraction_callback(update, self.tenant)
         # Should return "Already removed" without error
         self.assertEqual(resp.status_code, 200)
+
+
+class TestNightlyProposals(TestCase):
+    """The nightly pass leaves postponed work alone and asks before adding."""
+
+    def setUp(self):
+        self.tenant = make_tenant(chat_id=66666)
+        self.tenant.experimental_typed_journal_lifecycle = True
+        self.tenant.save(update_fields=["experimental_typed_journal_lifecycle"])
+        Document.objects.create(
+            tenant=self.tenant, kind=Document.Kind.DAILY, slug=str(date.today()), title="Today", markdown=RICH_NOTE
+        )
+
+    def _run(self, **extracted):
+        with (
+            patch("apps.journal.extraction._call_extraction_llm", return_value=(extracted, {})),
+            patch("apps.journal.extraction._send_telegram_with_buttons", return_value=1234) as send,
+            patch("django.conf.settings.TELEGRAM_BOT_TOKEN", "test-token", create=True),
+        ):
+            result = run_extraction_for_tenant(self.tenant)
+        return result, send
+
+    def _task(self, title, status=Task.Status.OPEN, *, days_old=0, **fields):
+        task = Task.objects.create(tenant=self.tenant, title=title, status=status, **fields)
+        if days_old:
+            Task.objects.filter(id=task.id).update(updated_at=timezone.now() - timedelta(days=days_old))
+        return task
+
+    def test_no_step_added_under_a_postponed_task(self):
+        """Replay of 2026-12-23: a deferred to-do got a new open step that night."""
+        parent = self._task("Renew passport", Task.Status.DEFERRED)
+        result, send = self._run(subtasks_added=[{"parent_task_id": str(parent.id), "title": "Get passport photos"}])
+        self.assertEqual(result["tasks"], 0)
+        self.assertEqual(Task.objects.filter(tenant=self.tenant).count(), 1)
+        self.assertFalse(PendingExtraction.objects.filter(tenant=self.tenant).exists())
+        send.assert_not_called()
+
+    def test_no_step_added_below_a_postponed_ancestor(self):
+        top = self._task("Renew passport", Task.Status.DEFERRED)
+        child = self._task("Gather the documents", parent_task=top)
+        result, _ = self._run(subtasks_added=[{"parent_task_id": str(child.id), "title": "Request birth certificate"}])
+        self.assertEqual(result["tasks"], 0)
+
+    def test_task_postponed_tonight_gets_no_step_tonight(self):
+        task = self._task("Renew passport")
+        self._run(
+            task_updates=[{"task_id": str(task.id), "action": "defer", "evidence": "next year"}],
+            subtasks_added=[{"parent_task_id": str(task.id), "title": "Get passport photos"}],
+        )
+        task.refresh_from_db()
+        self.assertEqual(task.status, Task.Status.DEFERRED)
+        self.assertFalse(PendingExtraction.objects.filter(tenant=self.tenant).exists())
+
+    def test_long_postponed_task_is_not_proposed_again(self):
+        self._task("Submit the passport application", Task.Status.DEFERRED, days_old=90)
+        other = self._task("Plan the spring trip")
+        result, _ = self._run(
+            tasks=[{"text": "Submit passport application"}],
+            subtasks_added=[{"parent_task_id": str(other.id), "title": "Submit passport application"}],
+        )
+        self.assertEqual(result["tasks"], 0)
+
+    def test_postponed_task_is_not_reopened_or_dropped_but_can_be_finished(self):
+        task = self._task("Renew passport", Task.Status.DEFERRED)
+        for action in ("in_progress", "skip"):
+            self._run(task_updates=[{"task_id": str(task.id), "action": action, "evidence": "passport"}])
+            task.refresh_from_db()
+            self.assertEqual(task.status, Task.Status.DEFERRED)
+        self._run(task_updates=[{"task_id": str(task.id), "action": "complete", "evidence": "got it"}])
+        task.refresh_from_db()
+        self.assertEqual(task.status, Task.Status.DONE)
+
+    def test_step_is_asked_about_then_created_under_its_task(self):
+        from apps.router.extraction_callbacks import handle_extraction_callback
+
+        goal = Goal.objects.create(tenant=self.tenant, title="Travel more")
+        parent = self._task("Plan the spring trip", parent_goal=goal, pillar="gravity")
+        result, send = self._run(
+            subtasks_added=[{"parent_task_id": str(parent.id), "title": "Compare rail passes"}],
+            tasks=[{"text": "Water the garden plants"}],
+        )
+        self.assertEqual(result["tasks"], 2)
+        self.assertEqual(Task.objects.filter(tenant=self.tenant).count(), 1)
+
+        _, _, text, buttons = send.call_args.args
+        self.assertIn("want me to add these?", text)
+        self.assertIn("Compare rail passes (a step for: Plan the spring trip)", text)
+        self.assertNotIn("Tap Remove", text)
+        pending = PendingExtraction.objects.get(tenant=self.tenant, parent_task=parent)
+        row = next(r for r in buttons if str(pending.id) in r[0]["callback_data"])
+        self.assertEqual([b["callback_data"].split(":")[1] for b in row], ["approve_task", "dismiss"])
+
+        update = {
+            "callback_query": {
+                "id": "cb",
+                "data": row[0]["callback_data"],
+                "message": {
+                    "chat": {"id": 66666},
+                    "message_id": 1234,
+                    "reply_markup": {"inline_keyboard": buttons},
+                },
+            }
+        }
+        with (
+            patch("apps.router.extraction_callbacks.blocks_real_transport_for_identifier", return_value=False),
+            patch("apps.router.extraction_callbacks.requests.post") as post,
+            patch("django.conf.settings.TELEGRAM_BOT_TOKEN", "test-token", create=True),
+        ):
+            handle_extraction_callback(update, self.tenant)
+        step = Task.objects.get(tenant=self.tenant, parent_task=parent)
+        self.assertEqual((step.title, step.parent_goal_id, step.pillar), ("Compare rail passes", goal.id, "gravity"))
+        # The other proposal keeps its buttons
+        self.assertTrue(post.call_args.args[0].endswith("/editMessageReplyMarkup"))
+        remaining = post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(len(remaining), 1)
+        self.assertNotIn(str(pending.id), str(remaining))
+
+    def test_declined_proposal_is_not_asked_again(self):
+        self._run(tasks=[{"text": "Water the garden plants"}])
+        PendingExtraction.objects.filter(tenant=self.tenant).update(status=PendingExtraction.Status.DISMISSED)
+        result, send = self._run(tasks=[{"text": "Water the garden plants"}])
+        self.assertEqual(result["tasks"], 0)
+        send.assert_not_called()
+
+    def test_line_card_offers_add_and_not_now(self):
+        from apps.journal.extraction import _deliver_summary_line
+
+        pending = PendingExtraction.objects.create(
+            tenant=self.tenant, kind="task", text="Water the garden", expires_at=timezone.now() + timedelta(days=7)
+        )
+        with (
+            patch("apps.common.eval_sink.blocks_real_transport_for_identifier", return_value=False),
+            patch("apps.journal.extraction.requests.post") as post,
+        ):
+            post.return_value.status_code = 200
+            self.assertTrue(_deliver_summary_line("tok", "U1", [], proposals=[pending]))
+        bubble = post.call_args.kwargs["json"]["messages"][0]["contents"]["contents"][0]
+        self.assertEqual(
+            [b["action"]["data"] for b in bubble["footer"]["contents"]],
+            [f"extract:approve_task:{pending.id}", f"extract:dismiss:{pending.id}"],
+        )
+
+    def test_horizons_shows_the_step_and_its_task(self):
+        from rest_framework.test import APIClient
+
+        parent = self._task("Plan the spring trip")
+        self._run(subtasks_added=[{"parent_task_id": str(parent.id), "title": "Compare rail passes"}])
+        client = APIClient()
+        client.force_authenticate(self.tenant.user)
+        card = client.get("/api/v1/dashboard/horizons/").json()["pending_extractions"][0]
+        self.assertEqual((card["text"], card["parent_title"]), ("Compare rail passes", "Plan the spring trip"))
+        self.assertEqual(client.post(f"/api/v1/journal/extractions/{card['id']}/approve/").status_code, 200)
+        self.assertEqual(Task.objects.get(parent_task=parent).title, "Compare rail passes")

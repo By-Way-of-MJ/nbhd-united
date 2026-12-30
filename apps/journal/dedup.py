@@ -161,12 +161,17 @@ def find_duplicate_task(
     *,
     now: datetime,
     closed_window_days: int = DEFAULT_CLOSED_WINDOW_DAYS,
+    match_all_deferred: bool = False,
 ) -> Task | None:
     """Return an existing Task that ``title`` duplicates, or ``None``.
 
     Candidates: every open/in-progress task (any age) plus tasks
     closed (done/skipped/deferred) within ``closed_window_days``. Open
     matches win over closed; within a group the most recently updated wins.
+
+    ``match_all_deferred`` also matches deferred tasks of any age. Background
+    passes set it: something the user postponed months ago is still postponed,
+    so a passing mention must not bring it back.
     """
     from django.db.models import Q
 
@@ -178,13 +183,13 @@ def find_duplicate_task(
     cutoff = now - timedelta(days=closed_window_days)
     open_states = (Task.Status.OPEN, Task.Status.IN_PROGRESS)
 
+    considered = Q(status__in=open_states) | Q(updated_at__gte=cutoff)
+    if match_all_deferred:
+        considered |= Q(status=Task.Status.DEFERRED)
+
     # Full rows (no .only()): the matched row is serialized by the caller, so
     # deferring columns here just trades one scan query for a per-hit reload.
-    candidates = list(
-        Task.objects.filter(tenant=tenant)
-        .filter(Q(status__in=open_states) | Q(updated_at__gte=cutoff))
-        .order_by("-updated_at")
-    )
+    candidates = list(Task.objects.filter(tenant=tenant).filter(considered).order_by("-updated_at"))
 
     closed_match = None
     for task in candidates:

@@ -45,6 +45,7 @@ export function PendingGoal({
   if (openSky) return (
     <article className="border-t border-os-hairline py-4">
       <p className="text-sm leading-relaxed text-os-ink">{extraction.text}</p>
+      {extraction.parent_title ? <p className="mt-2 text-xs text-os-faint">A step for: {extraction.parent_title}</p> : null}
       {extraction.source_date ? <p className="mt-2 text-xs text-os-faint">From {formatDate(extraction.source_date)}</p> : null}
       <div className="mt-3 flex gap-4">
         <button className="os-btn" disabled={busy} onClick={() => approveMutation.mutate(extraction.id, { onSuccess: () => setResolved("approved") })}>{isGoal ? "Add goal" : "Add task"}</button>
@@ -66,6 +67,10 @@ export function PendingGoal({
         <p className="text-sm font-medium leading-snug text-ink mb-3">
           &ldquo;{extraction.text}&rdquo;
         </p>
+
+        {extraction.parent_title ? (
+          <p className="mb-3 text-xs text-ink-muted">A step for: {extraction.parent_title}</p>
+        ) : null}
 
         {extraction.source_date ? (
           <p className="font-mono text-xs text-ink-faint">

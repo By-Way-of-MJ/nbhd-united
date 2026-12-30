@@ -2,6 +2,9 @@
 
 Callback data format:  extract:<action>:<pending_id>
 
+The nightly summary lists several items in one message, so a tap removes only
+that item's buttons and leaves the rest answerable (``drop_button_row``).
+
 Actions:
   approve_lesson  — create Lesson record, mark approved
   approve_goal    — append to goals Document, mark approved
@@ -99,6 +102,36 @@ def _edit_message(chat_id: int, message_id: int, text: str) -> None:
         )
     except Exception:
         logger.exception("extraction_callbacks: failed to edit message")
+
+
+def drop_button_row(callback_query: dict, item_id: str) -> bool:
+    """Remove one item's buttons from a message that still has others.
+
+    Returns False when no other buttons would remain (or the update carries no
+    keyboard); the caller then replaces the whole message with the outcome.
+    """
+    message = callback_query["message"]
+    rows = (message.get("reply_markup") or {}).get("inline_keyboard") or []
+    remaining = [row for row in rows if not any(str(item_id) in (b.get("callback_data") or "") for b in row)]
+    if not remaining:
+        return False
+    chat_id = message["chat"]["id"]
+    token = getattr(settings, "TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or blocks_real_transport_for_identifier("telegram", chat_id):
+        return True
+    try:
+        requests.post(
+            f"{TELEGRAM_API_BASE}{token}/editMessageReplyMarkup",
+            json={
+                "chat_id": chat_id,
+                "message_id": message["message_id"],
+                "reply_markup": {"inline_keyboard": remaining},
+            },
+            timeout=TELEGRAM_TIMEOUT,
+        )
+    except Exception:
+        logger.exception("extraction_callbacks: failed to update buttons")
+    return True
 
 
 # ── Approval actions ──────────────────────────────────────────────────────────
@@ -255,8 +288,12 @@ def _approve_task(pending: PendingExtraction) -> tuple[str, None]:
             field="description",
             model_label="journal.Task",
         )
+        parent = pending.parent_task
         task = Task.objects.create(
             tenant=pending.tenant,
+            parent_task=parent,
+            parent_goal=parent.parent_goal if parent else None,
+            pillar=parent.pillar if parent else "",
             title=truncate_placeholder_safe(
                 authored_title.text,
                 Task._meta.get_field("title").max_length,
@@ -445,7 +482,8 @@ def handle_extraction_callback(update: dict, tenant: Tenant) -> JsonResponse:
         pending.resolved_at = timezone.now()
         pending.save(update_fields=["status", "resolved_at"])
 
-        _edit_message(chat_id, message_id, f"~{_owner_pending_text(pending)[:80]}~ — removed")
+        if not drop_button_row(callback_query, pending_id):
+            _edit_message(chat_id, message_id, f"~{_owner_pending_text(pending)[:80]}~ — removed")
         return _answer_callback(callback_id, "Removed!")
 
     # Approve/dismiss actions operate on PENDING items
@@ -456,14 +494,16 @@ def handle_extraction_callback(update: dict, tenant: Tenant) -> JsonResponse:
     ).first()
 
     if not pending:
-        _edit_message(chat_id, message_id, "Already processed.")
+        if not drop_button_row(callback_query, pending_id):
+            _edit_message(chat_id, message_id, "Already processed.")
         return _answer_callback(callback_id, "Already processed")
 
     if action == "dismiss":
         pending.status = PendingExtraction.Status.DISMISSED
         pending.resolved_at = timezone.now()
         pending.save(update_fields=["status", "resolved_at"])
-        _edit_message(chat_id, message_id, f"❌ Skipped: {_owner_pending_text(pending)[:80]}")
+        if not drop_button_row(callback_query, pending_id):
+            _edit_message(chat_id, message_id, f"❌ Skipped: {_owner_pending_text(pending)[:80]}")
         return _answer_callback(callback_id, "Skipped")
 
     try:
@@ -488,5 +528,6 @@ def handle_extraction_callback(update: dict, tenant: Tenant) -> JsonResponse:
         pending.save(update_fields=["status", "resolved_at"])
 
     kind_emoji = {"lesson": "💡", "goal": "🎯", "task": "✅"}.get(pending.kind, "✅")
-    _edit_message(chat_id, message_id, f"{kind_emoji} {_owner_pending_text(pending)[:80]}")
+    if not drop_button_row(callback_query, pending_id):
+        _edit_message(chat_id, message_id, f"{kind_emoji} {_owner_pending_text(pending)[:80]}")
     return _answer_callback(callback_id, answer)

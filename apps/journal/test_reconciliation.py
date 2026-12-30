@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TestCase
+from django.utils import timezone
 
-from apps.journal.models import Goal, PendingTaskAction, Task
+from apps.journal.models import Goal, PendingExtraction, PendingTaskAction, Task
 from apps.journal.reconciliation import (
     apply_goal_action,
     apply_reconciliation_deltas,
-    apply_subtask_create,
     apply_task_action,
     gather_reconciliation_context,
+    resolve_subtask_proposal,
     undo_task_action,
 )
 from apps.pii.testsupport import neural_ran
@@ -163,43 +164,41 @@ class ApplyTaskActionTest(TestCase):
         self.assertEqual(self.task.status, Task.Status.OPEN)
 
 
-class ApplySubtaskCreateTest(TestCase):
-    def test_creates_child_with_parent_fk_and_inherits_pillar(self):
-        tenant = _make_tenant("sub@x.test")
+class SubtaskProposalAuthoringTest(TestCase):
+    """A proposed step is authored to placeholders and inherits from its parent once approved."""
+
+    def _approved(self, tenant, title):
+        from apps.journal.extraction import _create_pending_extraction
+        from apps.router.extraction_callbacks import _approve_task
+
         parent = Task.objects.create(tenant=tenant, title="Gym session", pillar="fuel")
-
-        pta = apply_subtask_create(
+        parent, title = resolve_subtask_proposal(tenant=tenant, parent_task_id=str(parent.id), title=title)
+        pending = _create_pending_extraction(
             tenant=tenant,
-            parent_task_id=str(parent.id),
-            title="Cardio set",
-            source_date=date(2026, 5, 24),
+            seam="test",
+            kind=PendingExtraction.Kind.TASK,
+            text=title,
+            parent_task=parent,
+            expires_at=timezone.now() + timedelta(days=7),
         )
+        _approve_task(pending)
+        return parent, pending.task
 
-        self.assertIsNotNone(pta)
-        self.assertEqual(pta.kind, PendingTaskAction.Kind.SUBTASK_CREATE)
-        subtask = Task.objects.get(id=pta.task_id)
-        self.assertEqual(subtask.parent_task_id, parent.id)
-        self.assertEqual(subtask.pillar, "fuel")
-        self.assertEqual(subtask.title, "Cardio set")
-        self.assertEqual(subtask.pii_receipts["title"], {"state": "bypass", "writer": "background"})
+    def test_child_has_parent_and_inherits_pillar(self):
+        parent, step = self._approved(_make_tenant("sub@x.test"), "Cardio set")
+        self.assertEqual((step.parent_task_id, step.pillar, step.title), (parent.id, "fuel", "Cardio set"))
+        self.assertEqual(step.pii_receipts["title"], {"state": "bypass", "writer": "background"})
 
-    def test_flag_on_subtask_and_evidence_use_background_authoring(self):
+    def test_known_names_are_stored_as_placeholders(self):
         tenant = _make_tenant("sub-placeholder@x.test")
         tenant.layer1_placeholder_writes = True
         tenant.pii_entity_map = {"[PERSON_1]": {"name": "Alice"}}
         tenant.save(update_fields=["layer1_placeholder_writes", "pii_entity_map"])
-        parent = Task.objects.create(tenant=tenant, title="Parent")
-
         with (
             patch("apps.pii.redactor._detect_pii", side_effect=neural_ran([])),
             patch("apps.pii.authoring._detect_pii", side_effect=neural_ran([])),
         ):
-            subtask_action = apply_subtask_create(
-                tenant=tenant,
-                parent_task_id=str(parent.id),
-                title="Call Alice",
-                source_date=date(2026, 5, 24),
-            )
+            parent, step = self._approved(tenant, "Call Alice")
             transition_action = apply_task_action(
                 tenant=tenant,
                 task_id=str(parent.id),
@@ -207,49 +206,27 @@ class ApplySubtaskCreateTest(TestCase):
                 evidence="Alice confirmed it",
                 source_date=date(2026, 5, 24),
             )
-
-        subtask = Task.objects.get(id=subtask_action.task_id)
-        self.assertEqual(subtask.title, "Call [PERSON_1]")
-        self.assertEqual(subtask.pii_receipts["title"]["state"], "placeholder")
+        self.assertEqual(step.title, "Call [PERSON_1]")
+        self.assertEqual(step.pii_receipts["title"]["state"], "placeholder")
         self.assertEqual(transition_action.evidence, "[PERSON_1] confirmed it")
-        self.assertEqual(
-            transition_action.pii_receipts["evidence"]["state"],
-            "placeholder",
-        )
+        self.assertEqual(transition_action.pii_receipts["evidence"]["state"], "placeholder")
         self.assertNotIn("pii_receipts", transition_action.before_state)
 
-    def test_near_limit_subtask_truncates_after_authoring_without_partial_token(self):
+    def test_near_limit_title_truncates_without_partial_token(self):
         tenant = _make_tenant("sub-limit@x.test")
         tenant.layer1_placeholder_writes = True
         tenant.pii_entity_map = {"[PERSON_1]": {"name": "Amy"}}
         tenant.save(update_fields=["layer1_placeholder_writes", "pii_entity_map"])
-        parent = Task.objects.create(tenant=tenant, title="Parent")
-
         with (
             patch("apps.pii.redactor._detect_pii", return_value=[]),
             patch("apps.pii.authoring._detect_pii", return_value=[]),
         ):
-            action = apply_subtask_create(
-                tenant=tenant,
-                parent_task_id=str(parent.id),
-                title="x" * 250 + " Amy!",
-                source_date=date(2026, 5, 24),
-            )
+            _, step = self._approved(tenant, "x" * 250 + " Amy!")
+        self.assertEqual(step.title, "x" * 250 + " ")
 
-        subtask = Task.objects.get(id=action.task_id)
-        self.assertEqual(subtask.title, "x" * 250 + " ")
-        self.assertLessEqual(len(subtask.title), Task._meta.get_field("title").max_length)
-        self.assertNotIn("[PERSON", subtask.title)
-
-    def test_unknown_parent_silently_skipped(self):
+    def test_unknown_parent_is_skipped(self):
         tenant = _make_tenant("sub2@x.test")
-        pta = apply_subtask_create(
-            tenant=tenant,
-            parent_task_id=str(uuid4()),
-            title="Orphan",
-            source_date=date(2026, 5, 24),
-        )
-        self.assertIsNone(pta)
+        self.assertIsNone(resolve_subtask_proposal(tenant=tenant, parent_task_id=str(uuid4()), title="Orphan"))
 
 
 class ApplyGoalActionTest(TestCase):
@@ -288,12 +265,13 @@ class ApplyReconciliationDeltasTest(TestCase):
 
         actions = apply_reconciliation_deltas(tenant=tenant, deltas=deltas, source_date=date(2026, 5, 24))
 
-        self.assertEqual(len(actions), 3)
+        self.assertEqual(len(actions), 2)
         task_to_complete.refresh_from_db()
         self.assertEqual(task_to_complete.status, Task.Status.DONE)
         goal_to_achieve.refresh_from_db()
         self.assertEqual(goal_to_achieve.status, Goal.Status.ACHIEVED)
-        self.assertEqual(Task.objects.filter(parent_task=task_to_subtask).count(), 1)
+        # A new step is the user's call: never applied here (extraction.py proposes it)
+        self.assertFalse(Task.objects.filter(parent_task=task_to_subtask).exists())
 
     def test_malformed_entries_silently_skipped(self):
         tenant = _make_tenant("malformed@x.test")
@@ -337,11 +315,13 @@ class UndoTaskActionTest(TestCase):
     def test_undo_subtask_create_deletes_child(self):
         tenant = _make_tenant("undosub@x.test")
         parent = Task.objects.create(tenant=tenant, title="Parent")
-        pta = apply_subtask_create(
+        child = Task.objects.create(tenant=tenant, title="Child", parent_task=parent)
+        pta = PendingTaskAction.objects.create(
             tenant=tenant,
-            parent_task_id=str(parent.id),
-            title="Child",
+            kind=PendingTaskAction.Kind.SUBTASK_CREATE,
+            task=child,
             source_date=date(2026, 5, 24),
+            before_state={"created": True},
         )
         child_id = pta.task_id
         self.assertTrue(Task.objects.filter(id=child_id).exists())
