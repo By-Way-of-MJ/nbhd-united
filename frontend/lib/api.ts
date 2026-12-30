@@ -35,6 +35,7 @@ import {
   LessonSearchResult,
   ConstellationData,
   CreditsResponse,
+  NightlySuggestion,
 } from "@/lib/types";
 
 export const API_BASE =
@@ -649,6 +650,14 @@ export function approveExtraction(id: string): Promise<{ id: string; status: str
 
 export function dismissExtraction(id: string): Promise<{ id: string; status: string }> {
   return apiFetch<{ id: string; status: string }>(`/api/v1/journal/extractions/${id}/dismiss/`, { method: "POST" });
+}
+
+export function answerSuggestion({ source, id, verb }: {
+  source: NightlySuggestion["source"];
+  id: string;
+  verb: "approve" | "dismiss" | "undo";
+}): Promise<NightlySuggestion> {
+  return apiFetch<NightlySuggestion>(`/api/v1/journal/suggestions/${source}/${id}/${verb}/`, { method: "POST" });
 }
 
 // North Star (Purpose) — the direction above goals. User-authored purposes are

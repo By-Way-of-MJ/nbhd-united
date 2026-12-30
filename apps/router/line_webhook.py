@@ -1601,10 +1601,8 @@ class LineWebhookView(View):
         from django.utils import timezone as tz
 
         from apps.journal.models import PendingExtraction
+        from apps.journal.suggestions import approve_extraction, dismiss_extraction
         from apps.router.extraction_callbacks import (
-            _approve_goal,
-            _approve_lesson,
-            _approve_task,
             _undo_goal,
             _undo_lesson,
             _undo_task,
@@ -1656,28 +1654,15 @@ class LineWebhookView(View):
                 return
 
             if action == "dismiss":
-                pending.status = PendingExtraction.Status.DISMISSED
-                pending.resolved_at = tz.now()
-                pending.save(update_fields=["status", "resolved_at"])
+                dismiss_extraction(pending)
                 _send_line_status_bubble(tenant, f"Skipped: {pending.text[:80]}", tone="warning")
                 return
 
-            if action == "approve_lesson":
-                _, lesson_id = _approve_lesson(pending)
-            elif action == "approve_goal":
-                _approve_goal(pending)
-            elif action == "approve_task":
-                _approve_task(pending)
-            else:
+            if action != f"approve_{pending.kind}":
                 return
-
-            pending.status = PendingExtraction.Status.APPROVED
-            pending.resolved_at = tz.now()
-            if action == "approve_lesson" and lesson_id:
-                pending.lesson_id = lesson_id
-                pending.save(update_fields=["status", "resolved_at", "lesson_id"])
-            else:
-                pending.save(update_fields=["status", "resolved_at"])
+            if approve_extraction(pending) is None:
+                _send_line_follow_up(tenant, "👍 That one's already answered!")
+                return
 
             kind_label = {"lesson": "Saved to constellation", "goal": "Added to goals", "task": "Added to tasks"}.get(
                 pending.kind, "Added"
@@ -1689,9 +1674,9 @@ class LineWebhookView(View):
 
     @staticmethod
     def _handle_task_action_postback(tenant, data: str) -> None:
-        """Handle reconciliation PendingTaskAction undo from LINE postback.
+        """Handle a reconciliation PendingTaskAction answer or undo from LINE postback.
 
-        Data format: task_action:undo:<action_id>
+        Data format: task_action:<undo|approve|dismiss>:<action_id>
         """
         from apps.router.task_action_callbacks import handle_task_action_postback_line
 

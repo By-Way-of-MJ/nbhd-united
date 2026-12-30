@@ -23,6 +23,7 @@ from apps.integrations.models import Integration
 from apps.journal.document_views import daily_notes_between, owner_written_days
 from apps.journal.models import Document, JournalEntry, PendingExtraction, WeeklyReview
 from apps.journal.services import is_pristine_goals_scaffold
+from apps.journal.suggestions import serialize_waiting, waiting_changes
 from apps.tenants.models import Tenant
 
 _WEEKLY_SLUG_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
@@ -286,6 +287,7 @@ class HorizonsView(APIView):
         pending = live_extractions.filter(kind__in=[PendingExtraction.Kind.GOAL, PendingExtraction.Kind.TASK])[
             :10
         ].values("id", "kind", "text", "pii_receipts", "confidence", "source_date", "created_at", "parent_task__title")
+        changes = waiting_changes(tenant)
         purpose_cards = live_extractions.filter(kind=PendingExtraction.Kind.PURPOSE)[:10]
 
         # 3. Weekly pulse (last 4 weeks) — try legacy model first
@@ -348,6 +350,7 @@ class HorizonsView(APIView):
             goal_task_rows,
             pending,
             purpose_cards,
+            changes,
             weeks,
             weekly_docs,
             moods,
@@ -510,6 +513,8 @@ class HorizonsView(APIView):
                     }
                     for p in pending
                 ],
+                # Changes to existing items the nightly update is asking about.
+                "pending_changes": serialize_waiting(changes),
                 "weekly_pulse": [
                     {
                         "week_start": str(w["week_start"]),

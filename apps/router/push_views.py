@@ -22,6 +22,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.eval_sink import suppresses_real_transport
+from apps.router.chat_gates import ios_asks_version
 from apps.router.models import DeviceToken
 from apps.tenants.models import Tenant
 from apps.tenants.throttling import PushTestMinuteThrottle
@@ -129,6 +130,7 @@ class PushRegisterView(APIView):
                 "environment": environment,
                 "bundle_id": bundle_id,
                 "installation_id": installation_id,
+                "asks": min(ios_asks_version(request), 32767),
                 "revoked_at": None,
             },
         )
