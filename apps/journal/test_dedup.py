@@ -188,7 +188,7 @@ class SubtaskCreateDedupTest(TestCase):
             title="Book the flights",
         )
         self.assertIsNone(result)
-        self.assertEqual(Task.objects.filter(parent_task=self.parent, title="Book the flights").count(), 1)
+        self.assertEqual(Task.objects.filter(parent_task=self.parent).count(), 1)
 
     def test_same_subtask_title_under_different_parent_is_allowed(self):
         other_parent = Task.objects.create(tenant=self.tenant, title="Plan the office move")

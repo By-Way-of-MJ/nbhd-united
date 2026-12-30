@@ -582,4 +582,4 @@ class TestNightlyProposals(TestCase):
         card = client.get("/api/v1/dashboard/horizons/").json()["pending_extractions"][0]
         self.assertEqual((card["text"], card["parent_title"]), ("Compare rail passes", "Plan the spring trip"))
         self.assertEqual(client.post(f"/api/v1/journal/extractions/{card['id']}/approve/").status_code, 200)
-        self.assertTrue(Task.objects.filter(parent_task=parent, title="Compare rail passes").exists())
+        self.assertEqual(Task.objects.get(parent_task=parent).title, "Compare rail passes")

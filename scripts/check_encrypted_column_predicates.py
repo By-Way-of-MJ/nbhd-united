@@ -228,8 +228,6 @@ _ALLOWLISTED_SITES: set[tuple[str, int, str]] = {
     ("apps/fuel/tests.py", 4333, "name"),
     ("apps/fuel/tests.py", 4348, "name"),
     ("apps/fuel/tests_audit_adv_A33.py", 150, "name"),
-    ("apps/journal/test_dedup.py", 193, "title"),
-    ("apps/journal/test_dedup.py", 205, "title"),
 }
 
 # ---------------------------------------------------------------------------
