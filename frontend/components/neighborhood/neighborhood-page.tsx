@@ -279,7 +279,7 @@ export function NeighborhoodPage() {
       {panel?.kind === "thread" ? <ThreadPanel key={panel.thread.thread_id} thread={panel.thread} onClose={close} /> : null}
       {panel?.kind === "review" ? <ShareReviewPanel key={panel.share.id} share={panel.share} onClose={close} /> : null}
       {panel?.kind === "share" ? <ShareLessonPanel neighbors={neighbors} circles={circles} initial={panel} onClose={close} /> : null}
-      {panel?.kind === "invite" ? <InvitePanel onClose={close} /> : null}
+      {panel?.kind === "invite" ? <InvitePanel onClose={close} onStartCluster={() => setPanel({ kind: "new-cluster" })} /> : null}
     </div>
   );
 }

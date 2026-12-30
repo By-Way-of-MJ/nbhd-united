@@ -22,6 +22,7 @@ from datetime import UTC, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from django.conf import settings
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
@@ -407,10 +408,38 @@ def create_invite(tenant, max_uses: int = 1, expires_in_days: int = DEFAULT_INVI
     )
 
 
+def invite_url(invite) -> str:
+    base = getattr(settings, "FRONTEND_URL", "").rstrip("/")
+    return f"{base}/friends/invite/{invite.token}"
+
+
+def redeem_invite(tenant, user, token: str) -> Friendship | dict:
+    """Use an invite link of either kind. A personal one returns the new edge;
+    a group one returns the circle joined, and makes no edge."""
+    if FriendInvite.objects.filter(token=token, circle__isnull=False).exists():
+        from .circles import join_by_group_link
+
+        return join_by_group_link(tenant, user, token)
+    return claim_invite(tenant, user, token)
+
+
+def _group_preview(invite) -> dict:
+    """What anyone holding a live group link sees: the group's name and its room.
+    Never its description or who is in it."""
+    from . import circles
+
+    live = circles.group_link_is_live(invite)
+    room = circles.spots_left(invite.circle) if live else 0
+    return {
+        "valid": room > 0,
+        "circle": {"name": invite.circle.name, "spots_left": room} if live else None,
+    }
+
+
 def invite_metadata(token: str) -> dict:
     """Public (AllowAny) invite preview for the signup/accept page — inviter
-    identity only, never anything private."""
-    invite = FriendInvite.objects.select_related("inviter", "inviter__user").filter(token=token).first()
+    identity (and a group link's group name) only, never anything private."""
+    invite = FriendInvite.objects.select_related("inviter", "inviter__user", "circle").filter(token=token).first()
     if invite is None:
         raise NotFound("Invite not found.")
     profile = ensure_neighbor_profile(invite.inviter, invite.inviter.user)
@@ -420,14 +449,19 @@ def invite_metadata(token: str) -> dict:
         "inviter_handle": profile.handle,
         "inviter_hue": profile.avatar_hue,
         "valid": valid,
+        "circle": None,
+        **(_group_preview(invite) if invite.circle_id else {}),
     }
 
 
 def claim_invite(tenant, user, token: str) -> Friendship:
     """An existing subscriber claims an invite → the edge resolves to
     ``accepted`` immediately (design §2.3). Non-subscriber signup→auto-accept
-    is the documented PR1.5 seam (see views.InviteDetailView)."""
-    invite = FriendInvite.objects.select_related("inviter", "inviter__user").filter(token=token).first()
+    happens in tenants.OnboardTenantView. Personal links only: a group link
+    must never create an edge, see redeem_invite."""
+    invite = (
+        FriendInvite.objects.select_related("inviter", "inviter__user").filter(token=token, circle__isnull=True).first()
+    )
     if invite is None:
         raise NotFound("Invite not found.")
     if invite.expires_at <= timezone.now():

@@ -170,7 +170,7 @@ def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QueryS
     return ids if as_subquery else set(ids)
 
 
-def _is_blocked_pair(a_id, b_id) -> bool:
+def is_blocked_pair(a_id, b_id) -> bool:
     """True iff a ``blocked`` edge exists between the two tenants (either who)."""
     edge = Friendship.objects.filter(pair_key=compute_pair_key(a_id, b_id)).first()
     return edge is not None and edge.status == Friendship.Status.BLOCKED
@@ -198,7 +198,7 @@ def shared_star_qs(viewer_tenant, owner_tenant):
         return SharedLesson.objects.none()
     # PR10: a blocked pair sees nothing of each other's, even via a shared Circle
     # (the friendship arm already requires ACCEPTED; this closes the circle arm).
-    if _is_blocked_pair(viewer_id, owner_id):
+    if is_blocked_pair(viewer_id, owner_id):
         return SharedLesson.objects.none()
 
     audience = Q()

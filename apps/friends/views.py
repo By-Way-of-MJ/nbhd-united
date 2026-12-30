@@ -8,7 +8,6 @@ design §4.5); the service layer re-verifies party membership on every mutation.
 
 from __future__ import annotations
 
-from django.conf import settings
 from rest_framework import status
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -177,10 +176,8 @@ class InviteDetailView(APIView):
     """GET /api/v1/friends/invites/<token>/ — PUBLIC inviter preview for the
     signup/accept page (AllowAny; inviter identity only, nothing private).
 
-    Non-subscriber signup → auto-accept is the documented PR1.5 seam: the signup
-    flow (``ensure_tenant_provisioned``, apps/tenants/services.py) would carry
-    this token and call ``services.claim_invite`` once the tenant is
-    provisioned. PR1 wires only the existing-subscriber claim below."""
+    Someone without an account signs up first: the website carries the token
+    through signup, and OnboardTenantView redeems it once the tenant exists."""
 
     permission_classes = [AllowAny]
 
@@ -190,12 +187,13 @@ class InviteDetailView(APIView):
 
 class InviteClaimView(FriendsView):
     """POST /api/v1/friends/invites/<token>/claim/ — an existing subscriber
-    claims → the edge resolves to ``accepted`` immediately (design §2.3)."""
+    claims → the edge resolves to ``accepted`` immediately (design §2.3), or for
+    a group link, they join the group."""
 
     def post(self, request, token):
         tenant = self.get_tenant(request)
-        edge = services.claim_invite(tenant, request.user, token)
-        return Response(_wave_result(edge, tenant))
+        result = services.redeem_invite(tenant, request.user, token)
+        return Response(result if isinstance(result, dict) else _wave_result(result, tenant))
 
 
 # ── response shaping ─────────────────────────────────────────────────────────
@@ -218,10 +216,9 @@ def _wave_result(edge, viewer_tenant) -> dict:
 
 
 def _invite_result(invite) -> dict:
-    base = getattr(settings, "FRONTEND_URL", "").rstrip("/")
     return {
         "token": invite.token,
-        "url": f"{base}/friends/invite/{invite.token}",
+        "url": services.invite_url(invite),
         "expires_at": invite.expires_at,
         "max_uses": invite.max_uses,
         "uses": invite.uses,
@@ -708,6 +705,17 @@ class CircleInviteCodeView(FriendsView):
     def post(self, request, circle_id):
         tenant = self.get_tenant(request)
         return Response(circles.regenerate_invite_code(tenant, circle_id))
+
+
+class CircleGroupLinkView(FriendsView):
+    """/api/v1/friends/circles/<id>/group-link/ — the host makes (POST) or turns
+    off (DELETE) the one link that lets anyone holding it into the circle."""
+
+    def post(self, request, circle_id):
+        return Response(circles.create_group_link(self.get_tenant(request), circle_id), status=status.HTTP_201_CREATED)
+
+    def delete(self, request, circle_id):
+        return Response(circles.end_group_link(self.get_tenant(request), circle_id))
 
 
 class ReportView(FriendsView):
