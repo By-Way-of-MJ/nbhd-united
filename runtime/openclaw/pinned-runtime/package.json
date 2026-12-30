@@ -2,6 +2,17 @@
   "name": "nbhd-openclaw-pinned-runtime",
   "private": true,
   "dependencies": {
+    "@openclaw/line": "2026.9.4",
     "openclaw": "2026.9.4"
+  },
+  "overrides": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "domutils@3": "4.1.2",
+    "minimatch": "11.0.31",
+    "semver": "7.8.6",
+    "tar": "7.5.24",
+    "undici": "8.14.1",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
   }
 }
