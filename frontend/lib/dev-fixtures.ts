@@ -26,7 +26,7 @@
 
 import qrcode from "qrcode-generator";
 
-import { clusterFixture, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
+import { clusterFixture, clusterGroupLink, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
 import { hasProjectFixture, projectFixture, projectFixtureTitle } from "./dev-fixtures-projects";
 import { splitJournalBlocks } from "./journal-blocks";
 import { localMonday } from "./horizons-tasks";
@@ -317,7 +317,7 @@ function clusterDetail(id: string) {
     ...c.friends.map((h) => ({ handle: h, display_name: byHandle.get(h)?.display_name ?? h, avatar_hue: byHandle.get(h)?.avatar_hue ?? 200, role: h === c.admin ? "admin" : "member", is_me: false })),
     ...STRANGERS.slice(0, c.strangers).map((n, i) => ({ handle: `${n.toLowerCase()}${i}`, display_name: n, avatar_hue: (i * 53) % 360, role: "member", is_me: false })),
   ].filter((m) => !clusterRemoved(c.circle_id).has(m.handle));
-  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code) };
+  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code), group_link: c.my_role === "admin" ? clusterGroupLink(c.circle_id) : null, spots_left: 50 - members.length };
 }
 
 const postedUpdates = new Map<string, { id: string; kind: string; text: string; created_at: string; author_name: string }[]>();
@@ -982,6 +982,13 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
     const d = missionDetail(missionM[1]);
     if (!d) throw httpError(404, { detail: "Not found." });
     return json(d);
+  }
+  const inviteM = p.match(/^\/api\/v1\/friends\/invites\/([^/]+)\/(claim\/)?$/);
+  if (inviteM) {
+    const groupToken = inviteM[1].startsWith("fx-group");
+    if (inviteM[2]) return json(groupToken ? { circle_id: "c-b3", status: "active" } : { friendship_id: "f-new", status: "accepted" });
+    const spots = inviteM[1] === "fx-group-full" ? 0 : 46;
+    return json({ inviter_display_name: "Maya", inviter_handle: "maya", inviter_hue: 210, valid: !groupToken || spots > 0, circle: groupToken ? { name: "Study group", spots_left: spots } : null });
   }
   if (p === "/api/v1/friends/invites/" && method === "POST") {
     return json({ token: "fx-invite-7Qk2", url: `${typeof window !== "undefined" ? window.location.origin : "https://hoodunited.org"}/friends/invite/fx-invite-7Qk2`, expires_at: isoAt(14, 12), max_uses: 5, uses: 0 });

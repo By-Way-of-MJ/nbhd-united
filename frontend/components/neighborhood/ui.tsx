@@ -182,7 +182,7 @@ export function QrCode({ value, size = 168, label }: { value: string; size?: num
 }
 
 /** A link on one quiet line with Copy (and Share, where the device has it). */
-export function CopyLink({ url, label = "Invite link" }: { url: string; label?: string }) {
+export function CopyLink({ url, label = "Invite link", text }: { url: string; label?: string; text?: string }) {
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);
   const canShare = typeof navigator !== "undefined" && typeof navigator.share === "function";
@@ -207,7 +207,7 @@ export function CopyLink({ url, label = "Invite link" }: { url: string; label?: 
           {copied ? "Copied" : "Copy"}
         </button>
         {canShare ? (
-          <button type="button" onClick={() => void navigator.share({ url }).catch(() => {})} className={textBtnCls}>
+          <button type="button" onClick={() => void navigator.share(text ? { text, url } : { url }).catch(() => {})} className={textBtnCls}>
             Share
           </button>
         ) : null}
