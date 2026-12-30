@@ -413,14 +413,14 @@ def invite_url(invite) -> str:
     return f"{base}/friends/invite/{invite.token}"
 
 
-def redeem_invite(tenant, user, token: str) -> Friendship | dict:
+def claim_invite(tenant, user, token: str) -> Friendship | dict:
     """Use an invite link of either kind. A personal one returns the new edge;
     a group one returns the circle joined, and makes no edge."""
     if FriendInvite.objects.filter(token=token, circle__isnull=False).exists():
         from .circles import join_by_group_link
 
         return join_by_group_link(tenant, user, token)
-    return claim_invite(tenant, user, token)
+    return _claim_personal_invite(tenant, user, token)
 
 
 def _group_preview(invite) -> dict:
@@ -454,11 +454,11 @@ def invite_metadata(token: str) -> dict:
     }
 
 
-def claim_invite(tenant, user, token: str) -> Friendship:
+def _claim_personal_invite(tenant, user, token: str) -> Friendship:
     """An existing subscriber claims an invite → the edge resolves to
     ``accepted`` immediately (design §2.3). Non-subscriber signup→auto-accept
     happens in tenants.OnboardTenantView. Personal links only: a group link
-    must never create an edge, see redeem_invite."""
+    must never create an edge, so callers go through claim_invite."""
     invite = (
         FriendInvite.objects.select_related("inviter", "inviter__user").filter(token=token, circle__isnull=True).first()
     )

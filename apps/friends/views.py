@@ -192,7 +192,7 @@ class InviteClaimView(FriendsView):
 
     def post(self, request, token):
         tenant = self.get_tenant(request)
-        result = services.redeem_invite(tenant, request.user, token)
+        result = services.claim_invite(tenant, request.user, token)
         return Response(result if isinstance(result, dict) else _wave_result(result, tenant))
 
 

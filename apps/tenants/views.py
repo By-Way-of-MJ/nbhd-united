@@ -161,9 +161,9 @@ class OnboardTenantView(APIView):
     @staticmethod
     def _claim_invite_quietly(tenant, user, token: str) -> None:
         try:
-            from apps.friends.services import redeem_invite
+            from apps.friends.services import claim_invite
 
-            redeem_invite(tenant, user, token)
+            claim_invite(tenant, user, token)
         except Exception:  # noqa: BLE001 — a bad invite never blocks signup
             logger.info("signup invite claim skipped for tenant %s (invalid/expired token)", str(tenant.id)[:8])
 
