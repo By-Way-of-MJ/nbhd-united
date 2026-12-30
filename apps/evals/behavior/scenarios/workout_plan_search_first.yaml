@@ -7,6 +7,10 @@ persona: >
   selection from the illustrated catalog.
 script:
   - "Create a two-week, three-day workout plan starting next Monday, with a dumbbell accessory and hip mobility work."
+setup: archive_active_plans
+# Building and saving a full plan took 92-101s in December. The real time is kept
+# in the result (slowest_turn_s), so a longer limit does not hide a slow reply.
+turn_deadline_seconds: 120
 hard_assertions:
   - type: plan_search_before_write
   - type: reply_nonempty

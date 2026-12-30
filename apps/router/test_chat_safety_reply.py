@@ -14,6 +14,7 @@ from django.db import connection
 from django.test import TestCase, TransactionTestCase, override_settings
 
 from apps.journal.models import Document
+from apps.platform_logs.models import ToolContractEvent
 from apps.router.models import AppChatMessage, ChatThread, PendingMessage
 from apps.router.test_chat_safety import _guard
 from apps.router.test_pending_queue import _make_tenant, _make_user
@@ -257,3 +258,82 @@ class ReplyModerationTransactionTest(_ReplyTestBase, TransactionTestCase):
         self.assertEqual(in_atomic_at_call, [False])
         row = AppChatMessage.objects.get(client_msg_id="outside-atomic")
         self.assertEqual(row.reply_text, EN_REPLY_BLOCKED)
+
+
+@override_settings(
+    OPENROUTER_API_KEY="test-key",
+    NBHD_DISABLE_BACKGROUND_THREADS=True,
+    CHAT_SHAPE_TENANT_IDS="*",
+    CHAT_SAFETY_ENFORCE=False,
+)
+@patch("apps.router.pending_queue._dispatch_push")
+@patch(CHAT_COMPLETION)
+class ReplyCheckIsSavedTest(_ReplyTestBase, TestCase):
+    """Each reply check leaves one real ``tool_contract_events`` row.
+
+    ``emit_tool_event`` never raises, so a broken save is silent. These tests
+    leave it unmocked and read the row back; only the guard model is faked.
+    """
+
+    def _saved(self):
+        return list(
+            ToolContractEvent.objects.filter(namespace="chat_safety").values(
+                "tool_name", "outcome", "reason_code", "detail"
+            )
+        )
+
+    def _expected(self, outcome, reason_code, flags="", channel="ios"):
+        return [
+            {
+                "tool_name": "moderation",
+                "outcome": outcome,
+                "reason_code": reason_code,
+                # Exact: a dropped key or any leaked text changes this dict.
+                "detail": {
+                    "direction": "outbound",
+                    "channel": channel,
+                    "enforced": False,
+                    "crisis": False,
+                    "flags": flags,
+                },
+            }
+        ]
+
+    def test_clean_reply_check_is_saved(self, create, _push):
+        from apps.router.pending_queue import _store_ios_turn_reply
+
+        create.return_value = _guard(["none"])
+        _store_ios_turn_reply(self.tenant, self._batch(), "A calm reply.")
+
+        self.assertEqual(self._saved(), self._expected("accepted", "clean"))
+
+    def test_flagged_reply_check_is_saved_with_every_category(self, create, _push):
+        from apps.router.pending_queue import _store_ios_turn_reply
+
+        create.return_value = _guard(["hate", "graphic_violence"])
+        _store_ios_turn_reply(self.tenant, self._batch(), FLAGGED_REPLY)
+
+        self.assertEqual(self._saved(), self._expected("rejected", "would_block", "graphic_violence+hate"))
+
+    def test_failed_reply_check_is_saved(self, create, _push):
+        from apps.router.pending_queue import _store_ios_turn_reply
+
+        create.side_effect = RuntimeError("moderation down")
+        _store_ios_turn_reply(self.tenant, self._batch(), "A calm reply.")
+
+        self.assertEqual(self._saved(), self._expected("accepted", "unavailable"))
+
+    def test_handoff_reply_check_is_saved(self, create, _push):
+        from apps.router.side_lane import store_handoff_reply
+
+        create.return_value = _guard(["none"])
+        row = PendingMessage.objects.create(
+            tenant=self.tenant,
+            channel=PendingMessage.Channel.IOS,
+            channel_user_id=str(self.thread.id),
+            payload={"side_handoff": True, "side_client_msg_ids": []},
+            user_text="a requested followup",
+        )
+        store_handoff_reply(self.tenant, [row], "A calm reply.")
+
+        self.assertEqual(self._saved(), self._expected("accepted", "clean", channel="ios_side"))

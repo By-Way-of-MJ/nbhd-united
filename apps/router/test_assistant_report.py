@@ -106,8 +106,8 @@ class AssistantReportTest(TestCase):
         self.alert.assert_called_once()
         args, kwargs = self.alert.call_args
         message = args[0]
-        self.assertEqual(kwargs["subject"], "NBHD chat report")
-        self.assertIn("app_reply", message)
+        self.assertEqual(kwargs["subject"], "NBHD: someone reported a message")
+        self.assertIn("a reply from the assistant", message)
         self.assertIn("Hate or abuse", message)
         self.assertNotRegex(message, r"\bhi\b")
         self.assertNotIn("secret note", message)

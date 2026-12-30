@@ -85,13 +85,15 @@ def check_quarantine_alerts(tenant) -> None:
         _send_alert(
             fingerprint=f"transcript-quarantine-rate:{tenant.id}",
             cooldown=_RATE_COOLDOWN,
-            subject="[TRANSCRIPTS] Quarantine rate above 1%",
+            subject="NBHD: some messages are missing from the chat record",
             body=(
-                f"Tenant ID: {tenant.id}\n"
-                f"Window: trailing 24h\n"
-                f"Captured events: {event_count}\n"
-                f"Quarantines: {quarantine_count}\n"
-                f"Total attempts: {denominator}\n"
+                f"In the last 24 hours, {quarantine_count} of {denominator} messages of one account were not saved to its "
+                "chat record.\n"
+                "That is above the 1% limit. The chat itself still works.\n\n"
+                "Details\n"
+                f"Account: {tenant.id}\n"
+                f"Saved: {event_count}\n"
+                f"Not saved: {quarantine_count}\n"
             ),
         )
 
@@ -100,11 +102,13 @@ def check_quarantine_alerts(tenant) -> None:
         _send_alert(
             fingerprint=f"transcript-permanent-loss:{tenant.id}:{source_type}",
             cooldown=_PERMANENT_LOSS_COOLDOWN,
-            subject="[TRANSCRIPTS] Permanent capture loss detected",
+            subject="NBHD: messages lost from the chat record for good",
             body=(
-                f"Tenant ID: {tenant.id}\n"
-                f"Window: trailing 24h\n"
-                f"Source type: {source_type}\n"
-                f"Permanent-loss quarantines: {item['count']}\n"
+                f"In the last 24 hours, {item['count']} message(s) of one account could not be saved to its chat record.\n"
+                "They can't be recovered there. The chat itself still works.\n\n"
+                "Details\n"
+                f"Account: {tenant.id}\n"
+                f"Where they came from: {source_type}\n"
+                f"Lost: {item['count']}\n"
             ),
         )

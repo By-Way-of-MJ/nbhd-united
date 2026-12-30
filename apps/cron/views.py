@@ -238,10 +238,9 @@ TASK_MAP = {
     # delivery to /api/cron/trigger/slo_snapshot/ (zero-arg). See
     # apps/evals/suites/slo_snapshot.py.
     "slo_snapshot": "apps.evals.tasks.slo_snapshot_task",
-    # Eval Suite 4 — Monday weekly SLO digest. Reads the trailing 7 days of
-    # slo_snapshot runs/results and emails the platform owner a one-page plain-text
-    # trend (per-metric min/max/latest vs threshold + breach days) via the gated
-    # send_slo_digest. A READOUT, not an alarm: it sends even when all-green; no owner
+    # Eval Suite 4 — the owner's weekly numbers, every Monday: how it runs, the daily
+    # self-tests, cost, people and what the assistant couldn't do
+    # (apps/steward/weekly_email.py), via the gated send_slo_digest. A READOUT, not an alarm: it sends even when all-green; no owner
     # is a quiet skip, while an attempted send failure raises and this endpoint returns
     # 500 for QStash visibility/retry. Zero-arg, no-body QStash publish.
     "weekly_slo_digest": "apps.evals.tasks.weekly_slo_digest_task",
@@ -2137,7 +2136,7 @@ def _send_alert_via_pushover(message: str) -> str:
             data={
                 "token": token,
                 "user": user,
-                "title": "NBHD Health Alert",
+                "title": "NBHD alert",
                 "message": message,
                 # priority 1 = high: bypasses the phone's quiet hours so a real
                 # outage isn't muted overnight. (2 would require ack/retry config.)
@@ -2179,6 +2178,13 @@ def _send_alert_via_pushover(message: str) -> str:
         return "timeout"
     logger.warning("Pushover returned %d (transient): %s", resp.status_code, resp.text[:200])
     return "transient"
+
+
+_HEALTH_CHECK_FAILURES = {
+    "status": "the account is not active",
+    "container": "no server is set up",
+    "gateway": "the server did not answer",
+}
 
 
 @csrf_exempt
@@ -2239,20 +2245,26 @@ def run_health_check(request):
         already_alerted = cache.get(cache_key)
 
         if not already_alerted:
-            lines = [f"NBHD Health Alert — {len(confirmed)}/{len(results)} tenant(s) unhealthy:"]
+            subject = f"NBHD: {len(confirmed)} of {len(results)} assistants not answering"
+            lines = [f"{len(confirmed)} of {len(results)} assistants did not answer two checks in a row:"]
             for r in confirmed[:10]:
                 name = r.get("display_name", "?")
                 container = r.get("container", "?")
                 checks = r.get("checks", {})
                 failed = [k for k, v in checks.items() if not v.get("ok")]
-                detail = ", ".join(failed) if failed else r.get("error", "unknown")
-                lines.append(f"  - {name} ({container}): {detail}")
+                detail = (
+                    ", ".join(_HEALTH_CHECK_FAILURES.get(k, k) for k in failed)
+                    if failed
+                    else f"the check itself failed ({r.get('error', 'unknown')})"
+                )
+                lines.append(f"  - {name}: {detail} [{container}]")
             if len(confirmed) > 10:
                 lines.append(f"  ... and {len(confirmed) - 10} more")
+            lines.append("People writing to them may get no reply. Checks run every 5 minutes.")
 
             from apps.common.operator_alert import send_operator_alert
 
-            status = send_operator_alert("\n".join(lines))
+            status = send_operator_alert("\n".join(lines), subject=subject)
             # Cooldown policy:
             #   delivered / undeliverable -> full 30-min cooldown (it landed, or
             #     retrying won't fix it: missing config / CF-Access 302 / 4xx).

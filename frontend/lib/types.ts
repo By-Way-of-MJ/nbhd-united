@@ -1158,6 +1158,20 @@ export interface FriendInvitePreview {
   inviter_handle: string;
   inviter_hue: number;
   valid: boolean;
+  /** Set for a live group link: joining puts you in the group, not in the host's neighbors. */
+  circle?: { name: string; spots_left: number } | null;
+}
+
+/** The one address a host shares so many people can join a cluster. */
+export interface GroupLink {
+  url: string;
+  expires_at: string;
+}
+
+export interface GroupLinkResult {
+  circle_id: string;
+  group_link: GroupLink | null;
+  spots_left: number;
 }
 
 // ── Neighborhood shares (PR2) ────────────────────────────────────────────────
@@ -1410,6 +1424,9 @@ export interface CircleDetail {
   // still return null — see apps/friends/circles.py get_circle_detail).
   thread_id: string | null;
   invite_code: string | null;
+  // Host only; null when there is no live link.
+  group_link?: GroupLink | null;
+  spots_left?: number;
 }
 
 export interface CircleJoinResult {

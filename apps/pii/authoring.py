@@ -19,12 +19,14 @@ from apps.pii.redactor import (
     _PLACEHOLDER_RE,
     MINT_ALL,
     MINT_NEVER,
+    MINT_NOTE_PEOPLE,
     MINT_VALIDATED,
     NeuralDetectorUnavailable,
     _detect_pii,
     _detecting_for,
     _filter_results,
     _neural_detector_available,
+    _owner_names,
     _reset_neural_detector_outcome,
     redact_user_message,
     redact_user_message_checked,
@@ -178,6 +180,7 @@ def _residual_summary(
     *,
     kinds_to_count: frozenset[str] | None = _RESIDUAL_KINDS,
     background: bool = False,
+    allow_names: frozenset[str] | set[str] = frozenset(),
 ) -> dict[str, Any]:
     """Count unknown detections without retaining their values.
 
@@ -202,7 +205,7 @@ def _residual_summary(
     if _neural_detector_available() is not True:
         raise NeuralDetectorUnavailable
     denylist = getattr(tenant, "pii_denylist", None) or {}
-    results = _filter_results(results, text, set(), denylist=denylist, tenant=tenant)
+    results = _filter_results(results, text, set(allow_names), denylist=denylist, tenant=tenant)
     placeholder_ranges = [(match.start(), match.end()) for match in _PLACEHOLDER_RE.finditer(text)]
     known = inverted_names_ci(getattr(tenant, "pii_entity_map", None) or {})
 
@@ -306,6 +309,7 @@ def author_text(
     model_label: str | None = None,
     flag_off_legacy_redaction: bool = True,
     defer_detection: bool = False,
+    hide_people: bool = False,
     _force_checked: bool = False,
     _mint_policy_override: str | None = None,
     _require_no_residual: bool = False,
@@ -339,6 +343,9 @@ def author_text(
     not mint on this deferred path, so deferring the detector changes only when
     unknown residuals are classified; known values are still placeholdered
     before persistence. Owner writers may not use this mode.
+
+    ``hide_people`` is for the repair sweep on listed tenants: new people's names
+    are hidden too, see :mod:`apps.pii.note_names`.
 
     The underscore-prefixed controls are reserved for W4 historical migration:
     its batch pre-scan owns all MINT_ALL writes under one lock, so the later
@@ -412,6 +419,9 @@ def author_text(
     mint, allow_user_name = _WRITER_POLICIES[writer]
     if _mint_policy_override is not None:
         mint = _mint_policy_override
+    elif hide_people:
+        # The owner's own name stays readable, as it does in chat.
+        mint, allow_user_name = MINT_NOTE_PEOPLE, True
     authoring_input = text
     if writer in {"runtime", "background"}:
         # The checked redactor substitutes known values before its NER pass.
@@ -534,7 +544,12 @@ def author_text(
         # migration fence trusts `placeholder` and the repair sweep only revisits
         # unconfirmed/residual.
         try:
-            residual_spans = _residual_summary(tenant, stored, **detector_kwargs)
+            residual_spans = _residual_summary(
+                tenant,
+                stored,
+                **({"allow_names": _owner_names(tenant)} if mint == MINT_NOTE_PEOPLE else {}),
+                **detector_kwargs,
+            )
         except NeuralDetectorUnavailable:
             stored = _redact_active_known_values(tenant, stored, seam=f"{seam}:known-fallback")
             receipt = {
@@ -559,6 +574,8 @@ def author_text(
             if residual_spans["count"]:
                 receipt["state"] = "residual"
                 receipt["residual_spans"] = residual_spans
+            if mint == MINT_NOTE_PEOPLE:
+                receipt["people_checked"] = True
 
     return _finalize(
         tenant,

@@ -515,6 +515,29 @@ test("successful search marks only the next plan or workout write", async (t) =>
   assert.deepEqual(writes.map((body) => body._searched_before_write), [true, false, true, false]);
 });
 
+test("a rejected write keeps the search mark for the corrected retry", async (t) => {
+  setRuntimeEnv(t);
+  const marks = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (new URL(url).pathname.endsWith("/exercises/")) {
+      return response(200, JSON.stringify({ results: [], total: 0 }));
+    }
+    marks.push(JSON.parse(options.body)._searched_before_write);
+    return marks.length === 1
+      ? response(400, JSON.stringify({ error: "invalid_schedule" }))
+      : response(200, JSON.stringify({ id: "row-1" }));
+  });
+  const tools = collectTools({ apiBaseUrl: "https://nbhd.example" });
+  const plan = { name: "Plan", weeks: 1, days_per_week: 1, schedule_json: { monday: {} } };
+
+  await tools.nbhd_fuel_search_exercises.execute("search-1", { query: "curl" });
+  await tools.nbhd_fuel_create_plan.execute("write-1", plan);
+  await tools.nbhd_fuel_create_plan.execute("write-2", plan);
+  await tools.nbhd_fuel_create_plan.execute("write-3", plan);
+
+  assert.deepEqual(marks, [true, true, false]);
+});
+
 test("write tools render catalog matches from their own local request", async (t) => {
   setRuntimeEnv(t);
   t.mock.method(globalThis, "fetch", async () =>

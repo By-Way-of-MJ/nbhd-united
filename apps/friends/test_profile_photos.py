@@ -129,6 +129,25 @@ class ProfilePhotoTests(TestCase):
             check.assert_not_called()
         self.assertFalse(NeighborPhoto.objects.filter(profile=self.pa).exists())
 
+    def test_only_everyday_photo_types_are_opened(self):
+        # The upload decides which native decoder runs, so rare ones stay shut.
+        image = Image.new("RGB", (200, 200), (90, 120, 160))
+        for fmt in ("TIFF", "JPEG2000", "PCX", "TGA", "ICO", "PPM"):
+            with self.subTest(refused=fmt):
+                out = io.BytesIO()
+                image.save(out, format=fmt)
+                response, check = self.upload(self.a, out.getvalue())
+                self.assertEqual(response.status_code, 400)
+                check.assert_not_called()
+        self.assertFalse(NeighborPhoto.objects.filter(profile=self.pa).exists())
+
+        for fmt in ("JPEG", "MPO", "PNG", "WEBP", "GIF"):
+            with self.subTest(accepted=fmt):
+                out = io.BytesIO()
+                image.save(out, format=fmt)
+                response, _ = self.upload(self.a, out.getvalue())
+                self.assertEqual(response.status_code, 200)
+
     # ── Change / remove ─────────────────────────────────────────────────────
 
     def test_changing_bumps_the_version_and_removing_deletes_the_bytes(self):

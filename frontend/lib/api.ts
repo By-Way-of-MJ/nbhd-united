@@ -2135,7 +2135,7 @@ export function fetchFriendInvite(token: string): Promise<import("@/lib/types").
   });
 }
 
-export function claimFriendInvite(token: string): Promise<import("@/lib/types").WaveResult> {
+export function claimFriendInvite(token: string): Promise<import("@/lib/types").WaveResult | import("@/lib/types").CircleJoinResult> {
   return apiFetch(`/api/v1/friends/invites/${encodeURIComponent(token)}/claim/`, {
     method: "POST",
   });
@@ -2658,6 +2658,13 @@ export function regenerateInviteCode(circleId: string): Promise<{ circle_id: str
     `/api/v1/friends/circles/${circleId}/invite-code/`,
     { method: "POST" },
   );
+}
+
+/** The host makes (replacing any old one) or turns off a cluster's group link. */
+export function setGroupLink(circleId: string, on: boolean): Promise<import("@/lib/types").GroupLinkResult> {
+  return apiFetch<import("@/lib/types").GroupLinkResult>(`/api/v1/friends/circles/${circleId}/group-link/`, {
+    method: on ? "POST" : "DELETE",
+  });
 }
 
 /** GET /api/v1/datebook/agenda/?days=N — the owner's calendar projection (read-only). */
