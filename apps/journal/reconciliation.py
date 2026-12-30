@@ -4,7 +4,7 @@ Called by the extended nightly extraction (``run_extraction_for_tenant``)
 on tenants with ``experimental_typed_journal_lifecycle`` on. Given the
 day's journal evidence, the LLM proposes deltas against the tenant's
 open ``Task`` rows and active ``Goal`` rows (complete, skip, defer,
-in_progress, subtask_create, achieve, abandon). This module gathers
+in_progress, achieve, abandon). This module gathers
 the LLM context, applies each delta safely (tenant-scoped, idempotent),
 and records a ``PendingTaskAction`` row so the morning summary can
 offer per-item Remove buttons that revert via ``before_state``.
@@ -167,6 +167,10 @@ def apply_task_action(
         return None
     if task.status == target_state:
         return None
+    # A postponed task stays postponed. The one exception is finishing it: if the
+    # user writes that it's done, close it rather than keep it on the shelf.
+    if task.status == Task.Status.DEFERRED and action != "complete":
+        return None
 
     from apps.pii.authoring import author_text
 
@@ -209,33 +213,41 @@ def apply_task_action(
     )
 
 
-def apply_subtask_create(
-    *,
-    tenant: Tenant,
-    parent_task_id: str,
-    title: str,
-    source_date: date,
-) -> PendingTaskAction | None:
-    """Create a child Task under an existing parent, scoped to the tenant."""
+def _is_active(task: Task) -> bool:
+    """True when the task and every task above it is open or in progress."""
+    seen = set()
+    while task is not None and task.id not in seen:
+        if task.status not in (Task.Status.OPEN, Task.Status.IN_PROGRESS):
+            return False
+        seen.add(task.id)
+        task = task.parent_task
+    return True
+
+
+def resolve_subtask_proposal(*, tenant: Tenant, parent_task_id: str, title: str) -> tuple[Task, str] | None:
+    """Validate an LLM-proposed subtask. Returns ``(parent, title)`` or ``None``.
+
+    Creates nothing: the caller asks the user first. Rejects a subtask when its
+    parent (or anything above the parent) is postponed or closed. Adding an open
+    step under a deferred task puts the postponed work straight back on the
+    user's list (2026-12-23).
+    """
     uuid = _coerce_uuid(parent_task_id)
-    if uuid is None:
+    title = (title or "").strip()
+    if uuid is None or not title:
         return None
     try:
         parent = Task.objects.get(id=uuid, tenant=tenant)
     except Task.DoesNotExist:
         return None
-
-    title = (title or "").strip()
-    if not title:
+    if not _is_active(parent):
         return None
 
-    # Resurrection guard. This is reached from the nightly extraction's
-    # `subtasks_added` deltas — the same untrusted-reasoning surface behind the
-    # task-resurrection loop. Block a subtask that duplicates an existing
-    # top-level task (the resurrection shape: a completed item re-derived from
-    # prose) or a sibling already under this parent. Identical subtask titles
-    # under *different* parents are legitimate, so those are not deduped.
-    # See apps/journal/dedup.py.
+    # Resurrection guard. Block a subtask that duplicates an existing top-level
+    # task (the resurrection shape: a completed item re-derived from prose), a
+    # sibling already under this parent, or anything the user postponed.
+    # Identical subtask titles under *different* active parents are legitimate,
+    # so those are not deduped. See apps/journal/dedup.py.
     from datetime import timedelta
 
     from django.db.models import Q
@@ -245,56 +257,12 @@ def apply_subtask_create(
 
     cutoff = timezone.now() - timedelta(days=DEFAULT_CLOSED_WINDOW_DAYS)
     open_states = (Task.Status.OPEN, Task.Status.IN_PROGRESS)
-    scope = (
-        Task.objects.filter(tenant=tenant)
-        .filter(Q(parent_task__isnull=True) | Q(parent_task=parent))
-        .filter(Q(status__in=open_states) | Q(updated_at__gte=cutoff))
-    )
+    nearby = Q(parent_task__isnull=True) | Q(parent_task=parent)
+    recent = Q(status__in=open_states) | Q(updated_at__gte=cutoff)
+    scope = Task.objects.filter(tenant=tenant).filter((nearby & recent) | Q(status=Task.Status.DEFERRED))
     if any(titles_match(title, existing.title) for existing in scope):
         return None
-
-    from apps.pii.authoring import author_text, truncate_placeholder_safe
-
-    authored_title = author_text(
-        tenant,
-        title,
-        seam="journal.reconciliation.subtask.create",
-        writer="background",
-        field="title",
-        model_label="journal.Task",
-    )
-    authored_description = author_text(
-        tenant,
-        "",
-        seam="journal.reconciliation.subtask.create",
-        writer="background",
-        field="description",
-        model_label="journal.Task",
-    )
-    subtask = Task.objects.create(
-        tenant=tenant,
-        title=truncate_placeholder_safe(
-            authored_title.text,
-            Task._meta.get_field("title").max_length,
-        ),
-        description=authored_description.text,
-        pii_receipts={
-            "title": authored_title.receipt,
-            "description": authored_description.receipt,
-        },
-        parent_task=parent,
-        parent_goal=parent.parent_goal,
-        pillar=parent.pillar,
-    )
-
-    return PendingTaskAction.objects.create(
-        tenant=tenant,
-        kind=PendingTaskAction.Kind.SUBTASK_CREATE,
-        task=subtask,
-        evidence="",
-        source_date=source_date,
-        before_state={"created": True},
-    )
+    return parent, title
 
 
 def apply_goal_action(
@@ -367,10 +335,10 @@ def apply_reconciliation_deltas(
 ) -> list[PendingTaskAction]:
     """Apply every delta in the LLM's reconciliation response.
 
-    Order: task state changes first (so a parent task may be marked
-    'in_progress' before a subtask is added under it); then subtask
-    creates; then goal state changes. Skips any malformed entries
-    silently — the LLM's output is untrusted.
+    Task state changes first, then goal state changes. Skips any malformed
+    entries silently — the LLM's output is untrusted. ``subtasks_added`` is not
+    applied here: new items need the user's yes, so the extraction runner turns
+    them into proposals (see ``resolve_subtask_proposal``).
     """
     actions: list[PendingTaskAction] = []
 
@@ -382,18 +350,6 @@ def apply_reconciliation_deltas(
             task_id=str(entry.get("task_id") or ""),
             action=str(entry.get("action") or "").strip(),
             evidence=str(entry.get("evidence") or "").strip(),
-            source_date=source_date,
-        )
-        if action:
-            actions.append(action)
-
-    for entry in deltas.get("subtasks_added", []) or []:
-        if not isinstance(entry, dict):
-            continue
-        action = apply_subtask_create(
-            tenant=tenant,
-            parent_task_id=str(entry.get("parent_task_id") or ""),
-            title=str(entry.get("title") or ""),
             source_date=source_date,
         )
         if action:

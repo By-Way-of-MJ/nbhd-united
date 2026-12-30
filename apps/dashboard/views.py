@@ -285,7 +285,7 @@ class HorizonsView(APIView):
         ).order_by("-created_at")
         pending = live_extractions.filter(kind__in=[PendingExtraction.Kind.GOAL, PendingExtraction.Kind.TASK])[
             :10
-        ].values("id", "kind", "text", "pii_receipts", "confidence", "source_date", "created_at")
+        ].values("id", "kind", "text", "pii_receipts", "confidence", "source_date", "created_at", "parent_task__title")
         purpose_cards = live_extractions.filter(kind=PendingExtraction.Kind.PURPOSE)[:10]
 
         # 3. Weekly pulse (last 4 weeks) — try legacy model first
@@ -496,6 +496,10 @@ class HorizonsView(APIView):
                         "id": str(p["id"]),
                         "kind": p["kind"],
                         "text": rehydrate_for_tenant(tenant, p["text"]),
+                        # Set when this is a step under an existing task.
+                        "parent_title": (
+                            rehydrate_for_tenant(tenant, p["parent_task__title"]) if p["parent_task__title"] else None
+                        ),
                         "pii_receipts": resolve_receipt_values(
                             p.get("pii_receipts") or {},
                             getattr(tenant, "pii_entity_map", None),
