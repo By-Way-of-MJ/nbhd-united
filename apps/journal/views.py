@@ -720,43 +720,20 @@ class ExtractionApproveView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, extraction_id: UUID):
-        tenant = _get_tenant_for_user(request.user)
+        from apps.journal.suggestions import approve_extraction
+
         pending = PendingExtraction.objects.filter(
             id=extraction_id,
-            tenant=tenant,
+            tenant=_get_tenant_for_user(request.user),
             status=PendingExtraction.Status.PENDING,
         ).first()
-        if not pending:
-            return Response({"detail": "Not found or already processed."}, status=status.HTTP_404_NOT_FOUND)
-
-        from apps.router.extraction_callbacks import _approve_goal, _approve_task
-
-        lesson_id = None
         try:
-            if pending.kind == PendingExtraction.Kind.GOAL:
-                _approve_goal(pending)
-            elif pending.kind == PendingExtraction.Kind.TASK:
-                _approve_task(pending)
-            elif pending.kind == PendingExtraction.Kind.PURPOSE:
-                from apps.router.extraction_callbacks import _approve_purpose
-
-                _approve_purpose(pending)
-            elif pending.kind == PendingExtraction.Kind.LESSON:
-                from apps.router.extraction_callbacks import _approve_lesson
-
-                _, lesson_id = _approve_lesson(pending)
+            approved = pending is not None and approve_extraction(pending) is not None
         except Exception:
             logger.exception("extraction approve failed for %s", extraction_id)
             return Response({"detail": "Approval failed."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-        pending.status = PendingExtraction.Status.APPROVED
-        pending.resolved_at = timezone.now()
-        if pending.kind == PendingExtraction.Kind.LESSON and lesson_id:
-            pending.lesson_id = lesson_id
-            pending.save(update_fields=["status", "resolved_at", "lesson_id"])
-        else:
-            pending.save(update_fields=["status", "resolved_at"])
-
+        if not approved:
+            return Response({"detail": "Not found or already processed."}, status=status.HTTP_404_NOT_FOUND)
         return Response({"id": str(pending.id), "status": "approved"})
 
 
@@ -766,17 +743,54 @@ class ExtractionDismissView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, extraction_id: UUID):
-        tenant = _get_tenant_for_user(request.user)
+        from apps.journal.suggestions import dismiss_extraction
+
         pending = PendingExtraction.objects.filter(
             id=extraction_id,
-            tenant=tenant,
+            tenant=_get_tenant_for_user(request.user),
             status=PendingExtraction.Status.PENDING,
         ).first()
-        if not pending:
+        if pending is None or not dismiss_extraction(pending):
             return Response({"detail": "Not found or already processed."}, status=status.HTTP_404_NOT_FOUND)
-
-        pending.status = PendingExtraction.Status.DISMISSED
-        pending.resolved_at = timezone.now()
-        pending.save(update_fields=["status", "resolved_at"])
-
         return Response({"id": str(pending.id), "status": "dismissed"})
+
+
+class SuggestionListView(APIView):
+    """GET /api/v1/journal/suggestions/?day=YYYY-MM-DD — what the nightly update asked from one day's note."""
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from datetime import date as date_type
+
+        from apps.journal.suggestions import suggestions_for_day
+
+        try:
+            day = date_type.fromisoformat(request.query_params.get("day", ""))
+        except ValueError:
+            return Response({"detail": "day must be YYYY-MM-DD."}, status=status.HTTP_400_BAD_REQUEST)
+        return Response({"suggestions": suggestions_for_day(_get_tenant_for_user(request.user), day)})
+
+
+class SuggestionAnswerView(APIView):
+    """POST /api/v1/journal/suggestions/<item|change>/<uuid>/<approve|dismiss|undo>/
+
+    Returns the suggestion as it now stands. An answer another surface already
+    gave is not an error: the client redraws from the returned state.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, source: str, suggestion_id: UUID, verb: str):
+        from apps.journal.suggestions import CHANGE, ITEM, VERBS, SuggestionError, answer_suggestion
+
+        tenant = _get_tenant_for_user(request.user)
+        if source not in (ITEM, CHANGE) or verb not in VERBS:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        try:
+            suggestion = answer_suggestion(tenant, source, suggestion_id, verb)
+        except SuggestionError:
+            return Response({"detail": "Could not save."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        if suggestion is None:
+            return Response({"detail": "Not found."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(suggestion)

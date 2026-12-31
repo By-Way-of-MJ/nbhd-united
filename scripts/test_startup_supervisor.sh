@@ -56,6 +56,8 @@ role = sys.argv[1]
 directory = os.environ["FAKE_STATE_DIR"]
 starts_path = os.path.join(directory, role + ".starts")
 pids_path = os.path.join(directory, role + ".pids")
+with open(os.path.join(directory, role + ".trim"), "w", encoding="utf-8") as trim:
+    trim.write(os.environ.get("MALLOC_TRIM_THRESHOLD_", "unset"))
 with open(starts_path, "a", encoding="utf-8") as starts:
     starts.write("start\n")
 with open(pids_path, "a", encoding="utf-8") as pids:
@@ -202,6 +204,9 @@ SUPERVISOR_PID=$!
 wait_for_lines "$signal_dir/sidecar.starts" 1
 wait_for_lines "$signal_dir/poller.starts" 1
 wait_for_lines "$signal_dir/gunicorn.starts" 1
+[ "$(cat "$signal_dir/sidecar.trim")" = "131072" ] || fail "sidecar did not get the memory trim setting"
+[ "$(cat "$signal_dir/poller.trim")" = "unset" ] || fail "memory trim setting leaked beyond the sidecar"
+echo "PASS: only the sidecar gets the memory trim setting"
 kill -TERM "$SUPERVISOR_PID"
 signal_rc=0
 wait "$SUPERVISOR_PID" || signal_rc=$?

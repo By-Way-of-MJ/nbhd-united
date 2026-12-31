@@ -21,6 +21,7 @@ import {
   useNeighborhoodHomeQuery,
   useOpenThreadMutation,
   usePatchMembershipMutation,
+  useGroupLinkMutation,
   useRegenerateInviteCodeMutation,
   useRemoveCircleMemberMutation,
   useSendWaveMutation,
@@ -191,6 +192,59 @@ function SharedMap({ circle, members, onPerson }: { circle: CircleDetail; member
   );
 }
 
+/** One link for many people, whether or not they know the host or have an account yet. */
+function GroupLinkBlock({ circle }: { circle: CircleDetail }) {
+  const change = useGroupLinkMutation();
+  const [confirmOff, setConfirmOff] = useState(false);
+  const link = circle.group_link;
+  const spots = circle.spots_left ?? 0;
+  const error = change.isError ? <ErrorLine>{getErrorMessage(change.error)}</ErrorLine> : null;
+  if (!link) {
+    return (
+      <div className="flex flex-col gap-3">
+        <p className="text-[0.875rem] leading-relaxed text-os-muted">
+          One link you can post or send to many people. Anyone who has it can join, even without an NBHD account yet. They&rsquo;ll see this cluster&rsquo;s name and yours before joining, and its members and conversation after.
+        </p>
+        <button type="button" className={`${ghostBtnCls} self-start`} disabled={change.isPending || spots === 0} onClick={() => change.mutate({ id: circle.circle_id, on: true })}>
+          {change.isPending ? "Making the link…" : "Make a group link"}
+        </button>
+        {spots === 0 ? <p className="text-[0.8125rem] text-os-faint">This cluster is full.</p> : null}
+        {error}
+      </div>
+    );
+  }
+  const until = new Date(link.expires_at).toLocaleDateString("en-US", { month: "long", day: "numeric" });
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-[0.875rem] leading-relaxed text-os-muted">
+        Anyone with this link can join {circle.name}. It works until {until}, and {spots === 1 ? "1 place is" : `${spots} places are`} left.
+      </p>
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
+        <QrCode value={link.url} size={112} label={`QR code to join ${circle.name}`} />
+        <div className="min-w-0 flex-1">
+          <CopyLink url={link.url} label="Group link" text={`Join “${circle.name}” on NBHD. If you’re new, you can create an account from the link.`} />
+        </div>
+      </div>
+      {confirmOff ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="text-[0.875rem] text-os-muted">Turn it off? Posts that contain it will stop working. Members stay.</p>
+          <button type="button" className={dangerBtnCls} disabled={change.isPending} onClick={() => change.mutate({ id: circle.circle_id, on: false }, { onSuccess: () => setConfirmOff(false) })}>
+            {change.isPending ? "Turning off…" : "Turn off"}
+          </button>
+          <button type="button" className={quietBtnCls} onClick={() => setConfirmOff(false)}>
+            Keep it
+          </button>
+        </div>
+      ) : (
+        <button type="button" className={`${quietBtnCls} self-start`} onClick={() => setConfirmOff(true)}>
+          Turn off this link
+        </button>
+      )}
+      {error}
+    </div>
+  );
+}
+
 function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { circle: CircleDetail; neighbors: HomeNeighbor[]; focusInvite: boolean; onPerson: (m: CircleMember) => void; onLeft: (message: string) => void }) {
   const regenerate = useRegenerateInviteCodeMutation();
   const leave = useLeaveCircleMutation();
@@ -268,19 +322,20 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
       </section>
 
       <section ref={inviteRef} aria-labelledby="cluster-invite-heading" className="flex flex-col gap-3 border-t border-os-hairline pt-4">
-        <div className="flex items-baseline justify-between gap-3">
-          <h2 id="cluster-invite-heading" className={sectionLabelCls}>
-            Make room for someone
-          </h2>
-          {isAdmin && circle.invite_code ? (
-            <button type="button" className={quietBtnCls} disabled={regenerate.isPending} onClick={() => regenerate.mutate(circle.circle_id)}>
-              {regenerate.isPending ? "Making a new code…" : "New code"}
-            </button>
-          ) : null}
-        </div>
+        <h2 id="cluster-invite-heading" className={sectionLabelCls}>
+          Invite people
+        </h2>
+        {isAdmin ? <GroupLinkBlock circle={circle} /> : null}
         {isAdmin && circle.invite_code ? (
-          <>
-            <p className="text-[0.875rem] leading-relaxed text-os-muted">Share this with a neighbor you&rsquo;re connected with. They choose whether to join; joining makes them visible to the cluster. A new code stops the old one working.</p>
+          <details className="border-t border-os-hairline pt-1">
+            <summary className="os-focus min-h-[44px] cursor-pointer py-3 text-[0.8125rem] text-os-faint">Only for neighbors you already have: use a code</summary>
+            <div className="flex flex-col gap-3 pb-2">
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-[0.875rem] leading-relaxed text-os-muted">This works only for someone you&rsquo;re connected with. A new code stops the old one working.</p>
+              <button type="button" className={quietBtnCls} disabled={regenerate.isPending} onClick={() => regenerate.mutate(circle.circle_id)}>
+                {regenerate.isPending ? "Making a new code…" : "New code"}
+              </button>
+            </div>
             <div className="flex items-center gap-4">
               <QrCode value={clusterInviteUrl(origin, circle.invite_code)} size={112} label={`QR code to join ${circle.name}`} />
               <p className="text-[0.8125rem] text-os-faint">
@@ -289,9 +344,10 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
                 <span className="select-all font-mono text-[0.9375rem] text-os-ink">{circle.invite_code}</span>
               </p>
             </div>
-            <CopyLink url={clusterInviteUrl(origin, circle.invite_code)} label="Cluster invite link" />
-          </>
-        ) : (
+            <CopyLink url={clusterInviteUrl(origin, circle.invite_code)} label="Link for neighbors" />
+            </div>
+          </details>
+        ) : isAdmin ? null : (
           <p className="text-[0.875rem] leading-relaxed text-os-muted">
             {host ? `${host.display_name.split(/\s+/)[0]} hosts this cluster — ask them for the invite link.` : "Only the host can share this cluster’s invite link."}
           </p>
@@ -410,7 +466,7 @@ function PersonPanel({ circle, person, neighbors, onClose, onOpenThread }: { cir
           title={
             <>
               {name}
-              {relation === "blocked" ? <span className="ml-2 align-middle rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted">{BLOCKED_TAG}</span> : null}
+              {relation === "blocked" ? <span className="ml-2 align-middle rounded-full bg-os-sky px-1.5 text-[0.6875rem] text-os-muted font-body">{BLOCKED_TAG}</span> : null}
             </>
           }
         />

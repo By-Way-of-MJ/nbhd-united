@@ -8,7 +8,7 @@ import { getErrorMessage } from "@/lib/errors";
 import { useCreateInviteMutation, useSendWaveMutation } from "@/lib/queries";
 
 /** Wave by @handle, or make a link (and QR) for someone who isn't here yet. */
-export function InvitePanel({ onClose }: { onClose: () => void }) {
+export function InvitePanel({ onClose, onStartCluster }: { onClose: () => void; onStartCluster: () => void }) {
   const wave = useSendWaveMutation();
   const invite = useCreateInviteMutation();
   const [handle, setHandle] = useState("");
@@ -49,7 +49,7 @@ export function InvitePanel({ onClose }: { onClose: () => void }) {
     <SidePanel label="Invite someone" onClose={onClose}>
       <div className="flex flex-1 flex-col gap-7">
         <PanelHeader onClose={onClose} eyebrow="Neighborhood" title="Invite someone" />
-        <p className="text-[0.9375rem] leading-relaxed text-os-muted">Only people you both agree to know can see each other. Nothing here is public.</p>
+        <p className="text-[0.9375rem] leading-relaxed text-os-muted">Only people you both agree to know can see each other. A group link is the exception: anyone who has it can join that group.</p>
 
         <PanelBlock label="Wave by handle">
           <form onSubmit={sendWave} className="flex flex-col gap-4">
@@ -71,13 +71,13 @@ export function InvitePanel({ onClose }: { onClose: () => void }) {
           </form>
         </PanelBlock>
 
-        <PanelBlock label="Or share a link">
+        <PanelBlock label="Or share a personal link">
           {link ? (
             <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
               <QrCode value={link.url} size={148} label="QR code for your invite link" />
               <div className="flex min-w-0 flex-1 flex-col gap-2">
                 <p className="text-[0.875rem] leading-relaxed text-os-muted">
-                  They&rsquo;ll see who invited them, then join NBHD and become your neighbor.
+                  They&rsquo;ll see who invited them, then become your neighbor.
                   {limits ? ` Works ${limits}.` : ""}
                 </p>
                 <CopyLink url={link.url} label="Your invite link" />
@@ -92,6 +92,13 @@ export function InvitePanel({ onClose }: { onClose: () => void }) {
             </>
           )}
           {linkError ? <ErrorLine>{linkError}</ErrorLine> : null}
+        </PanelBlock>
+
+        <PanelBlock label="Inviting several people?">
+          <p className="text-[0.875rem] leading-relaxed text-os-muted">A personal link is for one person. To post one link for many people, open a cluster you host and make a group link, or start a new one.</p>
+          <button type="button" onClick={onStartCluster} className={`${ghostBtnCls} self-start`}>
+            Start a cluster
+          </button>
         </PanelBlock>
       </div>
     </SidePanel>

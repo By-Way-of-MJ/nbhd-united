@@ -35,6 +35,7 @@ import {
   LessonSearchResult,
   ConstellationData,
   CreditsResponse,
+  NightlySuggestion,
 } from "@/lib/types";
 
 export const API_BASE =
@@ -649,6 +650,14 @@ export function approveExtraction(id: string): Promise<{ id: string; status: str
 
 export function dismissExtraction(id: string): Promise<{ id: string; status: string }> {
   return apiFetch<{ id: string; status: string }>(`/api/v1/journal/extractions/${id}/dismiss/`, { method: "POST" });
+}
+
+export function answerSuggestion({ source, id, verb }: {
+  source: NightlySuggestion["source"];
+  id: string;
+  verb: "approve" | "dismiss" | "undo";
+}): Promise<NightlySuggestion> {
+  return apiFetch<NightlySuggestion>(`/api/v1/journal/suggestions/${source}/${id}/${verb}/`, { method: "POST" });
 }
 
 // North Star (Purpose) — the direction above goals. User-authored purposes are
@@ -2142,7 +2151,7 @@ export function fetchFriendInvite(token: string): Promise<import("@/lib/types").
   });
 }
 
-export function claimFriendInvite(token: string): Promise<import("@/lib/types").WaveResult> {
+export function claimFriendInvite(token: string): Promise<import("@/lib/types").WaveResult | import("@/lib/types").CircleJoinResult> {
   return apiFetch(`/api/v1/friends/invites/${encodeURIComponent(token)}/claim/`, {
     method: "POST",
   });
@@ -2665,6 +2674,13 @@ export function regenerateInviteCode(circleId: string): Promise<{ circle_id: str
     `/api/v1/friends/circles/${circleId}/invite-code/`,
     { method: "POST" },
   );
+}
+
+/** The host makes (replacing any old one) or turns off a cluster's group link. */
+export function setGroupLink(circleId: string, on: boolean): Promise<import("@/lib/types").GroupLinkResult> {
+  return apiFetch<import("@/lib/types").GroupLinkResult>(`/api/v1/friends/circles/${circleId}/group-link/`, {
+    method: on ? "POST" : "DELETE",
+  });
 }
 
 /** GET /api/v1/datebook/agenda/?days=N — the owner's calendar projection (read-only). */

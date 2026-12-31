@@ -10,6 +10,7 @@ from .views import (
     AdoptShareView,
     BlockedListView,
     CircleDetailView,
+    CircleGroupLinkView,
     CircleInviteCodeView,
     CircleJoinView,
     CircleLeaveView,
@@ -120,6 +121,7 @@ urlpatterns = [
     path("circles/<uuid:circle_id>/leave/", CircleLeaveView.as_view(), name="friends-circle-leave"),
     path("circles/<uuid:circle_id>/remove/", CircleRemoveView.as_view(), name="friends-circle-remove"),
     path("circles/<uuid:circle_id>/invite-code/", CircleInviteCodeView.as_view(), name="friends-circle-invite-code"),
+    path("circles/<uuid:circle_id>/group-link/", CircleGroupLinkView.as_view(), name="friends-circle-group-link"),
     # Moderation (reporter-side hide; design §10)
     path("report/", ReportView.as_view(), name="friends-report"),
     # Wormholes / warp (read-only) + "my sky" curation. The <friendship_id>/galaxy/,

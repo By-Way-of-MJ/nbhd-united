@@ -41,6 +41,8 @@ function SignupPageInner() {
     const value = searchParams.get(key);
     if (value !== null) loginParams.set(key, value);
   }
+  const inviteParam = searchParams.get("invite");
+  if (inviteParam) loginParams.set("next", `/friends/invite/${inviteParam}`);
   const loginQuery = loginParams.toString();
   const loginHref = `${authPathForIntent("signin")}${loginQuery ? `?${loginQuery}` : ""}`;
 

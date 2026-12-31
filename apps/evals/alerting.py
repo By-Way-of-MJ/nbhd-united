@@ -29,6 +29,9 @@ from apps.evals.models import EvalRun
 
 logger = logging.getLogger(__name__)
 
+FAILURES_BEFORE_ALERT = 2
+SELF_TEST_REPEAT = timedelta(days=7)
+
 SloDigestOutcome = Literal["sent", "skipped_no_owner", "failed"]
 _ALWAYS_LOUD_FAILURE_CASE_IDS = frozenset(
     {
@@ -71,6 +74,58 @@ def _legacy_alert_allowed(*, kind: str, run: EvalRun | None = None) -> bool:
     return False
 
 
+def self_test_title(suite: str) -> str:
+    """The plain name of a suite, or its id when it has none."""
+    from apps.steward.owner_numbers import SELF_TESTS
+
+    if suite == "slo_snapshot":
+        return "Nightly check"
+    return SELF_TESTS[suite][0] if suite in SELF_TESTS else suite
+
+
+def alert_if_still_failing(suite: str) -> bool:
+    """Tell the owner about a daily self-test that keeps failing. True iff sent.
+
+    The per-run failure emails are off because one bad run is often a blip. This
+    waits for a second failure in a row, then repeats weekly until a pass. Never
+    raises, like every alert here.
+    """
+    from apps.common.operator_alert import send_operator_alert
+    from apps.steward.gate import record_sent, record_suppressed, release_failed, should_send
+    from apps.steward.owner_numbers import SELF_TESTS, failing_streak
+
+    if suite not in SELF_TESTS:
+        return False
+    try:
+        failures, first_failure, last_pass = failing_streak(suite)
+        if failures < FAILURES_BEFORE_ALERT:
+            return False
+        # Keyed on the first failure, so a new streak alerts without waiting.
+        fingerprint = f"self-test:{suite}:{first_failure.pk}"
+        reservation = should_send(fingerprint, SELF_TEST_REPEAT)
+        if reservation is None:
+            record_suppressed(fingerprint)
+            return False
+        title, what_it_does = SELF_TESTS[suite]
+        passed = f"{last_pass.started_at.day} {last_pass.started_at:%B %Y}" if last_pass else "never"
+        message = (
+            f'The "{title}" self-test has failed {failures} times in a row.\n\n'
+            f"What it does: {what_it_does}\n"
+            f"Last passed: {passed}\n\n"
+            "Real people may have the same problem. "
+            f"This repeats every {SELF_TEST_REPEAT.days} days until the test passes.\n\n"
+            f"Details: suite {suite}, first failed run {first_failure.pk}"
+        )
+        if send_operator_alert(message, subject=f"NBHD self-test keeps failing: {title}") != "delivered":
+            release_failed(fingerprint, reservation)
+            return False
+        record_sent(fingerprint)
+        return True
+    except Exception:
+        logger.exception("eval alert: self-test streak alert failed suite=%s", suite)
+        return False
+
+
 def send_eval_failure_alert(run: EvalRun) -> bool:
     """Email the platform owner that an eval run did not pass. Returns True iff sent.
 
@@ -91,7 +146,7 @@ def send_eval_failure_alert(run: EvalRun) -> bool:
         logger.warning("eval alert: PLATFORM_OWNER_EMAIL not set — %s failure alert skipped", run.suite)
         return False
     if not _legacy_alert_allowed(kind="eval alert", run=run):
-        return False
+        return alert_if_still_failing(run.suite)
     from apps.steward.gate import (
         record_sent,
         record_suppressed,
@@ -113,6 +168,7 @@ def send_eval_failure_alert(run: EvalRun) -> bool:
         failed_case_ids = [r.case_id for r in results if not r.passed]
 
         ctx = {
+            "title": self_test_title(run.suite),
             "suite": run.suite,
             "run_id": run.id,
             "status": run.status,
@@ -172,8 +228,12 @@ def send_reaped_eval_runs_alert(runs: list[EvalRun]) -> bool:
 
     run_ids = ", ".join(str(run.id) for run in runs)
     suites = ", ".join(sorted({run.suite for run in runs}))
-    subject = f"[EVAL] {len(runs)} stuck eval run(s) reaped"
-    body = f"Count: {len(runs)}\nRun IDs: {run_ids}\nSuites: {suites}\nStatus: error\n"
+    subject = f"NBHD: self-tests that never finished ({len(runs)})"
+    body = (
+        "These self-tests started but never finished, so they were closed as failed.\n"
+        "They run again at their next scheduled time.\n\n"
+        f"Details\nHow many: {len(runs)}\nWhich: {suites}\nRun IDs: {run_ids}\n"
+    )
     try:
         sent = send_mail(
             subject=subject,
@@ -194,15 +254,15 @@ def send_reaped_eval_runs_alert(runs: list[EvalRun]) -> bool:
     return True
 
 
-def send_slo_digest(subject: str, body: str) -> SloDigestOutcome:
-    """Email the platform owner the weekly SLO digest; return its delivery outcome.
+def send_slo_digest(subject: str, body: str, html: str | None = None) -> SloDigestOutcome:
+    """Email the platform owner the weekly numbers; return the delivery outcome.
 
     The helper remains non-raising so callers receive one of three explicit states:
     ``sent``, ``skipped_no_owner`` (benign configuration gate), or ``failed``
     (attempted delivery did not complete). The task boundary turns only ``failed``
-    into a cron failure. ``subject`` and ``body`` are pre-rendered by
-    ``build_weekly_digest`` and carry only metric ids, thresholds, and counts —
-    content-free by construction (INVARIANT #1).
+    into a cron failure. The texts are pre-rendered by ``build_weekly_email`` and
+    carry only fixed labels, limits and counts — content-free by construction
+    (INVARIANT #1).
     """
     owner_email = getattr(settings, "PLATFORM_OWNER_EMAIL", "")
     if not owner_email:
@@ -216,6 +276,7 @@ def send_slo_digest(subject: str, body: str) -> SloDigestOutcome:
             from_email=None,
             recipient_list=[owner_email],
             fail_silently=False,
+            html_message=html,
         )
     except Exception:
         logger.exception("slo digest: weekly digest email send failed")

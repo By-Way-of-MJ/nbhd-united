@@ -35,6 +35,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.template.loader import render_to_string
 from django.utils import timezone
 
+from apps.router.telegram_availability import telegram_inbound_enabled
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,7 @@ def _build_context(tenant: Tenant) -> dict:
         "cap_dollars": _format_dollars(cap),
         "used_pct": pct,
         "reset_date": _format_reset_date(),
+        "telegram_available": telegram_inbound_enabled(),
         # Links to /settings/billing, which hosts the prepaid-credit packs
         # (CreditsCard). Lets a capped tenant top up and keep chatting now
         # instead of only waiting for the monthly reset.

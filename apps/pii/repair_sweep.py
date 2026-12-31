@@ -18,8 +18,10 @@ from django.db.models import Case, IntegerField, Q, Value, When
 from django.utils import timezone
 
 from apps.fuel.authoring import logged_actuals_paths, restore_logged_actuals
+from apps.pii import note_names
 from apps.pii.alerts import send_rate_alert
 from apps.pii.authoring import _aggregate_json_receipts, author_json_paths, author_text
+from apps.pii.shared_client import PATIENT_RUN_LIMIT_S, is_long_text, patient_reads
 from apps.pii.store_registry import CARDIO_TRAVERSAL_VERSION, PlaceholderStore, registered_stores, rewrite_json_path
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,21 @@ DEFAULT_TENANT_TEXT_BUDGET = 4
 MAX_DETECTOR_CALLS_PER_TEXT = 2
 MAX_DETECTOR_CALLS_PER_SWEEP = DEFAULT_TEXT_BUDGET * MAX_DETECTOR_CALLS_PER_TEXT
 MAX_REPAIR_ATTEMPTS = 3
+# A long text starts only if the run has time left to finish it. In production a
+# read takes about 10 seconds per 2,048 tokens, which is more than 4,000 bytes.
+_READ_BYTES = 4000
+_READ_S = 10
+# The longest texts would never fit by that estimate: let them start early in a run.
+_LONGEST_NEED_S = 200
+# Notes too long for the time left are passed over, so look at a few more rows.
+_EXTRA_ROWS = 40
+
+
+def _long_text_need_s(text: str, reads: int) -> int:
+    parts = -(-len(text.encode("utf-8", "surrogatepass")) // _READ_BYTES)
+    return min(parts * _READ_S * reads, _LONGEST_NEED_S)
+
+
 _PARTIAL_JSON_REASON = "repair-batch-partial"
 _PARTIAL_JSON_PROGRESS = "repair_progress"
 
@@ -59,8 +76,20 @@ class _DetectorWorkBudget:
             return 0
         return max(0, self.limit - self.used)
 
-    def reserve_text(self) -> bool:
+    def has_time_for(self, text: Any, reads: int = MAX_DETECTOR_CALLS_PER_TEXT) -> bool:
+        """Whether a long text can be read ``reads`` times before the run must end."""
+        if self.deadline is None or not isinstance(text, str) or not is_long_text(text):
+            return True
+        run_ends = self.deadline - settings.PII_REPAIR_BUDGET_SECONDS + PATIENT_RUN_LIMIT_S
+        return time.monotonic() + _long_text_need_s(text, reads) <= run_ends
+
+    def reserve_text(self, text: Any = "", reads: int = MAX_DETECTOR_CALLS_PER_TEXT) -> bool:
         if self.remaining <= 0:
+            return False
+        if not self.has_time_for(text, reads):
+            # Reading it now could outlast the request. Stop here rather than skip
+            # it: a JSON cursor counts texts in order, and the next run starts on it.
+            self.limit = self.used
             return False
         self.used += 1
         return True
@@ -177,7 +206,8 @@ def _author_json_chunk(
         nonlocal leaves_seen, texts_authored
         leaf_index = leaves_seen
         leaves_seen += 1
-        if leaf_index < cursor or not budget.reserve_text():
+        reads = MAX_DETECTOR_CALLS_PER_TEXT + int(note_names.enabled(tenant, model_label))
+        if leaf_index < cursor or not budget.reserve_text(text, reads):
             return text
         authored = author_text(
             tenant,
@@ -187,6 +217,7 @@ def _author_json_chunk(
             field=field,
             live=False,
             model_label=model_label,
+            **({"hide_people": True} if note_names.enabled(tenant, model_label) else {}),
         )
         texts_authored += 1
         leaf_receipts.append(authored.receipt)
@@ -329,6 +360,37 @@ def _repair_query(fields: tuple[str, ...], receipts_field: str) -> Q:
     return query
 
 
+def _reopened(receipt: Any) -> Any:
+    """A note that was given up on over a possible name gets a fresh set of tries.
+
+    Only for tenants whose new names are hidden, and only until the note has been
+    read that way once.
+    """
+    if (
+        isinstance(receipt, dict)
+        and receipt.get("state") == "terminal"
+        and receipt.get("terminal_from") == "residual"
+        and not receipt.get("people_checked")
+    ):
+        kept = {k: v for k, v in receipt.items() if k not in ("repair_attempts", "terminal_from", "terminal_reason")}
+        return {**kept, "state": "residual"}
+    return receipt
+
+
+def _reopen_query(fields: tuple[str, ...], receipts_field: str) -> Q:
+    query = Q()
+    for field in fields:
+        path = f"{receipts_field}__{field}"
+        query |= Q(
+            **{
+                f"{path}__state": "terminal",
+                f"{path}__terminal_from": "residual",
+                f"{path}__people_checked__isnull": True,
+            }
+        )
+    return query
+
+
 def _receipt_state_query(fields: tuple[str, ...], receipts_field: str, state: str) -> Q:
     query = Q()
     for field in fields:
@@ -375,9 +437,15 @@ def repair_tenant(
     for store in _rotated_stores(store_offset):
         if remaining_rows <= 0 or budget.remaining <= 0:
             break
+        hide_people = note_names.enabled(tenant, store.model_label)
+        # Hiding names reads the note a third time, line by line.
+        reads = MAX_DETECTOR_CALLS_PER_TEXT + int(hide_people)
+        wanted = _repair_query(store.receipt_fields, store.receipts_field)
+        if hide_people:
+            wanted |= _reopen_query(store.receipt_fields, store.receipts_field)
         rows = (
             store.model.objects.filter(tenant=tenant)
-            .filter(_repair_query(store.receipt_fields, store.receipts_field))
+            .filter(wanted)
             .annotate(
                 _repair_priority=Case(
                     When(
@@ -388,16 +456,24 @@ def repair_tenant(
                     output_field=IntegerField(),
                 )
             )
-            .order_by("_repair_priority", "pk")[:remaining_rows]
+            .order_by("_repair_priority", "pk")[: remaining_rows + _EXTRA_ROWS]
         )
         for row in rows:
             if remaining_rows <= 0 or budget.remaining <= 0:
                 break
+            receipts = copy.deepcopy(getattr(row, store.receipts_field, {}) or {})
+            original_receipts = copy.deepcopy(receipts)
+            if hide_people:
+                receipts = {field: _reopened(receipt) for field, receipt in receipts.items()}
+            waiting = [f for f in store.receipt_fields if (receipts.get(f) or {}).get("state") in REPAIR_STATES]
+            if waiting and not any(
+                field in store.json_fields or budget.has_time_for(getattr(row, field), reads) for field in waiting
+            ):
+                # Too long for the time left. Shorter notes behind it still go.
+                continue
             totals["rows_seen"] += 1
             remaining_rows -= 1
             snapshot = _source_snapshot(row, store)
-            receipts = copy.deepcopy(getattr(row, store.receipts_field, {}) or {})
-            original_receipts = copy.deepcopy(receipts)
             changed_fields: list[str] = []
             attempted_fields: list[str] = []
             repaired_fields = 0
@@ -411,7 +487,9 @@ def repair_tenant(
                 old_state = old_receipt.get("state") if isinstance(old_receipt, dict) else None
                 if old_state not in REPAIR_STATES:
                     continue
-                if not budget.reserve_text():
+                if not budget.has_time_for(getattr(row, field), reads):
+                    continue
+                if not budget.reserve_text(getattr(row, field), reads):
                     break
                 totals["fields_attempted"] += 1
                 attempted_fields.append(field)
@@ -424,6 +502,7 @@ def repair_tenant(
                         field=field,
                         live=False,
                         model_label=store.model_label,
+                        **({"hide_people": True} if hide_people else {}),
                     )
                 except Exception:
                     totals["errors"] += 1
@@ -753,4 +832,5 @@ def sweep_placeholder_repairs(
 
 def placeholder_repair_sweep_task() -> dict[str, int]:
     """QStash entrypoint for the hourly, retry/DLQ-backed repair sweep."""
-    return sweep_placeholder_repairs()
+    with patient_reads():
+        return sweep_placeholder_repairs()

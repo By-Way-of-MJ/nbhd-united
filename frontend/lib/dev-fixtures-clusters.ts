@@ -29,6 +29,7 @@ const choices = new Map<string, { muted: boolean; agent_absorb_enabled: boolean 
 const hidden = new Set<string>();
 const removed = new Map<string, Set<string>>();
 const codes = new Map<string, string>();
+const groupLinks = new Map<string, { url: string; expires_at: string }>();
 const left = new Set<string>();
 
 function at(dayOffset: number, hour: number, minute: number): string {
@@ -77,6 +78,10 @@ export function clusterRemoved(circleId: string): Set<string> {
   return removed.get(circleId) ?? new Set();
 }
 
+export function clusterGroupLink(circleId: string) {
+  return groupLinks.get(circleId) ?? null;
+}
+
 export function clusterInviteCode(circleId: string, fallback: string | null): string | null {
   return fallback === null ? null : (codes.get(circleId) ?? fallback);
 }
@@ -120,6 +125,12 @@ export function clusterFixture(p: string, method: string, body: Body, people: (t
   if (p === "/api/v1/friends/waves/" && method === "POST") {
     if (!String(body.handle ?? "").trim()) throw httpError(400, { detail: "A handle is required." });
     return { friendship_id: `w-${String(body.handle)}`, status: "pending" };
+  }
+  const linkM = p.match(/^\/api\/v1\/friends\/circles\/([^/]+)\/group-link\/$/);
+  if (linkM) {
+    if (method === "DELETE") groupLinks.delete(linkM[1]);
+    else groupLinks.set(linkM[1], { url: `${window.location.origin}/friends/invite/fx-group-9Lm4`, expires_at: new Date(Date.now() + 90 * 864e5).toISOString() });
+    return { circle_id: linkM[1], group_link: groupLinks.get(linkM[1]) ?? null, spots_left: 46 };
   }
   const circle = p.match(/^\/api\/v1\/friends\/circles\/([^/]+)\/(leave|remove|invite-code|members)\/$/);
   if (circle && method === "POST") {

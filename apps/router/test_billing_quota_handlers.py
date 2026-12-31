@@ -6,7 +6,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core import mail
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from apps.router.billing_quota_handlers import (
     _format_dollars,
@@ -69,6 +69,18 @@ class ApproachingEmailTest(TestCase):
         for body in (msg.body, html):
             self.assertIn("prepaid credit", body)
             self.assertIn("/settings/billing", body)
+
+    def test_names_the_app_and_only_the_chats_that_work(self):
+        for telegram, places in ((True, "Telegram or LINE"), (False, "or in LINE")):
+            with self.subTest(telegram=telegram), override_settings(TELEGRAM_INBOUND_ENABLED=telegram):
+                mail.outbox = []
+                self.tenant.cost_warn_sent_at = None
+                send_cost_approaching_email(self.tenant)
+                msg = mail.outbox[0]
+                for body in (msg.body, msg.alternatives[0][0]):
+                    self.assertIn("in the NBHD app, on the web, or in", body)
+                    self.assertIn(places, body)
+                    self.assertEqual("Telegram" in body, telegram)
 
     def test_idempotent_on_re_call(self):
         self.assertTrue(send_cost_approaching_email(self.tenant))

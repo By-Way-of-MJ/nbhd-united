@@ -18,12 +18,14 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
 
 from apps.fuel import catalog as fuel_catalog
+from apps.pii import note_names
 from apps.pii.config import ADDRESS_CONTEXT_LABELS, DEBERTA_LABEL_MAP, LABEL_SCORE_OVERRIDES, TIER_POLICIES
 from apps.pii.entity_registry import (
     canonical_key as _canonical_key,
@@ -1188,7 +1190,10 @@ MINT_NEVER = "never"  # agent-authored markdown (memory sync, co-pilot) — mint
 # placeholder or touching the tenant registry/counters. Unlike NEVER, this does
 # not leave unfamiliar detected values in the output.
 MINT_REDACT_ONLY = "redact_only"
-_MINT_POLICIES = frozenset({MINT_ALL, MINT_VALIDATED, MINT_NEVER, MINT_REDACT_ONLY})
+# Notes the assistant wrote, for listed tenants: validated types plus people,
+# read line by line (see ``apps.pii.note_names``).
+MINT_NOTE_PEOPLE = "note_people"
+_MINT_POLICIES = frozenset({MINT_ALL, MINT_VALIDATED, MINT_NEVER, MINT_REDACT_ONLY, MINT_NOTE_PEOPLE})
 
 
 def _structured_validator():
@@ -1245,6 +1250,8 @@ def _should_mint_new(mint: str, entity_type: str, text: str) -> bool:
         return True
     if mint in {MINT_NEVER, MINT_REDACT_ONLY}:
         return False
+    if mint == MINT_NOTE_PEOPLE and entity_type == "PERSON":
+        return True
     validate = _structured_validator()
     if validate is None:
         return _fallback_structured_valid(entity_type, text)
@@ -1788,6 +1795,13 @@ def redact_user_message_checked(
     return RedactionOutcome(text=redacted, confirmed=True, reason="redacted")
 
 
+def _owner_names(tenant) -> set[str]:
+    """The tenant user's own full, first and last name."""
+    display_name = getattr(getattr(tenant, "user", None), "display_name", "") or ""
+    parts = display_name.split()
+    return {display_name, parts[0], parts[-1]} if parts else set()
+
+
 def _redact_user_message(
     text: str,
     tenant: Tenant,
@@ -1886,21 +1900,12 @@ def _redact_user_message(
     # Build allow-list for tenant's own name (full, first, and last).
     # Skipped for tool responses (allow_user_name=False) so the model never
     # sees raw name fragments it can mix with contact placeholders.
-    allow_names: set[str] = set()
-    if allow_user_name:
-        user = getattr(tenant, "user", None)
-        if user is not None:
-            display_name = getattr(user, "display_name", "") or ""
-            if display_name:
-                allow_names.add(display_name)
-                parts = display_name.split()
-                if len(parts) > 1:
-                    allow_names.add(parts[0])  # first name
-                    allow_names.add(parts[-1])  # last name
-                elif parts:
-                    allow_names.add(parts[0])
+    allow_names = _owner_names(tenant) if allow_user_name else set()
 
-    results = _detect_pii(out, entities, score_threshold, **({"background": True} if background else {}))
+    if mint == MINT_NOTE_PEOPLE:
+        results = note_names.detect(out, entities, score_threshold)
+    else:
+        results = _detect_pii(out, entities, score_threshold, **({"background": True} if background else {}))
     results = _filter_results(results, out, allow_names, denylist=denylist, tenant=tenant)
 
     # Drop NER hits that fall inside an existing placeholder. Some models
@@ -1950,6 +1955,8 @@ def _redact_user_message(
         # while an email-shaped or checksummed span still mints so inbound
         # correspondents stay protected. Chat ingress runs ``all`` (unchanged).
         if not _should_mint_new(mint, etype, original):
+            continue
+        if mint == MINT_NOTE_PEOPLE and etype == "PERSON" and not note_names.may_hide(original, out):
             continue
 
         to_mint.append((result.start, result.end, etype, original, result.score))
@@ -2078,6 +2085,9 @@ def _redact_user_message(
                 )
             else:
                 entry = _entry_storage(original)
+            if mint == MINT_NOTE_PEOPLE and etype == "PERSON":
+                # Lets us count these names, and undo them if they turn out wrong.
+                entry.update(minted_from="note", minted_at=datetime.now(UTC).isoformat())
             logger.info(
                 "pii_policy_mint tenant=%s type=%s outcome=%s",
                 getattr(tenant, "id", "?"),
@@ -2413,7 +2423,11 @@ def _detect_pii(
                 model_results = pii_pipeline(detect_text)
             if monotonic() >= deadline:
                 raise TimeoutError("Redaction deadline exceeded")
-        _neural_detector_outcome.available = True
+        from apps.pii.shared_client import PartialSpans
+
+        # A read that ran out of time still hides what it found, but the text
+        # must not be recorded as checked: a name may sit in the unread part.
+        _neural_detector_outcome.available = not isinstance(model_results, PartialSpans)
     except Exception as exc:
         _neural_detector_outcome.available = False
         if deadline is not None and (isinstance(exc, TimeoutError) or getattr(exc, "outcome", None) == "timeout"):

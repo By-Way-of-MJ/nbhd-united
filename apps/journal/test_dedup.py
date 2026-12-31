@@ -7,7 +7,7 @@ The canary 2026-06-07 pairs are exercised directly.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import timedelta
 
 from django.test import TestCase
 from django.utils import timezone
@@ -16,7 +16,7 @@ from apps.tenants.models import Tenant, User
 
 from .dedup import find_duplicate_goal, find_duplicate_task, titles_match
 from .models import Goal, Task
-from .reconciliation import apply_subtask_create
+from .reconciliation import resolve_subtask_proposal
 
 
 class TitlesMatchTest(TestCase):
@@ -158,7 +158,7 @@ class FindDuplicateGoalTest(TestCase):
 
 
 class SubtaskCreateDedupTest(TestCase):
-    """apply_subtask_create must not resurrect a completed top-level task or
+    """resolve_subtask_proposal must not resurrect a completed top-level task or
     duplicate a sibling, but identical subtasks under different parents are OK."""
 
     def setUp(self):
@@ -172,34 +172,30 @@ class SubtaskCreateDedupTest(TestCase):
             title="Fill out customs clearance paperwork for Jamaica shipments",
         )
         done.complete()
-        result = apply_subtask_create(
+        result = resolve_subtask_proposal(
             tenant=self.tenant,
             parent_task_id=str(self.parent.id),
             title="Customs clearance paperwork",
-            source_date=date(2026, 6, 8),
         )
         self.assertIsNone(result)
         self.assertFalse(Task.objects.filter(parent_task=self.parent).exists())
 
     def test_subtask_matching_sibling_is_skipped(self):
         Task.objects.create(tenant=self.tenant, title="Book the flights", parent_task=self.parent)
-        result = apply_subtask_create(
+        result = resolve_subtask_proposal(
             tenant=self.tenant,
             parent_task_id=str(self.parent.id),
             title="Book the flights",
-            source_date=date(2026, 6, 8),
         )
         self.assertIsNone(result)
-        self.assertEqual(Task.objects.filter(parent_task=self.parent, title="Book the flights").count(), 1)
+        self.assertEqual(Task.objects.filter(parent_task=self.parent).count(), 1)
 
     def test_same_subtask_title_under_different_parent_is_allowed(self):
         other_parent = Task.objects.create(tenant=self.tenant, title="Plan the office move")
         Task.objects.create(tenant=self.tenant, title="Buy packing supplies", parent_task=other_parent)
-        result = apply_subtask_create(
+        result = resolve_subtask_proposal(
             tenant=self.tenant,
             parent_task_id=str(self.parent.id),
             title="Buy packing supplies",
-            source_date=date(2026, 6, 8),
         )
-        self.assertIsNotNone(result)
-        self.assertTrue(Task.objects.filter(parent_task=self.parent, title="Buy packing supplies").exists())
+        self.assertEqual(result, (self.parent, "Buy packing supplies"))

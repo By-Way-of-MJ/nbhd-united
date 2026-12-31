@@ -290,7 +290,7 @@ class ReapStuckRunsTest(TestCase):
 
         self.assertEqual(result["reaped"], 2)
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("2 stuck eval run", mail.outbox[0].subject)
+        self.assertIn("never finished (2)", mail.outbox[0].subject)
         self.assertIn(str(first.id), mail.outbox[0].body)
         self.assertIn(str(second.id), mail.outbox[0].body)
 

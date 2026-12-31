@@ -391,7 +391,8 @@ class AvailabilityContracts:
             }.items():
                 stack.enter_context(patch(f"apps.journal.extraction.{path}", return_value=value))
             stack.enter_context(patch("apps.journal.reconciliation.gather_reconciliation_context", return_value={}))
-            stack.enter_context(patch("apps.journal.reconciliation.apply_reconciliation_deltas", return_value=[Mock()]))
+            for name in ("apply_reconciliation_deltas", "propose_reconciliation_deltas"):
+                stack.enter_context(patch(f"apps.journal.reconciliation.{name}", return_value=[Mock()]))
             stack.enter_context(patch("apps.journal.extraction._build_summary_text", return_value="Summary"))
             if force_line:
                 stack.enter_context(patch("apps.router.cron_delivery.resolve_user_channel", return_value="line"))

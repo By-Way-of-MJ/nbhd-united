@@ -694,8 +694,9 @@ class RepairSweepTests(TestCase):
 
         self.assertTrue(fired)
         kwargs = send_alert.call_args.kwargs
-        self.assertIn("above 1%", kwargs["subject"])
-        self.assertIn(f"Tenant ID: {self.tenant.id}", kwargs["body"])
+        self.assertIn("often fails", kwargs["subject"])
+        self.assertIn("2 of 100 tries did not work", kwargs["body"])
+        self.assertIn(f"Account: {self.tenant.id}", kwargs["body"])
         self.assertIn("Attempts: 100", kwargs["body"])
         self.assertNotIn("Alice", kwargs["body"])
 
@@ -705,7 +706,7 @@ class RepairSweepTests(TestCase):
 
         self.assertTrue(fired)
         kwargs = send_alert.call_args.kwargs
-        self.assertIn("terminal rate above 1%", kwargs["subject"])
+        self.assertIn("gave up", kwargs["subject"])
         self.assertIn("Terminal outcomes: 2", kwargs["body"])
 
     def test_repair_feeds_terminal_outcomes_to_terminal_alarm(self):

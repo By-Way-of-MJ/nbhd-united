@@ -311,9 +311,8 @@ SYSTEM_CRONS = [
     # 'fail' → owner alert + DLQ (that IS the breach signal). See
     # apps/evals/suites/slo_snapshot.py.
     ("slo-snapshot", "55 5 * * *", "/api/cron/trigger/slo_snapshot/", 0),
-    # Weekly Monday 06:15 UTC — SLO trend digest (Wave E). Reads the trailing 7 days
-    # of slo_snapshot runs and emails the owner a one-page plain-text readout. Sends
-    # even when all-green. A missing owner skips quietly; an attempted mail failure
+    # Weekly Monday 06:15 UTC — the owner's weekly numbers (Wave E), one page of tables
+    # (apps/steward/weekly_email.py). Sends even when all-green. A missing owner skips quietly; an attempted mail failure
     # raises so QStash records it and applies the two retries above. Fires AFTER
     # Monday's 05:55 snapshot (so that morning is in the window) and off the :00/:30
     # chat fires + the 06:00/06:30 fires. Monday == cron day-of-week 1. See

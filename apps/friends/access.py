@@ -73,6 +73,9 @@ from .public_contracts import ASSIGNMENT_FIELDS, EDGE_FIELDS, MILESTONE_COLUMNS,
 
 logger = logging.getLogger(__name__)
 
+# Allowlist: a new thread kind stays private from the assistant until added here on purpose.
+ASSISTANT_THREAD_KINDS = (FriendThread.Kind.DIRECT, FriendThread.Kind.CIRCLE)
+
 
 def _tenant_id(value):
     """Accept either a ``Tenant`` instance or a raw id and return the id."""
@@ -167,7 +170,7 @@ def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QueryS
     return ids if as_subquery else set(ids)
 
 
-def _is_blocked_pair(a_id, b_id) -> bool:
+def is_blocked_pair(a_id, b_id) -> bool:
     """True iff a ``blocked`` edge exists between the two tenants (either who)."""
     edge = Friendship.objects.filter(pair_key=compute_pair_key(a_id, b_id)).first()
     return edge is not None and edge.status == Friendship.Status.BLOCKED
@@ -195,7 +198,7 @@ def shared_star_qs(viewer_tenant, owner_tenant):
         return SharedLesson.objects.none()
     # PR10: a blocked pair sees nothing of each other's, even via a shared Circle
     # (the friendship arm already requires ACCEPTED; this closes the circle arm).
-    if _is_blocked_pair(viewer_id, owner_id):
+    if is_blocked_pair(viewer_id, owner_id):
         return SharedLesson.objects.none()
 
     audience = Q()
@@ -935,6 +938,19 @@ def _thread_other_party_id(thread, viewer_id):
     return edge.addressee_id if edge.requester_id == viewer_id else edge.requester_id
 
 
+def _assistant_chat_memberships(viewer_id):
+    """Thread memberships the assistant may read. Filter thread kinds with a
+    ``thread_id__in`` subquery, never a ``thread__kind`` join: a join makes Django
+    move all conditions of the UPDATE into a subquery, so two concurrent claims
+    can both win."""
+    return FriendThreadMembership.objects.filter(
+        tenant_id=viewer_id,
+        left_at__isnull=True,
+        agent_absorb_enabled=True,
+        thread_id__in=FriendThread.objects.filter(kind__in=ASSISTANT_THREAD_KINDS).values("id"),
+    )
+
+
 @planned
 def chat_absorb_pending_counts(viewer_tenant) -> ReadPlan:
     """Read-only (no cursor advance) — [{thread_id, from_handle, count}] for
@@ -942,9 +958,7 @@ def chat_absorb_pending_counts(viewer_tenant) -> ReadPlan:
     the envelope POINTER (never message text; USER.md is on the share)."""
     viewer_id = _tenant_id(viewer_tenant)
     blocked_ids = blocked_counterpart_ids(viewer_id, as_subquery=True)
-    memberships = FriendThreadMembership.objects.filter(
-        tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
-    ).select_related("thread", "thread__friendship")
+    memberships = _assistant_chat_memberships(viewer_id).select_related("thread", "thread__friendship")
     yield [blocked_ids, memberships]
     blocked = set(blocked_ids) | {viewer_id}  # PR10: skip blocked counterparts + self
     counts = [
@@ -977,9 +991,7 @@ def absorb_pending_chat(viewer_tenant) -> list[dict]:
     viewer_id = _tenant_id(viewer_tenant)
     blocked = blocked_counterpart_ids(viewer_id) | {viewer_id}  # PR10: never absorb a blocked counterpart
     result: list[dict] = []
-    memberships = FriendThreadMembership.objects.filter(
-        tenant_id=viewer_id, left_at__isnull=True, agent_absorb_enabled=True
-    ).select_related("thread", "thread__friendship")
+    memberships = _assistant_chat_memberships(viewer_id).select_related("thread", "thread__friendship")
     for membership in memberships:
         messages = list(
             FriendMessage.objects.filter(
@@ -1020,13 +1032,11 @@ def claim_absorbed_chat(viewer_tenant, entry) -> list[FriendMessage]:
     )
     if not messages:
         return []
-    claimed = FriendThreadMembership.objects.filter(
-        id=entry["membership_id"],
-        tenant_id=viewer_id,
-        left_at__isnull=True,
-        agent_absorb_enabled=True,
-        last_absorbed_seq=entry["last_absorbed_seq"],
-    ).update(last_absorbed_seq=entry["messages"][-1].seq)
+    claimed = (
+        _assistant_chat_memberships(viewer_id)
+        .filter(id=entry["membership_id"], last_absorbed_seq=entry["last_absorbed_seq"])
+        .update(last_absorbed_seq=entry["messages"][-1].seq)
+    )
     return messages if claimed else []
 
 

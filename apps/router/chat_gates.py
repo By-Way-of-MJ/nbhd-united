@@ -112,7 +112,21 @@ _HEADER_CHARS = re.compile(r"[\t\x20-\x7e]*")
 
 
 def ios_paywall_version(request) -> int:
-    """The paywall contract an iOS client declares, or 0. Never raises.
+    """The paywall contract an iOS client declares, or 0. See ``_ios_client_level``."""
+    return _ios_client_level(request, "paywall")
+
+
+def ios_asks_version(request) -> int:
+    """The ``asks`` level an iOS client declares, or 0. See ``_ios_client_level``.
+
+    ``asks=1``: this build draws the nightly suggestions card in Chat and the
+    changes to existing items in Horizons, so the nightly update may ask first.
+    """
+    return _ios_client_level(request, "asks")
+
+
+def _ios_client_level(request, name: str) -> int:
+    """One integer param of ``X-NBHD-Client``, or 0. Never raises. Shown for ``paywall``:
 
     The header must be exactly ``ios/<product>; ...; paywall=<n>`` with a
     non-empty product after the lowercase ``ios/`` prefix (the app sends
@@ -147,7 +161,7 @@ def ios_paywall_version(request) -> int:
         for param in params:
             key, sep, value = param.partition("=")
             key = key.strip(_OWS)
-            if key.lower() == "paywall":
+            if key.lower() == name:
                 values.append(value.strip(_OWS) if sep else "")
         if len(values) != 1 or not _PAYWALL_VALUE.fullmatch(values[0]):
             return 0

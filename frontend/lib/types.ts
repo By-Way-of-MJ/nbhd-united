@@ -662,9 +662,27 @@ export interface HorizonsPendingExtraction {
   id: string;
   kind: "goal" | "task";
   text: string;
+  /** Title of the task this is a step for, when it is one. */
+  parent_title?: string | null;
   confidence: string;
   source_date: string | null;
   created_at: string;
+}
+
+/** A question from the nightly update, as every client draws it. */
+export interface NightlySuggestion {
+  id: string;
+  /** "item" adds something new; "change" alters something already on the list. */
+  source: "item" | "change";
+  kind: string;
+  text: string;
+  question: string;
+  detail: string;
+  approve_label: string;
+  state: "waiting" | "approved" | "dismissed" | "closed";
+  outcome: string;
+  can_undo: boolean;
+  source_date: string | null;
 }
 
 export interface HorizonsWeeklyPulse {
@@ -736,6 +754,8 @@ export interface HorizonsData {
   north_star: HorizonsNorthStar[];
   goals: HorizonsGoal[];
   pending_extractions: HorizonsPendingExtraction[];
+  /** Absent from servers older than the ask-first update. */
+  pending_changes?: NightlySuggestion[];
   weekly_pulse: HorizonsWeeklyPulse[];
   weekly_documents: HorizonsWeeklyDocument[];
   mood_trend: { date: string; mood: string; energy: string }[];
@@ -1158,6 +1178,20 @@ export interface FriendInvitePreview {
   inviter_handle: string;
   inviter_hue: number;
   valid: boolean;
+  /** Set for a live group link: joining puts you in the group, not in the host's neighbors. */
+  circle?: { name: string; spots_left: number } | null;
+}
+
+/** The one address a host shares so many people can join a cluster. */
+export interface GroupLink {
+  url: string;
+  expires_at: string;
+}
+
+export interface GroupLinkResult {
+  circle_id: string;
+  group_link: GroupLink | null;
+  spots_left: number;
 }
 
 // ── Neighborhood shares (PR2) ────────────────────────────────────────────────
@@ -1410,6 +1444,9 @@ export interface CircleDetail {
   // still return null — see apps/friends/circles.py get_circle_detail).
   thread_id: string | null;
   invite_code: string | null;
+  // Host only; null when there is no live link.
+  group_link?: GroupLink | null;
+  spots_left?: number;
 }
 
 export interface CircleJoinResult {

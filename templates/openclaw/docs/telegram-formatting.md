@@ -51,13 +51,9 @@ When a user sends a photo: `[Photo attached: /path/to/photo.jpg — treat the fi
 
 When a user sends a voice message: it will be transcribed to text automatically.
 
-## Image generation
+## Workspace images
 
-Use `nbhd_generate_image` to create images from text prompts. Rate-limited per day.
-Generated images are sent to the user as real Telegram photos — they appear
-inline in the chat, not as file downloads.
-
-To reference a generated or workspace image in your response, use:
+To reference a workspace image in your response, use:
 `MEDIA:./path/to/image.jpg`
 
 The image will be sent as a separate Telegram photo message before your text.

@@ -748,7 +748,7 @@ class GitHubCollectorTests(TestCase):
 
         self.assertEqual(result["repos"], 2)
         self.assertTrue(any(call.args[0] == "/repos/owner/healthy" for call in client.get.call_args_list))
-        client_class.assert_called_once()
+        self.assertEqual(client_class.call_count, 2)
         self.assertEqual(client_class.call_args.kwargs["timeout"], github.GITHUB_TIMEOUT_SECONDS)
         status = CollectorStatus.objects.get(collector=CollectorStatus.Collector.GITHUB)
         self.assertEqual(status.last_error_class, "RuntimeError")

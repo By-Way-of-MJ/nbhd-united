@@ -380,22 +380,20 @@ def weekly_slo_digest_task() -> dict:
     """Email the platform owner the trailing-7-day SLO digest (Suite 4, Monday).
 
     Zero-arg by contract, registered in apps/cron/views.py TASK_MAP and fired via a
-    no-body delivery to ``/api/cron/trigger/weekly_slo_digest/``. Reads the
-    week's ``slo_snapshot`` EvalRun/EvalResult rows, renders a one-page plain-text
-    trend (per-metric min/max/latest vs threshold + breach days), and sends it via
+    no-body delivery to ``/api/cron/trigger/weekly_slo_digest/``. Builds the
+    owner's tables of numbers (``apps/steward/weekly_email.py``) and sends them via
     the gated ``send_slo_digest``.
 
     Sent and no-owner outcomes return normally; a missing owner is legitimately a
     quiet skip because there is no configured recipient. An attempted send that
     fails raises at this task boundary so the cron endpoint returns non-2xx and
-    QStash retries/records the failed delivery. See
-    apps/evals/suites/slo_snapshot.py::build_weekly_digest.
+    QStash retries/records the failed delivery.
     """
     from apps.evals.alerting import send_slo_digest
-    from apps.evals.suites.slo_snapshot import build_weekly_digest
+    from apps.steward.weekly_email import build_weekly_email
 
-    subject, body = build_weekly_digest()
-    outcome = send_slo_digest(subject, body)
+    email = build_weekly_email()
+    outcome = send_slo_digest(email.subject, email.text, email.html)
     if outcome == "sent":
         logger.info("slo digest: weekly readout sent")
         return {"sent": True}

@@ -10,9 +10,10 @@ test("due soon includes overdue, today and the inclusive seventh calendar day, s
   assert.deepEqual(groupOpenTasks(tasks, now).dueSoon.map((t) => t.id), ["overdue", "today", "tomorrow", "7"]);
   assert.deepEqual(tasks, original);
 });
-test("anytime includes undated and later tasks; done and archived are excluded", () => {
-  const tasks = [task("undated", null), task("later", "2026-10-07"), task("done", "2026-09-20", "done"), task("archived", null, "archived")];
-  assert.deepEqual(groupOpenTasks(tasks, now).anytime.map((t) => t.id), ["undated", "later"]);
+test("undated is anytime, past the seventh day is later, soonest first; done and archived are excluded", () => {
+  const tasks = [task("undated", null), task("far", "2027-02-28"), task("later", "2026-10-07"), task("done", "2026-09-20", "done"), task("archived", null, "archived")];
+  assert.deepEqual(groupOpenTasks(tasks, now).anytime.map((t) => t.id), ["undated"]);
+  assert.deepEqual(groupOpenTasks(tasks, now).later.map((t) => t.id), ["later", "far"]);
   assert.equal(groupOpenTasks(tasks, now).dueSoon.length, 0);
 });
 test("due soon crosses year boundaries and is independent of current clock time", () => {
@@ -20,7 +21,7 @@ test("due soon crosses year boundaries and is independent of current clock time"
   assert.deepEqual(groupOpenTasks(tasks, new Date(2026, 11, 27, 23, 59)).dueSoon.map((t) => t.id), ["boundary"]);
 });
 test("empty groups and per-goal open counts", () => {
-  assert.deepEqual(groupOpenTasks([], now), { dueSoon: [], anytime: [] });
+  assert.deepEqual(groupOpenTasks([], now), { dueSoon: [], anytime: [], later: [] });
   assert.deepEqual([...openTaskCounts([task("1", null, "open", "g1"), task("2", null, "open", "g1"), task("3", null, "done", "g1"), task("4", null), task("5", null, "open", "g2")])], [["g1", 2], ["g2", 1]]);
 });
 test("local Monday starts at midnight, including Sunday and Monday boundaries", () => {
@@ -46,20 +47,21 @@ test("local Monday preserves the offset at midnight across DST", () => {
   }
 });
 
-test("top three prioritizes all dated open tasks before undated work", () => {
+test("top three puts due-soon tasks before undated work and leaves later ones out", () => {
   const rows = [ranked("any", null, 1), ranked("future", "2027-01-01", 4), ranked("today", "2026-09-29", 3), ranked("overdue", "2026-09-01", 2), ranked("done", "2026-08-01", 1, "done")];
   const original = [...rows];
-  assert.deepEqual(topThreeTasks(rows).map((row) => row.id), ["overdue", "today", "future"]);
+  assert.deepEqual(topThreeTasks(rows, now).map((row) => row.id), ["overdue", "today", "any"]);
+  assert.deepEqual(topThreeTasks([ranked("passport", "2027-02-28", 1)], now), []);
   assert.deepEqual(rows, original);
 });
 test("top three fills missing due dates with oldest-created anytime tasks", () => {
-  const rows = [ranked("new", null, 9), ranked("old", null, 1), ranked("dated", "2027-01-01", 10), ranked("middle", null, 4)];
-  assert.deepEqual(topThreeTasks(rows).map((row) => row.id), ["dated", "old", "middle"]);
+  const rows = [ranked("new", null, 9), ranked("old", null, 1), ranked("dated", "2026-10-01", 10), ranked("middle", null, 4)];
+  assert.deepEqual(topThreeTasks(rows, now).map((row) => row.id), ["dated", "old", "middle"]);
 });
 test("top three breaks tied due dates by creation instant then ID", () => {
   const rows = [ranked("z", "2026-09-30", 2), ranked("b", "2026-09-30", 1), ranked("a", "2026-09-30", 1), ranked("early-due", "2026-09-29", 9)];
-  assert.deepEqual(topThreeTasks(rows).map((row) => row.id), ["early-due", "a", "b"]);
-  assert.deepEqual(topThreeTasks([...rows].reverse()), topThreeTasks(rows));
+  assert.deepEqual(topThreeTasks(rows, now).map((row) => row.id), ["early-due", "a", "b"]);
+  assert.deepEqual(topThreeTasks([...rows].reverse(), now), topThreeTasks(rows, now));
 });
 test("top three anytime ties are deterministic; empty, fewer than three, closed tasks", () => {
   assert.deepEqual(topThreeTasks([]), []);

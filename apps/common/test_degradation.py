@@ -73,7 +73,7 @@ class DegradationTests(SimpleTestCase):
         first = degradation.check_degradation(now=self.now)
         self.assertEqual(first["alerted"], ["jev"])
         message = send.call_args.args[0]
-        self.assertIn("jev: 6/6 calls failed (ValidationError)", message)
+        self.assertIn("6 of 6 tries failed (ValidationError)", message)
         second = degradation.check_degradation(now=self.now)
         self.assertEqual(second["alerted"], [])
         self.assertEqual(send.call_count, 1)

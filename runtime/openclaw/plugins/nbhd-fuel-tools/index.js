@@ -472,9 +472,13 @@ function fuelPath(api, suffix) {
 
 export default function register(api) {
   let searchedBeforeWrite = false;
-  const markWrite = (body) => {
-    body._searched_before_write = searchedBeforeWrite;
+  // A search counts for the next SAVED write. Clearing it only after success keeps
+  // it true for the corrected retry when the server rejects the first attempt.
+  const callMarkedWrite = async (request) => {
+    request.body._searched_before_write = searchedBeforeWrite;
+    const payload = await callRuntime(api, request);
     searchedBeforeWrite = false;
+    return payload;
   };
 
   // ── Fuel Audit ──────────────────────────────────────────────────────
@@ -796,8 +800,7 @@ export default function register(api) {
           if (input.notes) body.notes = asTrimmedString(input.notes);
           if (input.detail_json) body.detail_json = input.detail_json;
 
-          markWrite(body);
-          const payload = await callRuntime(api, {
+          const payload = await callMarkedWrite({
             path: fuelPath(api, "/log/"),
             method: "POST",
             body,
@@ -866,8 +869,7 @@ export default function register(api) {
           if (input.notes !== undefined) body.notes = asTrimmedString(input.notes);
           if (input.detail_json) body.detail_json = input.detail_json;
 
-          markWrite(body);
-          const payload = await callRuntime(api, {
+          const payload = await callMarkedWrite({
             path: fuelPath(api, `/workouts/${encodeURIComponent(workoutId)}/`),
             method: "PATCH",
             body,
@@ -1292,8 +1294,7 @@ export default function register(api) {
 
           const compiled = compileAccessoryRotations(body, input.accessory_rotations);
           if (compiled.expandedCount > 0) compiled.body._compiled_rotations = compiled.expandedCount;
-          markWrite(compiled.body);
-          const payload = await callRuntime(api, {
+          const payload = await callMarkedWrite({
             path: fuelPath(api, "/plans/"),
             method: "POST",
             body: compiled.body,
@@ -1460,8 +1461,7 @@ export default function register(api) {
             : {};
           const compiled = compileAccessoryRotations(body, input.accessory_rotations, storedPlan);
           if (compiled.expandedCount > 0) compiled.body._compiled_rotations = compiled.expandedCount;
-          markWrite(compiled.body);
-          const payload = await callRuntime(api, {
+          const payload = await callMarkedWrite({
             path: fuelPath(api, `/plans/${encodeURIComponent(planId)}/`),
             method: "PATCH",
             body: compiled.body,
