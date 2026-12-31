@@ -12,6 +12,8 @@ import re
 from urllib.parse import urlencode
 
 _GUIDE_FENCE = re.compile(r"```[ \t]*nbhd-guide[ \t]*\n?(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+# ``PLACE_1`` written without its brackets is swapped back too.
+_BARE_TOKEN = re.compile(r"[A-Z]_\d")
 _MAPS_URL = "https://maps.apple.com/"
 
 
@@ -22,7 +24,7 @@ def _is_number(value: object) -> bool:
 def _stop_line(number: int, name: str, note: str, stop: dict) -> str:
     """One numbered stop. A masked name (``[PLACE_1]``) stays out of the address,
     because it is swapped back for the real one later and would break the link."""
-    masked = "[" in name or "]" in name
+    masked = "[" in name or "]" in name or _BARE_TOKEN.search(name) is not None
     query = {} if masked else {"q": name}
     if _is_number(stop.get("lat")) and _is_number(stop.get("lon")):
         query["ll"] = f"{stop['lat']},{stop['lon']}"
