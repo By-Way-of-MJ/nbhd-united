@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import time
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from unittest.mock import call, patch
@@ -22,6 +24,7 @@ def _tenant(tenant_id: str = "11111111-1111-1111-1111-111111111111"):
     return SimpleNamespace(
         id=UUID(tenant_id),
         user=SimpleNamespace(timezone="Asia/Tokyo"),
+        openclaw_version="2026.5.28",
     )
 
 
@@ -405,6 +408,9 @@ class GatewayJobIdResyncTest(TestCase):
             container_id="oc-resync",
             container_fqdn="oc-resync.example.com",
             postgres_cron_canonical=True,
+            # These cases cover the gateway ``cron.list`` path. The model default
+            # is a file-sync version, covered by FileSyncJobIdResyncTest.
+            openclaw_version="2026.5.28",
         )
 
     def _row(self, name: str, gateway_job_id: str = "dead-id", *, managed: bool = True) -> CronJob:
@@ -515,3 +521,65 @@ class GatewayJobIdResyncTest(TestCase):
         self.assertEqual(row.gateway_job_id, "dead-id")
         self.assertEqual(summary["resynced"], 0)
         mock_invoke.assert_not_called()
+
+
+@override_settings(CRON_GHOST_SWEEP_TENANTS="*")
+class FileSyncJobIdResyncTest(TestCase):
+    """OpenClaw >= 2026.9.4 refuses ``cron.list``, so the list comes from the share."""
+
+    def setUp(self):
+        user = User.objects.create_user(username="file-sync-user", password="testpass123")
+        self.tenant = Tenant.objects.create(
+            user=user,
+            status=Tenant.Status.ACTIVE,
+            container_id="oc-file-sync",
+            container_fqdn="oc-file-sync.example.com",
+            postgres_cron_canonical=True,
+            openclaw_version="2026.9.4",
+        )
+        self.row = CronJob.objects.create(
+            tenant=self.tenant, name="Morning Briefing", gateway_job_id="dead-id", data={}, managed=True
+        )
+        refused = SimpleNamespace(
+            status_code=500,
+            text='{"ok":false,"error":{"type":"tool_error","message":"tool execution failed"}}',
+        )
+        for target, kwargs in (
+            ("apps.cron.gateway_client._get_gateway_token", {"return_value": "test-token"}),
+            ("apps.cron.gateway_client.requests.post", {"return_value": refused}),
+        ):
+            patcher = patch(target, **kwargs)
+            self.post = patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _share_file(self, jobs: list[dict], *, age_seconds: int = 0):
+        written_at_ms = int((time.time() - age_seconds) * 1000)
+        return patch(
+            "apps.orchestrator.azure_client.download_workspace_file_binary",
+            return_value=json.dumps({"v": 1, "writtenAtMs": written_at_ms, "jobs": jobs}).encode(),
+        )
+
+    def test_ids_are_repaired_from_the_share_without_calling_the_gateway(self):
+        jobs = [
+            {"id": "live-id", "name": "Morning Briefing", "schedule": {"kind": "cron", "expr": "0 7 * * *"}},
+            _job("old-sync", "0 8 1 7 *"),
+        ]
+        with self._share_file(jobs), self.assertNoLogs("apps.cron", level="WARNING"):
+            summary = run_post_reconcile_maintenance(self.tenant)
+
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.gateway_job_id, "live-id")
+        self.assertEqual(summary["resynced"], 1)
+        # cron.remove is refused too, so nothing may be swept from here.
+        self.assertEqual(summary["swept"], 0)
+        self.assertEqual(self.post.call_count, 0)
+
+    def test_a_stale_share_file_changes_nothing(self):
+        jobs = [{"id": "previous-boot-id", "name": "Morning Briefing"}]
+        with self._share_file(jobs, age_seconds=3600):
+            summary = run_post_reconcile_maintenance(self.tenant)
+
+        self.row.refresh_from_db()
+        self.assertEqual(self.row.gateway_job_id, "dead-id")
+        self.assertEqual(summary["resynced"], 0)
+        self.assertEqual(self.post.call_count, 0)
