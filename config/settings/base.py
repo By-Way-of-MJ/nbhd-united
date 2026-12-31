@@ -525,11 +525,6 @@ TELEGRAM_BOT_USERNAME = env("TELEGRAM_BOT_USERNAME", default="NbhdUnitedBot")
 TELEGRAM_WEBHOOK_SECRET = env("TELEGRAM_WEBHOOK_SECRET", default="")
 # Admin Telegram chat ID for health alerts (operator notifications)
 ADMIN_TELEGRAM_CHAT_ID = env.int("ADMIN_TELEGRAM_CHAT_ID", default=0)
-# Personal OpenClaw gateway for admin alerts (Cloudflare tunnel)
-ADMIN_OPENCLAW_GATEWAY_URL = env("ADMIN_OPENCLAW_GATEWAY_URL", default="")
-ADMIN_OPENCLAW_GATEWAY_TOKEN = env("ADMIN_OPENCLAW_GATEWAY_TOKEN", default="")
-CF_ACCESS_CLIENT_ID = env("CF_ACCESS_CLIENT_ID", default="")
-CF_ACCESS_CLIENT_SECRET = env("CF_ACCESS_CLIENT_SECRET", default="")
 
 # Pushover push notifications — the health-alert delivery channel (replaced the
 # personal-OpenClaw gateway route, which silently 530'd for 13 days after its
