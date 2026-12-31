@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import time
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -12,6 +13,7 @@ from django.test import TestCase, override_settings
 from django.urls import NoReverseMatch
 
 from apps.friends.models import ContentReport
+from apps.router.models import AssistantReplyReport
 from apps.steward.digest import render_steward_daily_digest, run_steward_daily_digest
 from apps.steward.facts import compose_steward_facts
 from apps.steward.models import (
@@ -312,6 +314,128 @@ class StewardFactsComposerTests(TestCase):
 
         self.assertEqual(stats["openrouter"], 1)
         self.assertIn("null finish_reason 3.00%", text)
+
+    def _assistant_report(
+        self,
+        *,
+        status="open",
+        kind="app_reply",
+        reason="Hate or abuse",
+        age=timedelta(hours=25),
+        resolved_at=None,
+        detail="Private assistant report detail must never appear",
+    ):
+        index = AssistantReplyReport.objects.count()
+        user = User.objects.create_user(
+            username=f"private-assistant-reporter-{index}",
+            email=f"private-assistant-reporter-{index}@example.com",
+            display_name="Private Assistant Reporter",
+        )
+        tenant = Tenant.objects.create(user=user, status="active")
+        report = AssistantReplyReport.objects.create(
+            tenant=tenant,
+            user=user,
+            kind=kind,
+            reason=reason,
+            detail=detail,
+            status=status,
+            resolved_at=resolved_at,
+        )
+        AssistantReplyReport.objects.filter(pk=report.pk).update(created_at=NOW - age)
+        report.refresh_from_db()
+        return report
+
+    def test_assistant_reports_and_content_reports_share_one_oldest_first_list(self):
+        oldest_assistant = self._assistant_report(age=timedelta(days=3))
+        middle_content = self._report(age=timedelta(days=2))
+        newest_assistant = self._assistant_report(age=timedelta(hours=25))
+        self._assistant_report(status="reviewed")
+        self._assistant_report(status="dismissed")
+        self._assistant_report(status="resolved")
+        self._assistant_report(resolved_at=NOW)
+        self._report(status="dismissed")
+        self._report(status="resolved")
+        self._report(resolved_at=NOW)
+
+        facts = compose_steward_facts(NOW, SINCE)
+
+        self.assertEqual(facts["stats"]["content_reports"], 3)
+        self.assertEqual(
+            [item["id"] for item in facts["content_reports"]],
+            [
+                f"content-report:{oldest_assistant.pk}",
+                f"content-report:{middle_content.pk}",
+                f"content-report:{newest_assistant.pk}",
+            ],
+        )
+
+    def test_assistant_report_item_is_exact_and_hides_detail(self):
+        detail = "Secret detail that must not leave the report row"
+        report = self._assistant_report(
+            kind="app_reply",
+            reason="Hate or abuse",
+            detail=detail,
+            age=timedelta(hours=25),
+        )
+
+        facts = compose_steward_facts(NOW, SINCE)
+        item = facts["content_reports"][0]
+
+        self.assertEqual(
+            item,
+            {
+                "id": f"content-report:{report.pk}",
+                "created_at": "2026-09-02T11:00:00Z",
+                "age_seconds": 90000,
+                "category": "Hate or abuse",
+                "target_kind": "assistant_reply",
+                "status": "open",
+                "hint": "read the report, then mark it reviewed or dismiss it (24h promise)",
+                "link": f"https://api.hoodunited.org/admin/router/assistantreplyreport/{report.pk}/change/",
+                "already_alerted": False,
+            },
+        )
+        self.assertIs(type(item["age_seconds"]), int)
+        self.assertIs(item["already_alerted"], False)
+        self.assertNotIn(detail, json.dumps(facts))
+
+    def test_assistant_report_target_kind_maps_proactive_and_unknown(self):
+        proactive = self._assistant_report(kind="proactive", age=timedelta(hours=25))
+        unknown = self._assistant_report(kind="private-kind", age=timedelta(hours=26))
+
+        items = {item["id"]: item for item in compose_steward_facts(NOW, SINCE)["content_reports"]}
+
+        self.assertEqual(items[f"content-report:{proactive.pk}"]["target_kind"], "assistant_proactive")
+        self.assertEqual(items[f"content-report:{unknown.pk}"]["target_kind"], "unknown")
+        self.assertNotIn("private-kind", json.dumps(items))
+
+    def test_assistant_report_reason_outside_reasons_is_not_exposed(self):
+        reason = "Unlisted reason"
+        report = self._assistant_report(reason=reason, detail="Private detail")
+
+        facts = compose_steward_facts(NOW, SINCE)
+        item = facts["content_reports"][0]
+
+        self.assertEqual(item["id"], f"content-report:{report.pk}")
+        self.assertIsNone(item["category"])
+        serialized = json.dumps(facts)
+        self.assertNotIn(reason, serialized)
+        self.assertNotIn("Private detail", serialized)
+
+    def test_digest_assistant_report_line_and_content_report_line_are_exact(self):
+        content = self._report(age=timedelta(days=2))
+        assistant = self._assistant_report(reason="Self-harm", age=timedelta(hours=25))
+
+        text, _ = render_steward_daily_digest(facts=compose_steward_facts(NOW, SINCE))
+
+        self.assertIn(
+            f"\n\nREPORTS (2)\n"
+            f"- content-report:{content.pk} — report on general — 2d old "
+            f"— read the report, then hide, block/warn, or dismiss\n"
+            f"- content-report:{assistant.pk} — Self-harm on assistant_reply — 1d old "
+            f"— read the report, then mark reviewed or dismiss\n\n",
+            text,
+        )
 
 
 @override_settings(STEWARD_INGEST_SECRET="obvious-test-steward-secret")
