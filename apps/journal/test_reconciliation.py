@@ -355,7 +355,7 @@ class UndoTaskActionTest(TestCase):
 class ExtractionRunnerReconciliationTest(TestCase):
     """End-to-end: extension wires reconciliation into nightly_extraction."""
 
-    def test_run_extraction_applies_deltas_when_flag_on(self):
+    def test_run_extraction_asks_before_changing_when_flag_on(self):
         from apps.journal.extraction import run_extraction_for_tenant
         from apps.journal.models import Document
 
@@ -396,7 +396,7 @@ class ExtractionRunnerReconciliationTest(TestCase):
         ):
             result = run_extraction_for_tenant(tenant)
 
-        self.assertEqual(result["task_actions"], 1)
+        self.assertEqual((result["task_actions"], result["task_questions"]), (0, 1))
         task.refresh_from_db()
-        self.assertEqual(task.status, Task.Status.DONE)
-        self.assertEqual(PendingTaskAction.objects.filter(tenant=tenant).count(), 1)
+        self.assertEqual(task.status, Task.Status.OPEN)
+        self.assertEqual(PendingTaskAction.objects.get(tenant=tenant).status, PendingTaskAction.Status.PROPOSED)

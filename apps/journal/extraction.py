@@ -24,7 +24,7 @@ from apps.billing.constants import DEEPSEEK_MODEL
 from apps.billing.services import record_usage
 from apps.common.openrouter import chat_completion
 from apps.journal.dedup import find_duplicate_goal, find_duplicate_task
-from apps.journal.models import DailyNote, Document, PendingExtraction
+from apps.journal.models import DailyNote, Document, PendingExtraction, PendingTaskAction
 from apps.lessons.models import Lesson
 from apps.lessons.services import generate_embedding
 from apps.pii.redactor import rehydrate_text
@@ -371,11 +371,54 @@ def _proposal_line(p: PendingExtraction, entity_map: dict | None = None) -> str:
     return f"{_KIND_EMOJI.get(p.kind, '•')} {text}"
 
 
+def _change_line(change, entity_map: dict | None = None) -> str:
+    """e.g. '☑️ Book the dentist — mark this as done?'."""
+    from apps.journal.suggestions import change_copy
+
+    item = change.task or change.goal
+    title = rehydrate_text(item.title, entity_map) if entity_map else item.title
+    question = change_copy(change.kind)[0]
+    return f"{_TASK_ACTION_LABEL[change.kind][0]} {title[:60]} — {question[0].lower()}{question[1:]}"
+
+
+def _app_message(items: list, task_actions: list, proposals: list, changes: list, *, card: bool) -> str:
+    """The Chat message. With a card the questions are on it, so the text only counts them."""
+    if not (proposals or changes):
+        return _build_summary_text(items, task_actions)
+    if card:
+        asked = len(proposals) + len(changes)
+        questions = (
+            f"From today's notes, I have {asked} question{'' if asked == 1 else 's'} for you. "
+            "Nothing changes until you say yes. You can also answer in Horizons."
+        )
+        done = _build_summary_text(items, task_actions)
+        return f"{done}\n\n{questions}" if done else questions
+    return (
+        _build_summary_text(items, task_actions, proposals=proposals, changes=changes)
+        + "\n\nNothing is added until you say yes. You can answer each one in Horizons."
+    )
+
+
+def _can_ask_about_changes(tenant: Tenant, channel: str) -> bool:
+    """Whether the user has somewhere to answer "mark this as done?".
+
+    Telegram and LINE have buttons and the web has Horizons. An iPhone build that
+    can't show the question would leave the change waiting unseen, so those users
+    keep getting it applied at once and listed in the summary.
+    """
+    if channel != "app":
+        return True
+    from apps.router.push_views import eligible_device_tokens
+
+    return eligible_device_tokens(tenant.user).filter(asks__gte=1).exists()
+
+
 def _build_summary_text(
     items: list[PendingExtraction],
     task_actions: list | None = None,
     entity_map: dict | None = None,
     proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> str:
     """Channel-agnostic plain-text summary of tonight's extractions + reconciliation.
 
@@ -388,6 +431,9 @@ def _build_summary_text(
     if proposals:
         lines = [_proposal_line(p, entity_map) for p in proposals]
         sections.append("From today's notes, want me to add these?\n\n" + "\n".join(lines))
+    if changes:
+        lines = [_change_line(c, entity_map) for c in changes]
+        sections.append("Want me to change these?\n\n" + "\n".join(lines))
     if items:
         lines = [
             f"{_KIND_EMOJI.get(p.kind, '•')} {rehydrate_text(p.text, entity_map) if entity_map else p.text}"
@@ -407,6 +453,7 @@ def _deliver_summary_telegram(
     task_actions: list | None = None,
     entity_map: dict | None = None,
     proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> None:
     """Send ONE summary message: Add / Not now per proposal, Remove per added item.
 
@@ -415,9 +462,12 @@ def _deliver_summary_telegram(
     ``task_action:undo:<id>`` callback prefix.
     """
 
+    from apps.journal.suggestions import change_copy
+
     task_actions = task_actions or []
     proposals = proposals or []
-    if not (items or task_actions or proposals):
+    changes = changes or []
+    if not (items or task_actions or proposals or changes):
         return
 
     # Buttons are Telegram-specific (inline keyboard); the text body is shared
@@ -431,6 +481,16 @@ def _deliver_summary_telegram(
                 {"text": "Not now", "callback_data": f"extract:dismiss:{p.id}"},
             ]
         )
+    for c in changes:
+        title = (c.task or c.goal).title
+        if entity_map:
+            title = rehydrate_text(title, entity_map)
+        buttons.append(
+            [
+                {"text": f"{change_copy(c.kind)[1]}: {title[:24]}", "callback_data": f"task_action:approve:{c.id}"},
+                {"text": "Not now", "callback_data": f"task_action:dismiss:{c.id}"},
+            ]
+        )
     for p in items:
         ptext = rehydrate_text(p.text, entity_map) if entity_map else p.text
         buttons.append([{"text": f"Remove: {ptext[:30]}", "callback_data": f"extract:undo_{p.kind}:{p.id}"}])
@@ -438,7 +498,7 @@ def _deliver_summary_telegram(
         action_line = _format_task_action_line(a, entity_map)
         buttons.append([{"text": f"Undo: {action_line[:30]}", "callback_data": f"task_action:undo:{a.id}"}])
 
-    text = _build_summary_text(items, task_actions, entity_map, proposals)
+    text = _build_summary_text(items, task_actions, entity_map, proposals, changes)
     if items or task_actions:
         text += "\n\nTap Remove/Undo to revert any item."
 
@@ -450,6 +510,10 @@ def _deliver_summary_telegram(
             for p in extractions:
                 p.telegram_message_id = msg_id_str
             PendingExtraction.objects.bulk_update(extractions, ["telegram_message_id"])
+        if changes:
+            for c in changes:
+                c.telegram_message_id = msg_id_str
+            type(changes[0]).objects.bulk_update(changes, ["telegram_message_id"])
         if task_actions:
             for a in task_actions:
                 a.telegram_message_id = msg_id_str
@@ -500,6 +564,7 @@ def _deliver_summary_line(
     task_actions: list | None = None,
     entity_map: dict | None = None,
     proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> bool:
     """Send a Flex Message carousel — one bubble per item.
 
@@ -514,6 +579,7 @@ def _deliver_summary_line(
 
     # LINE Flex text renders no markdown — strip inline markers so extracted
     # item text never shows raw **bold**/[links] on the card.
+    from apps.journal.suggestions import change_copy
     from apps.router.line_flex import _strip_md_inline
 
     proposals = proposals or []
@@ -528,6 +594,18 @@ def _deliver_summary_line(
                     ("Not now", f"extract:dismiss:{p.id}", f"Not now: {line[:30]}"),
                 ],
                 background="#f6f4ee",
+            )
+        )
+    for c in changes or []:
+        line = _strip_md_inline(_change_line(c, entity_map))
+        bubbles.append(
+            _line_bubble(
+                line[:160],
+                [
+                    (change_copy(c.kind)[1], f"task_action:approve:{c.id}", f"Yes: {line[:30]}"),
+                    ("Not now", f"task_action:dismiss:{c.id}", f"Not now: {line[:30]}"),
+                ],
+                background="#f0eef9",
             )
         )
     for p in items:
@@ -564,8 +642,8 @@ def _deliver_summary_line(
                     {
                         "type": "flex",
                         "altText": (
-                            "From today's notes, want me to add these?"
-                            if proposals
+                            "From today's notes, I have some questions for you."
+                            if proposals or changes
                             else "From today's notes, I added some items. Tap to undo."
                         ),
                         "contents": {"type": "carousel", "contents": bubbles},
@@ -804,18 +882,24 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
         break
     counts["purpose_hypotheses"] = purpose_cards
 
-    # Reconciliation deltas — typed-lifecycle tenants only. Apply state
-    # changes the LLM proposed against existing open Tasks / active Goals
-    # and record each one as a PendingTaskAction for undo from the
-    # morning summary.
+    # Reconciliation deltas — typed-lifecycle tenants only. Ask before changing an
+    # existing Task / Goal; where the user has no way to answer, apply the change
+    # and list it in the summary with undo.
     task_actions = []
+    changes = []
     if reconciling:
-        from apps.journal.reconciliation import apply_reconciliation_deltas
+        from apps.journal.reconciliation import apply_reconciliation_deltas, propose_reconciliation_deltas
 
-        task_actions = apply_reconciliation_deltas(tenant=tenant, deltas=extracted, source_date=today)
+        if _can_ask_about_changes(tenant, channel):
+            changes = propose_reconciliation_deltas(
+                tenant=tenant, deltas=extracted, source_date=today, expires_at=expires_at
+            )
+        else:
+            task_actions = apply_reconciliation_deltas(tenant=tenant, deltas=extracted, source_date=today)
+        # Don't offer a new step for a task tonight's note may close or postpone.
+        moving = {c.task_id for c in changes if c.kind != PendingTaskAction.Kind.TASK_PROGRESS}
 
-        # Steps under an existing task — proposed after the state changes, so a
-        # task postponed tonight doesn't also get a new step tonight.
+        # Steps under an existing task.
         for entry in extracted.get("subtasks_added") or []:
             if not isinstance(entry, dict):
                 continue
@@ -827,6 +911,8 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
             if resolved is None:
                 continue
             parent, title = resolved
+            if parent.id in moving:
+                continue
             if _is_duplicate(tenant, PendingExtraction.Kind.TASK, title):
                 continue
             proposals.append(
@@ -842,9 +928,10 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
             )
             counts["tasks"] += 1
     counts["task_actions"] = len(task_actions)
+    counts["task_questions"] = len(changes)
 
     # Send ONE summary message — extractions + reconciliation actions in a single payload
-    if added_items or task_actions or proposals:
+    if added_items or task_actions or proposals or changes:
         if channel == "telegram":
             _deliver_summary_telegram(
                 channel_token,
@@ -853,6 +940,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                 task_actions=task_actions,
                 entity_map=tenant.pii_entity_map,
                 proposals=proposals,
+                changes=changes,
             )
         elif channel == "line":
             ok = _deliver_summary_line(
@@ -862,6 +950,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                 task_actions=task_actions,
                 entity_map=tenant.pii_entity_map,
                 proposals=proposals,
+                changes=changes,
             )
             if not ok:
                 # Fallback to Telegram if LINE delivery fails
@@ -878,18 +967,20 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                         task_actions=task_actions,
                         entity_map=tenant.pii_entity_map,
                         proposals=proposals,
+                        changes=changes,
                     )
                 elif not telegram_inbound_enabled():
                     channel = "app"
         if channel == "app":
-            # iOS/web app: no inline buttons, so say where to answer — deliver the same content as a
-            # proactive message. record_proactive_outbound writes the ?since=
-            # feed row AND fires the APNs wake-push (fail-soft, off-thread).
+            # Deliver as a proactive message. record_proactive_outbound writes the
+            # ?since= feed row AND fires the APNs wake-push (fail-soft, off-thread).
+            # A build that can draw the suggestions card gets the questions on it;
+            # older ones get them listed, to answer in Horizons.
+            from apps.router.panels import SUGGESTIONS_PANEL
             from apps.router.proactive_context import record_proactive_outbound
 
-            summary = _build_summary_text(added_items, task_actions, entity_map=None, proposals=proposals)
-            if proposals:
-                summary += "\n\nNothing is added until you say yes. You can answer each one in Horizons."
+            card = bool(proposals or changes) and _can_ask_about_changes(tenant, "app")
+            summary = _app_message(added_items, task_actions, proposals, changes, card=card)
             record_proactive_outbound(
                 tenant=tenant,
                 channel="app",
@@ -900,6 +991,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                 # record_proactive_outbound rehydrates for the owner-facing iOS
                 # push and the ?since= feed rehydrates on read.
                 message_text=summary,
+                panels=[{"kind": SUGGESTIONS_PANEL, "params": {"day": today.isoformat()}}] if card else None,
                 job_name="nightly_extraction",
             )
         elif channel not in {"telegram", "line"}:  # No delivery surface or explicit eval sink

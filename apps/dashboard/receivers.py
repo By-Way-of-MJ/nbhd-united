@@ -23,6 +23,7 @@ Models covered:
   list + ``intent.has_stated_goal`` signal.
 - ``Document`` — legacy goals/tasks docs still read by HorizonsView
   for non-migrated tenants.
+- ``PendingTaskAction`` — HorizonsView surfaces the waiting ones as pending_changes.
 - ``PendingExtraction`` — HorizonsView surfaces pending_extractions;
   ExtractionDismissView and the typed-task approve path only write
   PendingExtraction.status, so without this receiver the dashboard tag
@@ -42,7 +43,7 @@ from django.dispatch import receiver
 
 from apps.common.cache import bump_tag
 from apps.insights.models import AssistantInsight, UserVoicePref
-from apps.journal.models import Document, Goal, PendingExtraction, Task
+from apps.journal.models import Document, Goal, PendingExtraction, PendingTaskAction, Task
 
 logger = logging.getLogger("nbhd.cache")
 
@@ -100,6 +101,8 @@ def _bump_on_document(sender, instance, **kwargs):
 
 @receiver(post_save, sender=PendingExtraction)
 @receiver(post_delete, sender=PendingExtraction)
+@receiver(post_save, sender=PendingTaskAction)
+@receiver(post_delete, sender=PendingTaskAction)
 def _bump_on_pending_extraction(sender, instance, **kwargs):
     # HorizonsView surfaces pending_extractions; ExtractionDismissView and
     # the typed-task approve path write only PendingExtraction.status, so

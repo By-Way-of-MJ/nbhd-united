@@ -1201,6 +1201,9 @@ class DeviceToken(models.Model):
     )
     bundle_id = models.CharField(max_length=128, blank=True, default="")
     installation_id = models.CharField(max_length=64, null=True, blank=True, db_index=True)
+    # ``asks`` level from X-NBHD-Client at registration: 0 = this build can't show
+    # the suggestions card, so the nightly update can't ask it a question.
+    asks = models.PositiveSmallIntegerField(default=0)
     revoked_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_seen_at = models.DateTimeField(auto_now=True)

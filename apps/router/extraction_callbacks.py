@@ -498,34 +498,22 @@ def handle_extraction_callback(update: dict, tenant: Tenant) -> JsonResponse:
             _edit_message(chat_id, message_id, "Already processed.")
         return _answer_callback(callback_id, "Already processed")
 
+    from apps.journal.suggestions import approve_extraction, dismiss_extraction
+
     if action == "dismiss":
-        pending.status = PendingExtraction.Status.DISMISSED
-        pending.resolved_at = timezone.now()
-        pending.save(update_fields=["status", "resolved_at"])
+        dismiss_extraction(pending)
         if not drop_button_row(callback_query, pending_id):
             _edit_message(chat_id, message_id, f"❌ Skipped: {_owner_pending_text(pending)[:80]}")
         return _answer_callback(callback_id, "Skipped")
 
+    if action != f"approve_{pending.kind}":
+        return _answer_callback(callback_id, "Unknown action")
     try:
-        if action == "approve_lesson":
-            answer, lesson_id = _approve_lesson(pending)
-        elif action == "approve_goal":
-            answer, _ = _approve_goal(pending)
-        elif action == "approve_task":
-            answer, _ = _approve_task(pending)
-        else:
-            return _answer_callback(callback_id, "Unknown action")
+        approved = approve_extraction(pending)
     except Exception:
         logger.exception("extraction_callbacks: approval failed for %s", pending_id)
         return _answer_callback(callback_id, "Something went wrong — try again")
-
-    pending.status = PendingExtraction.Status.APPROVED
-    pending.resolved_at = timezone.now()
-    if action == "approve_lesson" and lesson_id:
-        pending.lesson_id = lesson_id
-        pending.save(update_fields=["status", "resolved_at", "lesson_id"])
-    else:
-        pending.save(update_fields=["status", "resolved_at"])
+    answer = approved[0] if approved else "Already processed"
 
     kind_emoji = {"lesson": "💡", "goal": "🎯", "task": "✅"}.get(pending.kind, "✅")
     if not drop_button_row(callback_query, pending_id):
