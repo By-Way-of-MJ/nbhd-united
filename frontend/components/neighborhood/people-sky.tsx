@@ -43,7 +43,7 @@ function joinNames(names: string[], max = 4): string {
 
 /**
  * "Your people": you as the bright centre star, friends placed in 3D by how
- * much you share, clusters as nebulae, friends-of-friends as nameless
+ * much you share, circles as nebulae, friends-of-friends as nameless
  * glimmers. Drag to look around, scroll (after a click) or pinch to go deeper,
  * click a star or a nebula to fly there. Below it, everyone A–Z.
  */
@@ -342,7 +342,7 @@ export function PeopleSky({
   const clusterDetail = selCluster ? circleDetails.get(selCluster.circle_id) : undefined;
   const clusterNames = clusterDetail ? [...clusterDetail.members].sort((a, b) => Number(b.is_me) - Number(a.is_me)).map((m) => (m.is_me ? "You" : m.display_name.split(/\s+/)[0])) : [];
   const skyLabel = neighbors.length
-    ? `Your people as a star cluster: you at the centre, ${neighbors.length} ${neighbors.length === 1 ? "friend" : "friends"} around you${model.clusters.length ? `, ${model.clusters.length} ${model.clusters.length === 1 ? "cluster" : "clusters"} as nebulae` : ""}. Everyone is also listed A to Z below.`
+    ? `Your people as stars: you at the centre, ${neighbors.length} ${neighbors.length === 1 ? "friend" : "friends"} around you${model.clusters.length ? `, ${model.clusters.length} ${model.clusters.length === 1 ? "circle" : "circles"} as nebulae` : ""}. Everyone is also listed A to Z below.`
     : "Your sky, with only you in it so far.";
 
   const card = selPerson ? (
@@ -375,7 +375,7 @@ export function PeopleSky({
   ) : selCluster && selClusterModel ? (
     <aside aria-label={selCluster.name} aria-live="polite" className="os-fade-in flex flex-col gap-2.5">
       <span className="text-[0.6875rem] font-semibold uppercase tracking-[0.16em]" style={{ color: clusterCss(selCluster.hue) }}>
-        Cluster · {selCluster.member_count} {selCluster.member_count === 1 ? "person" : "people"}
+        Circle · {selCluster.member_count} {selCluster.member_count === 1 ? "person" : "people"}
         {selCluster.my_role === "admin" ? " · you host" : ""}
       </span>
       <span className="os-serif text-[2rem] leading-none text-white sm:text-[2.5rem]">{selCluster.name}</span>
@@ -493,7 +493,7 @@ export function PeopleSky({
               {model.clusters.length ? (
                 <>
                   {" "}
-                  &nbsp;<span style={{ color: clusterCss(model.clusters[0].hue) }}>&#9676;</span> clusters
+                  &nbsp;<span style={{ color: clusterCss(model.clusters[0].hue) }}>&#9676;</span> circles
                 </>
               ) : null}
             </span>

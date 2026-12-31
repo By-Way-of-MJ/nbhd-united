@@ -64,7 +64,7 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
             <>
               <p className={s.label}>{group ? "Joined" : "Connected"}</p>
               <h1 id="invite-heading">{group ? `You're in ${group.name}.` : `You're neighbors with ${name}.`}</h1>
-              <Link href={joinedId ? `/friends/cluster?id=${joinedId}` : "/friends"} className={s.primary}>{group ? "Open the group" : "Go to your neighborhood"}</Link>
+              <Link href={joinedId ? `/friends/circle?id=${joinedId}` : "/friends"} className={s.primary}>{group ? "Open the circle" : "Go to your neighborhood"}</Link>
             </>
           ) : loading ? (
             <>
@@ -74,7 +74,7 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
             </>
           ) : full ? (
             <>
-              <p className={s.label}>Group full</p>
+              <p className={s.label}>Circle full</p>
               <h1 id="invite-heading">{group!.name} has no places left.</h1>
               <p>Ask {name} if a place opens up.</p>
               <Link href="/" className={s.secondary}>Go to NBHD home</Link>
@@ -111,13 +111,13 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
               </h1>
               {group ? (
                 <p>
-                  A group on NBHD, {group.spots_left === 1 ? "with 1 place left" : `with ${group.spots_left} places left`}. Members see each other&apos;s names and what they share in the group.
+                  A circle is a small group on NBHD, and this one has {group.spots_left === 1 ? "1 place left" : `${group.spots_left} places left`}. Members see each other&apos;s names and what they share in the circle.
                 </p>
               ) : null}
               {loggedIn ? (
                 <div className={s.actions}>
                   <button className={s.primary} onClick={() => claim.mutate()} disabled={claim.isPending}>
-                    {claim.isPending ? (group ? "Joining…" : "Accepting…") : group ? "Join the group" : "Accept"}
+                    {claim.isPending ? (group ? "Joining…" : "Accepting…") : group ? "Join the circle" : "Accept"}
                   </button>
                   {claim.isError && <p role="alert">{getErrorMessage(claim.error)}</p>}
                 </div>

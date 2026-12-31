@@ -23,7 +23,7 @@ export function plural(n: number, one: string, many = `${one}s`): string {
 
 /** "2 NEIGHBORS · 2 CLUSTERS · 1 PROJECT" (upper-cased by CSS). */
 export function countsLine(neighbors: number, clusters: number, projects: number): string {
-  return [plural(neighbors, "neighbor"), plural(clusters, "cluster"), plural(projects, "project")].join(" · ");
+  return [plural(neighbors, "neighbor"), plural(clusters, "circle"), plural(projects, "project")].join(" · ");
 }
 
 // ── Needs you ─────────────────────────────────────────────────────────────
@@ -69,7 +69,7 @@ export function buildNeeds(input: {
 }): Need[] {
   const out: Need[] = [];
   for (const s of input.shares ?? []) {
-    const to = s.audience || "a cluster";
+    const to = s.audience || "a circle";
     out.push({
       key: `share:${s.id}`,
       kind: "share",
