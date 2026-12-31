@@ -11,18 +11,30 @@ from apps.steward.models import AscVersionSnapshot, CollectorStatus
 
 logger = logging.getLogger(__name__)
 
-# Rejected counts because Apple can look at the same build again after we only
-# reply to them — no new submission or review request is needed.
-REVIEW_OPEN_STATES = frozenset(
+# REJECTED is deliberately not closed: Apple can look at the same build again
+# after we only reply to them — no new submission or review request is needed.
+# Any state we do not know counts as open too, so the demo account stays awake.
+REVIEW_CLOSED_STATES = frozenset(
     {
-        "READY_FOR_REVIEW",
-        "WAITING_FOR_REVIEW",
-        "IN_REVIEW",
-        "REJECTED",
-        "METADATA_REJECTED",
+        "READY_FOR_DISTRIBUTION",
+        "READY_FOR_SALE",
+        "PREORDER_READY_FOR_SALE",
+        "REPLACED_WITH_NEW_VERSION",
+        "REMOVED_FROM_SALE",
+        "DEVELOPER_REMOVED_FROM_SALE",
+        "PENDING_DEVELOPER_RELEASE",
+        "PENDING_APPLE_RELEASE",
+        "PROCESSING_FOR_DISTRIBUTION",
+        "PROCESSING_FOR_APP_STORE",
+        "PREPARE_FOR_SUBMISSION",
+        "DEVELOPER_REJECTED",
+        "INVALID_BINARY",
+        "NOT_APPLICABLE",
     }
 )
-ASC_STATE_MAX_AGE = timedelta(hours=6)
+# The ASC poll runs hourly; 3 hours allows two missed polls before we treat the
+# saved state as stale and keep the demo awake.
+ASC_STATE_MAX_AGE = timedelta(hours=3)
 
 
 def app_review_open(*, now=None) -> bool:
@@ -51,4 +63,4 @@ def app_review_open(*, now=None) -> bool:
         logger.warning("app_review_open: no active ASC version snapshot — keeping App Review demo awake")
         return True
 
-    return active_snapshots.filter(app_state__in=REVIEW_OPEN_STATES).exists()
+    return active_snapshots.exclude(app_state__in=REVIEW_CLOSED_STATES).exists()
