@@ -311,6 +311,9 @@ MEDITATION_TRENDS_TENANT_IDS = env("MEDITATION_TRENDS_TENANT_IDS", default="")
 # Empty = everyone hibernates as usual. The idle sweep also wakes a listed
 # tenant that is already asleep, so setting it takes effect within one sweep.
 HIBERNATION_EXEMPT_TENANT_IDS = env("HIBERNATION_EXEMPT_TENANT_IDS", default="")
+# Comma-separated tenant UUIDs kept awake only while an app version is with App
+# Review; empty = feature off.
+APP_REVIEW_DEMO_TENANT_IDS = env("APP_REVIEW_DEMO_TENANT_IDS", default="")
 
 # Storage key cache canary gate. Container App env var names MUST match;
 # empty keeps the existing per-operation listKeys behavior.
