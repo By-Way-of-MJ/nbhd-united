@@ -47,6 +47,8 @@ from .views import (
     JournalEntryListCreateView,
     MemoryView,
     MoodCheckInView,
+    SuggestionAnswerView,
+    SuggestionListView,
     TemplateDetailView,
     TemplateListCreateView,
     WeeklyReviewDetailView,
@@ -99,6 +101,13 @@ urlpatterns = [
     # Extraction approval (web)
     path("extractions/<uuid:extraction_id>/approve/", ExtractionApproveView.as_view(), name="extraction-approve"),
     path("extractions/<uuid:extraction_id>/dismiss/", ExtractionDismissView.as_view(), name="extraction-dismiss"),
+    # Everything the nightly update asks — one answer shared by Chat and Horizons
+    path("suggestions/", SuggestionListView.as_view(), name="suggestion-list"),
+    path(
+        "suggestions/<str:source>/<uuid:suggestion_id>/<str:verb>/",
+        SuggestionAnswerView.as_view(),
+        name="suggestion-answer",
+    ),
     # Runtime — parameterized query (OC plugin, internal auth). Add-don't-replace
     # companion to the legacy journal-runtime endpoints in apps.integrations.
     path(
