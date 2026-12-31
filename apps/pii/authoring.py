@@ -30,6 +30,7 @@ from apps.pii.redactor import (
     _reset_neural_detector_outcome,
     redact_user_message,
     redact_user_message_checked,
+    restore_placeholder_brackets,
 )
 
 logger = logging.getLogger(__name__)
@@ -282,6 +283,8 @@ def _finalize(
 def _redact_active_known_values(tenant, text: str, *, seam: str) -> str:
     """Apply the independent known-value path without retired bindings."""
     entity_map = getattr(tenant, "pii_entity_map", None) or {}
+    # The full map, retired bindings included: a retired token still rehydrates.
+    text = restore_placeholder_brackets(text, entity_map)
     denylist = getattr(tenant, "pii_denylist", None) or {}
     active_map = {
         placeholder: entry

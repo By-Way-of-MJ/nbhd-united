@@ -193,6 +193,21 @@ _PLACEHOLDER_RE = re.compile(r"\[([A-Z_]+)_(\d+)(?:\|[^\]]*)?\]")
 # metadata paths operate on redactor-emitted text, which is never escaped.
 _REHYDRATE_PLACEHOLDER_RE = re.compile(r"\\?\[([A-Z_]+)_(\d+)(?:\|[^\]]*)?\\?\]")
 
+# A placeholder the assistant wrote WITHOUT its brackets (``PERSON_12``). It is
+# only ever acted on when ``[PERSON_12]`` is a key of the tenant's own map, so an
+# ordinary constant such as ``HTTP_404`` is left alone. Two cut-off shapes are
+# excluded because the number may be incomplete, and ``PERSON_10`` cut from
+# ``PERSON_1088`` would show a different person's name: a token followed by an
+# ellipsis, and one whose opening bracket has no closing partner. A bracketed
+# list (``[PERSON_1 / PERSON_2]``) is still accepted.
+_BARE_PLACEHOLDER = (
+    r"(?<![A-Za-z0-9_])(?:(?<!\[)|(?=[A-Z_]+_\d+\s*[,;/&]))"
+    r"([A-Z]+(?:_[A-Z]+)*)_(\d+)(?![A-Za-z0-9_]|\u2026|\.\.\.)"
+)
+# Bracketed tokens come first so their interiors (including an annotation such as
+# ``[PERSON_1|coworker at ORG_2]``) are consumed whole, never matched as bare.
+_ANY_PLACEHOLDER_RE = re.compile(_REHYDRATE_PLACEHOLDER_RE.pattern + "|" + _BARE_PLACEHOLDER)
+
 _RELATIONSHIP_ENTITY_TYPES = frozenset({"PERSON", "ORG", "PLACE", "LOCATION"})
 _MAX_PLACEHOLDER_ANNOTATION_CHARS = 80
 
@@ -1630,7 +1645,8 @@ def rehydrate_text(text: str, entity_map: dict[str, Any]) -> str:
     """Replace PII placeholders with original values.
 
     Args:
-        text: Text potentially containing ``[ENTITY_TYPE_N]`` placeholders.
+        text: Text potentially containing ``[ENTITY_TYPE_N]`` placeholders,
+            including ones the assistant wrote without the brackets.
         entity_map: Mapping from placeholder to entry. Entries may be
             either the legacy string shape (``"Nana"``) or the registry
             dict shape (``{"name": "Nana", "relationship": ...}``);
@@ -1643,21 +1659,41 @@ def rehydrate_text(text: str, entity_map: dict[str, Any]) -> str:
     if not text or not entity_map:
         return text
 
-    # Quick check: does the text contain any placeholders at all?
-    if "[" not in text:
+    # Quick check: every placeholder form, bracketed or bare, has an underscore.
+    if "_" not in text:
         return text
 
     def _replace(match: re.Match) -> str:
-        # Normalize the (possibly markdown-escaped) match back to the
-        # canonical ``[TYPE_N]`` key the entity map is keyed by.
-        placeholder = f"[{match.group(1)}_{match.group(2)}]"
-        entry = entity_map.get(placeholder)
+        # Normalize the (possibly markdown-escaped or bracketless) match back to
+        # the canonical ``[TYPE_N]`` key the entity map is keyed by.
+        entity_type, number = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+        entry = entity_map.get(f"[{entity_type}_{number}]")
         if entry is None:
             return match.group(0)
         name = _entry_name(entry)
         return name or match.group(0)
 
-    return _REHYDRATE_PLACEHOLDER_RE.sub(_replace, text)
+    return _ANY_PLACEHOLDER_RE.sub(_replace, text)
+
+
+def restore_placeholder_brackets(text: str, entity_map: dict[str, Any] | None) -> str:
+    """Put the brackets back on known placeholders written without them.
+
+    The assistant sometimes writes ``PERSON_12`` for ``[PERSON_12]``. Every other
+    placeholder-aware seam (receipts, masking, hygiene) keys on the bracketed
+    form, so assistant-written text is normalized before it is stored. Tokens
+    absent from the map, and tokens already inside brackets, are unchanged.
+    """
+    if not text or not entity_map or "_" not in text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        if match.group(1):
+            return match.group(0)
+        placeholder = f"[{match.group(3)}_{match.group(4)}]"
+        return placeholder if placeholder in entity_map else match.group(0)
+
+    return _ANY_PLACEHOLDER_RE.sub(_replace, text)
 
 
 def rehydrate_for_tenant(tenant: Tenant | None, text: str) -> str:
