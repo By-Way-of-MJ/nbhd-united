@@ -127,7 +127,7 @@ Use these markers inline in replies; the platform processes them.
 
 **Charts — `[[chart:type|params]]`**
 
-**Never draw with characters, on any channel** — no ASCII / box-drawing charts, timelines or diagrams; use a list (app: Markdown tables work too). For numbers over time on Telegram or LINE, emit a marker; the platform attaches a fresh PNG — don't embed numbers.
+**Never draw with characters (█ ━ 🟦), even in a code block.** For a diagram, chart or timeline, give a list (app: or a Markdown table of words). For numbers over time on Telegram or LINE, emit a marker; the platform attaches a fresh PNG — don't embed numbers.
 
 Available types: `payoff_timeline`, `debt_vs_savings`, `momentum_grid|days=14`, `mood_trend`.
 
