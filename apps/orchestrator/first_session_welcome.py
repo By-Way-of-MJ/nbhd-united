@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from django.db import transaction
 from django.utils import timezone
 
@@ -22,6 +24,8 @@ def sanitize_display_name(display_name: object) -> str:
     """Return a short, single-line name that cannot mimic a PII placeholder."""
     cleaned = " ".join(str(display_name or "").split())
     cleaned = cleaned.replace("[", "").replace("]", "")
+    # A placeholder is restored even without its brackets, so break that form too.
+    cleaned = re.sub(r"(?<=[A-Z])_(?=\d)", " ", cleaned)
     return cleaned[:FIRST_SESSION_DISPLAY_NAME_MAX_LENGTH].strip()
 
 
