@@ -104,6 +104,7 @@ class RulesDeliveryTest(TestCase):
         # Re-captured 2026-10-06: the chart sentence now bans character drawings on every channel.
         # Re-captured 2026-10-22: recall line in AGENTS.md.
         # Re-captured 2026-12-29: image creation moved from "can do" to "can't do".
+        # Re-captured 2027-01-01: the no-character-drawing sentence names bars and blocks (the only change).
         tenant = Tenant(
             user=User(username="synthetic", timezone="Asia/Tokyo", location_city="Tokyo"),
             friends_enabled=False,
@@ -116,7 +117,7 @@ class RulesDeliveryTest(TestCase):
                 prompt = render_workspace_files("neighbor", tenant=tenant)["NBHD_AGENTS_MD"]
             self.assertEqual(
                 hashlib.sha256(prompt.encode()).hexdigest(),
-                "8987a13a318330f9c5f99d6a4c8e4369294d710c4ad811e54b86efce27ca2922",
+                "c3c781b8a282b7e55ae66d756f52efc8407fe5491f25dd3c7f982bc7ee5ce13e",
             )
 
     def test_all_gates_render_within_pin(self):
