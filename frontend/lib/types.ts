@@ -1124,6 +1124,8 @@ export interface HomeNeighbor {
   friends_since: string; // YYYY-MM-DD
   has_unread_thread: boolean;
   thread_id: string | null;
+  // Our chat's newest message, first 80 characters. Older servers omit it.
+  last_message?: { text: string; mine: boolean; created_at: string } | null;
   // Bucketed count of this friend's friends you don't know — never exact.
   // Optional: older servers omit it (then no glimmers, no copy).
   reach?: null | "3+" | "5+" | "10+" | "25+" | "50+" | "100+";
@@ -1432,6 +1434,9 @@ export interface CircleSummary {
   my_role: CircleRole;
   // Only populated when my_role === "admin" — null for a plain member.
   invite_code: string | null;
+  // The circle chat's newest message and whether any are unread. Older servers omit both.
+  has_unread?: boolean;
+  last_message?: { text: string; author_name: string; mine: boolean; created_at: string } | null;
 }
 
 export interface CircleMember {

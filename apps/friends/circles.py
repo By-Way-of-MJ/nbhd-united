@@ -22,6 +22,8 @@ from django.db.models import Count, F
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
+from apps.common.db_batch import run_together
+
 from . import access
 from .mission_actions import MissionAction as A
 from .models import (
@@ -166,18 +168,39 @@ def create_circle(
 
 
 def list_circles(tenant) -> list[dict]:
+    return run_together(_list_circles_plan(tenant))[0]
+
+
+def _list_circles_plan(tenant):
     memberships = CircleMembership.objects.filter(tenant=tenant, status="active").select_related("circle")
+    sizes = (
+        CircleMembership.objects.filter(circle_id__in=memberships.values("circle_id"), status="active")
+        .values("circle_id")
+        .annotate(n=Count("id"))
+    )
+    yield [memberships, sizes]
+    chats = yield from access.circle_thread_state_plan(tenant)
+    authors = NeighborProfile.objects.filter(
+        tenant_id__in={chat["last"].sender_tenant_id for chat in chats.values() if chat["last"]}
+    )
+    yield [authors]
+    size = {row["circle_id"]: row["n"] for row in sizes}
+    author = {profile.tenant_id: profile for profile in authors}
     out: list[dict] = []
     for membership in memberships:
         circle = membership.circle
+        chat = chats.get(circle.id, {})
+        last = chat.get("last")
         out.append(
             {
                 "circle_id": str(circle.id),
                 "name": circle.name,
                 "hue": circle.hue,
-                "member_count": CircleMembership.objects.filter(circle=circle, status="active").count(),
+                "member_count": size.get(circle.id, 0),
                 "my_role": membership.role,
                 "invite_code": circle.invite_code if membership.role == "admin" else None,
+                "has_unread": chat.get("has_unread", False),
+                "last_message": _last_message_public(last, tenant, author.get(last.sender_tenant_id)) if last else None,
             }
         )
     return out
@@ -223,7 +246,10 @@ def _last_message(thread, tenant) -> dict | None:
     last = access.latest_visible_message(thread, tenant.id) if thread else None
     if last is None:
         return None
-    author = NeighborProfile.objects.filter(tenant_id=last.sender_tenant_id).first()
+    return _last_message_public(last, tenant, NeighborProfile.objects.filter(tenant_id=last.sender_tenant_id).first())
+
+
+def _last_message_public(last, tenant, author) -> dict:
     return {
         "text": last.text[:80],
         "author_name": author.display_name if author else "Neighbor",

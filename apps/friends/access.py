@@ -402,37 +402,54 @@ def accepted_edges_qs(viewer_tenant) -> QuerySet[Friendship]:
 
 
 def direct_thread_state(viewer_tenant) -> dict:
-    """``{other_party_tenant_id: {"thread_id": str, "has_unread": bool}}`` for the
-    viewer's 1:1 threads. One query — unread is an ``Exists`` subquery (a message
-    newer than the viewer's read cursor, not sent by the viewer)."""
+    """``{other_party_tenant_id: {"thread_id", "has_unread", "last"}}`` for the viewer's
+    1:1 threads. ``last`` is the newest message the viewer may see, or None."""
     return run_together(direct_thread_state_plan(viewer_tenant))[0]
 
 
 def direct_thread_state_plan(viewer_tenant) -> ReadPlan:
     """:func:`direct_thread_state` as a read plan."""
     viewer_id = _tenant_id(viewer_tenant)
-    unread_subq = (
-        FriendMessage.objects.filter(
-            thread=OuterRef("thread"), deleted_at__isnull=True, seq__gt=OuterRef("last_read_seq")
-        )
-        .exclude(sender_tenant_id=viewer_id)
-        .exclude(seq__in=_reported_message_seqs(viewer_id))
-        .values("pk")
-    )
-    memberships = (
-        FriendThreadMembership.objects.filter(
-            tenant_id=viewer_id, left_at__isnull=True, thread__kind=FriendThread.Kind.DIRECT
-        )
-        .select_related("thread", "thread__friendship")
-        .annotate(has_unread=Exists(unread_subq))
-    )
-    yield [memberships]
+    memberships, messages = yield from _chat_rows_plan(viewer_id, FriendThread.Kind.DIRECT)
     out: dict = {}
     for membership in memberships:
         other = _thread_other_party_id(membership.thread, viewer_id)
         if other is not None:
-            out[other] = {"thread_id": str(membership.thread_id), "has_unread": bool(membership.has_unread)}
+            out[other] = {
+                "thread_id": str(membership.thread_id),
+                "has_unread": bool(membership.has_unread),
+                "last": messages.get(membership.last_seq),
+            }
     return out
+
+
+def circle_thread_state_plan(viewer_tenant) -> ReadPlan:
+    """``{circle_id: {"has_unread", "last"}}`` for the viewer's circle chats."""
+    memberships, messages = yield from _chat_rows_plan(_tenant_id(viewer_tenant), FriendThread.Kind.CIRCLE)
+    return {
+        m.thread.circle_id: {"has_unread": bool(m.has_unread), "last": messages.get(m.last_seq)} for m in memberships
+    }
+
+
+def _chat_rows_plan(viewer_id, kind) -> ReadPlan:
+    """What a list of chats needs, in two steps however many chats there are: my
+    memberships (each with ``has_unread`` and ``last_seq``), then those last messages by
+    seq. Hides the same messages as :func:`visible_messages`."""
+    visible = (
+        FriendMessage.objects.filter(thread=OuterRef("thread"), deleted_at__isnull=True)
+        .exclude(seq__in=_reported_message_seqs(viewer_id))
+        .exclude(sender_tenant_id__in=blocked_counterpart_ids(viewer_id, as_subquery=True))
+    )
+    unread = visible.filter(seq__gt=OuterRef("last_read_seq")).exclude(sender_tenant_id=viewer_id)
+    memberships = (
+        FriendThreadMembership.objects.filter(tenant_id=viewer_id, left_at__isnull=True, thread__kind=kind)
+        .select_related("thread", "thread__friendship")
+        .annotate(has_unread=Exists(unread.values("pk")), last_seq=Subquery(visible.order_by("-seq").values("seq")[:1]))
+    )
+    yield [memberships]
+    messages = FriendMessage.objects.filter(seq__in=[m.last_seq for m in memberships if m.last_seq is not None])
+    yield [messages]
+    return memberships, {message.seq: message for message in messages}
 
 
 def assert_can_write(viewer_tenant, target_tenant, *, allow_hibernated: bool = True) -> Tenant:
