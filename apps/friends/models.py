@@ -688,7 +688,10 @@ class CircleMembership(models.Model):
     share_preferences = models.JSONField(default=dict)  # categories the agent MAY suggest sharing
     agent_absorb_enabled = models.BooleanField(default=True)
     muted = models.BooleanField(default=False)
-    status = models.CharField(max_length=8, default="active")  # active | left | removed
+    status = models.CharField(max_length=8, default="active")  # invited | active | declined | left | removed
+    # Who asked them in, and when. Only an "invited" row is waiting for an answer.
+    invited_by = models.ForeignKey(Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    invited_at = models.DateTimeField(null=True, blank=True)
     joined_at = models.DateTimeField(auto_now_add=True)
     left_at = models.DateTimeField(null=True, blank=True)
 

@@ -67,7 +67,8 @@ class CircleRolesTest(TestCase):
     def test_readd_comes_back_as_member(self):
         CircleMembership.objects.filter(circle=self.circle, tenant=self.cedar).update(role="admin")
         circles.leave_circle(self.cedar, self.circle.id)
-        circles.add_circle_member(self.maple, self.maple.user, self.circle.id, "cedar")
+        circles.invite_to_circle(self.maple, self.maple.user, self.circle.id, ["cedar"])
+        circles.accept_circle_invite(self.cedar, self.cedar.user, self.circle.id)
         membership = self._membership(self.cedar)
         self.assertEqual(membership.status, "active")
         self.assertEqual(membership.role, "member")

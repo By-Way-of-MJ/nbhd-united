@@ -305,3 +305,33 @@ def notify_share_proposal(pending_share) -> None:
         extra_ids={"pending_share_id": str(pending_share.id)},
         collapse_id=f"share-{pending_share.id}",
     )
+
+
+def _deliver_circle_invites(circle_id, actor_id, tenant_ids) -> None:
+    """Synchronous core (tests call this directly): one alert per person whose invitation
+    is still open. It names who is asking, never the circle: a lock screen isn't private."""
+    from . import access
+
+    inviter = NeighborProfile.objects.filter(tenant_id=actor_id).first()
+    name = inviter.display_name if inviter and inviter.display_name else "A neighbor"
+    invites = (
+        access.open_circle_invites_qs()
+        .filter(circle_id=circle_id, invited_by_id=actor_id, tenant_id__in=tenant_ids)
+        .select_related("user")
+    )
+    for invite in invites:
+        _push_app_typed(
+            invite.user,
+            ptype="circle_invite",
+            extra_ids={"circle_id": str(circle_id)},
+            body=f"{name} invited you to a circle",
+            collapse_id=f"circle-invite-{circle_id}",
+        )
+
+
+def notify_circle_invites(circle, actor_tenant, tenant_ids) -> None:
+    """After commit and off the request thread. Best effort: the home lists the invitation."""
+    from .project_notifications import _dispatch
+
+    circle_id, actor_id, tenant_ids = circle.id, actor_tenant.id, list(tenant_ids)
+    _dispatch(lambda: _deliver_circle_invites(circle_id, actor_id, tenant_ids))

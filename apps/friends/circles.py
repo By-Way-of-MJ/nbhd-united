@@ -1,8 +1,9 @@
 """Circles (groups) service layer (design §2.11).
 
-A Circle is a named set of accepted neighbors, built ON edges: you join only via
-an invite code OR by being added by a member you're already neighbors with, or
+A Circle is a named set of people, built ON edges: you join by saying yes to an
+invitation from a member you're already neighbors with, with an invite code, or
 through the host's group link, which anyone holding it may use (no edge is made).
+Nobody is ever put in without their own yes.
 Membership IS the consent grant inside a Circle. Leaving/removal is honest —
 your circle-scoped shares are revoked and your circle-scoped absorbed items are
 purged (default) or kept (your explicit choice). None of Circle /
@@ -17,7 +18,7 @@ import secrets
 from datetime import timedelta
 
 from django.db import transaction
-from django.db.models import F
+from django.db.models import Count, F
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
@@ -136,7 +137,9 @@ def _ensure_circle_host(circle) -> None:
 
 
 @transaction.atomic
-def create_circle(tenant, user, *, name, description="", hue=210, agent_absorb_enabled=True) -> Circle:
+def create_circle(
+    tenant, user, *, name, description="", hue=210, agent_absorb_enabled=True, invite_handles=()
+) -> Circle:
     name = (name or "").strip()
     if not name:
         raise ValidationError("A circle name is required.")
@@ -156,6 +159,9 @@ def create_circle(tenant, user, *, name, description="", hue=210, agent_absorb_e
     FriendThreadMembership.objects.create(
         thread=thread, tenant=tenant, user=user, agent_absorb_enabled=agent_absorb_enabled
     )
+    if invite_handles:
+        # Same transaction: a friend who can't be invited leaves no half-made circle behind.
+        _invite(circle, tenant, user, invite_handles, is_host=True)
     return circle
 
 
@@ -206,7 +212,16 @@ def get_circle_detail(tenant, circle_id) -> dict:
         "invite_code": circle.invite_code if membership.role == "admin" else None,
         "group_link": group_link_result(live_group_link(circle)) if membership.role == "admin" else None,
         "spots_left": spots_left(circle),
+        # Only the host sees who hasn't answered yet.
+        "invited": _waiting_for_an_answer(circle) if membership.role == "admin" else [],
     }
+
+
+def _waiting_for_an_answer(circle) -> list[dict]:
+    from .services import _profile_public
+
+    waiting = access.open_circle_invites_qs().filter(circle=circle).values("tenant_id")
+    return [_profile_public(p) for p in NeighborProfile.objects.filter(tenant_id__in=waiting).order_by("display_name")]
 
 
 # ── Group link: one address that lets many people into one circle ────────────
@@ -334,26 +349,149 @@ def join_circle(tenant, user, invite_code, *, agent_absorb_enabled=None) -> dict
     return {"circle_id": str(circle.id), "status": "active"}
 
 
-@transaction.atomic
-def add_circle_member(tenant, user, circle_id, handle) -> dict:
-    """A member waves a neighbor into the circle — the target must be an accepted
-    neighbor of the adder (built on edges)."""
-    circle, _membership = _assert_circle_member(tenant, circle_id)
-    circle, _membership = _lock_and_recheck(circle, tenant, admin=False)
-    profile = (
-        NeighborProfile.objects.select_related("tenant", "tenant__user")
+# ── Invitations: a member asks neighbors in, and each one answers ────────────
+
+
+def _clean_handles(handles) -> list[str]:
+    if not isinstance(handles, list | tuple) or not all(isinstance(handle, str) for handle in handles):
+        raise ValidationError("Handles must be a list of names.")
+    cleaned = list(dict.fromkeys(handle.strip().lower() for handle in handles if handle.strip()))
+    if not cleaned:
+        raise ValidationError("Choose someone to invite.")
+    if len(cleaned) > MAX_CIRCLE_MEMBERS:
+        raise ValidationError(f"You can invite up to {MAX_CIRCLE_MEMBERS} people.")
+    return cleaned
+
+
+def _invite(circle, tenant, user, handles, *, is_host) -> list[str]:
+    """Ask each neighbor in; all of them or none. Someone who is already in, or already
+    has an open invitation, is left as they are and not told twice. Returns the handles
+    now waiting for an answer. The caller holds the circle row lock."""
+    from . import notifications
+    from .services import ensure_neighbor_profile
+
+    handles = _clean_handles(handles)
+    profiles = {
+        profile.handle: profile
+        for profile in NeighborProfile.objects.select_related("tenant", "tenant__user")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")
-        .filter(handle=(handle or "").strip().lower())
-        .first()
-    )
-    if profile is None:
+        .filter(handle__in=handles)
+    }
+    if len(profiles) != len(handles):
         raise NotFound("No neighbor with that handle.")
-    if not access.are_neighbors(tenant, profile.tenant_id):
-        raise PermissionDenied("You can only add a neighbor you're connected with.")
-    _assert_circle_has_room(circle, profile.tenant)
-    _add_active_member(circle, profile.tenant, profile.tenant.user, role="member")
+    ensure_neighbor_profile(tenant, user)  # so they can see who is asking
+    existing = {
+        m.tenant_id: m
+        for m in CircleMembership.objects.filter(circle=circle, tenant_id__in=[p.tenant_id for p in profiles.values()])
+    }
+    still_open = set(access.open_circle_invites_qs().filter(circle=circle).values_list("tenant_id", flat=True))
+    waiting, asked = [], []
+    for handle in handles:
+        profile = profiles[handle]
+        if not access.are_neighbors(tenant, profile.tenant_id):
+            raise PermissionDenied("You can only invite a neighbor you're connected with.")
+        membership = existing.get(profile.tenant_id)
+        status = membership.status if membership else None
+        if status == "active":
+            continue
+        waiting.append(handle)
+        if status == "invited" and profile.tenant_id in still_open:
+            continue
+        if status == "removed" and not is_host:
+            raise PermissionDenied("Only the host can invite someone back after removing them.")
+        asked.append((profile, membership))
+    taken = CircleMembership.objects.filter(circle=circle, status="active").count() + len(still_open)
+    if asked and taken + len(asked) > MAX_CIRCLE_MEMBERS:
+        raise ValidationError(f"A circle can have up to {MAX_CIRCLE_MEMBERS} people, counting open invitations.")
+    now = timezone.now()
+    for profile, membership in asked:
+        membership = membership or CircleMembership(circle=circle, tenant=profile.tenant, user=profile.tenant.user)
+        membership.status, membership.role = "invited", "member"
+        membership.invited_by, membership.invited_at = tenant, now
+        membership.save()
+    if asked:
+        notifications.notify_circle_invites(circle, tenant, [profile.tenant_id for profile, _membership in asked])
+    return waiting
+
+
+@transaction.atomic
+def invite_to_circle(tenant, user, circle_id, handles) -> dict:
+    """A member asks their own neighbors in. Nobody is in until they say yes."""
+    circle, _membership = _assert_circle_member(tenant, circle_id)
+    circle, membership = _lock_and_recheck(circle, tenant, admin=False)
+    invited = _invite(circle, tenant, user, handles, is_host=membership.role == "admin")
+    return {"circle_id": str(circle.id), "invited": invited}
+
+
+def _locked_invite(tenant, circle_id):
+    """(circle, my open invitation or None), read under the circle lock."""
+    circle = Circle.objects.select_for_update().filter(id=circle_id).first()
+    if circle is None:
+        raise NotFound("This invitation isn't open anymore.")
+    return circle, access.open_circle_invites_qs().filter(circle=circle, tenant=tenant).first()
+
+
+@transaction.atomic
+def accept_circle_invite(tenant, user, circle_id, *, agent_absorb_enabled=False) -> dict:
+    from .services import ensure_neighbor_profile
+
+    circle, invite = _locked_invite(tenant, circle_id)
+    result = {"circle_id": str(circle.id), "circle_name": circle.name, "status": "active"}
+    if invite is None:
+        if CircleMembership.objects.filter(circle=circle, tenant=tenant, status="active").exists():
+            return result  # a repeated yes
+        raise NotFound("This invitation isn't open anymore.")
+    _assert_circle_has_room(circle, tenant)
+    ensure_neighbor_profile(tenant, user)
+    _add_active_member(circle, tenant, user, role="member")
     _ensure_circle_host(circle)
-    return {"circle_id": str(circle.id), "added": profile.handle}
+    # Learning from other people's words starts off, also for someone coming back.
+    FriendThreadMembership.objects.filter(thread=_circle_thread(circle), tenant=tenant).update(
+        agent_absorb_enabled=bool(agent_absorb_enabled)
+    )
+    return result
+
+
+@transaction.atomic
+def decline_circle_invite(tenant, circle_id) -> dict:
+    """A quiet no. The host's list stops showing them; nobody is told."""
+    circle, invite = _locked_invite(tenant, circle_id)
+    if invite is not None:
+        invite.status = "declined"
+        invite.save(update_fields=["status"])
+    elif not CircleMembership.objects.filter(circle=circle, tenant=tenant, status="declined").exists():
+        raise NotFound("This invitation isn't open anymore.")
+    return {"circle_id": str(circle.id), "status": "declined"}
+
+
+def circle_invites_plan(tenant):
+    """My open circle invitations, as the home sends them: the circle's name and size and
+    who is asking. Who else is in it stays private until I join."""
+    from .services import _iso_z, _profile_public
+
+    invites = access.open_circle_invites_qs().filter(tenant=tenant).select_related("circle").order_by("-invited_at")
+    yield [invites]
+    profiles = NeighborProfile.objects.filter(tenant_id__in={invite.invited_by_id for invite in invites})
+    sizes = (
+        CircleMembership.objects.filter(circle_id__in={invite.circle_id for invite in invites}, status="active")
+        .values("circle_id")
+        .annotate(n=Count("id"))
+    )
+    yield [profiles, sizes]
+    by_tenant = {profile.tenant_id: profile for profile in profiles}
+    size = {row["circle_id"]: row["n"] for row in sizes}
+    return [
+        {
+            "circle_id": str(invite.circle_id),
+            "name": invite.circle.name,
+            "description": invite.circle.description,
+            "hue": invite.circle.hue,
+            "member_count": size.get(invite.circle_id, 0),
+            "invited_by": _profile_public(by_tenant.get(invite.invited_by_id)),
+            "created_at": _iso_z(invite.invited_at),
+        }
+        for invite in invites
+    ]
 
 
 @transaction.atomic
@@ -388,7 +526,7 @@ def leave_circle(tenant, circle_id, *, purge=True) -> dict:
 
 @transaction.atomic
 def remove_circle_member(tenant, circle_id, handle) -> dict:
-    """Admin removes a member by @handle. Same as leave with a default purge of
+    """Admin removes a member by @handle, or takes back an open invitation. Same as leave with a default purge of
     the removed member's circle-scoped absorbed items."""
     circle, _membership = _assert_circle_admin(tenant, circle_id)
     circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
@@ -397,6 +535,11 @@ def remove_circle_member(tenant, circle_id, handle) -> dict:
         raise NotFound("No such member.")
     if profile.tenant_id == tenant.id:
         raise ValidationError("Use leave to remove yourself.")
+    # Taking back an invitation nobody has answered: they were never in, so nothing to purge.
+    if CircleMembership.objects.filter(circle=circle, tenant_id=profile.tenant_id, status="invited").update(
+        status="left"
+    ):
+        return {"circle_id": str(circle.id), "removed": profile.handle}
     target = (
         CircleMembership.objects.select_related("tenant", "tenant__user")
         .defer("tenant__cron_jobs_snapshot", "tenant__openclaw_migration")

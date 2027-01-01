@@ -184,7 +184,7 @@ class CircleMemberCapTest(TestCase):
             circles.join_circle(joiner2, joiner2.user, circle.invite_code)
 
     @mock.patch("apps.friends.circles.MAX_CIRCLE_MEMBERS", 1)
-    def test_add_blocked_when_full(self):
+    def test_invite_blocked_when_full(self):
         creator = _tenant("cm_creator2")
         _profile(creator, "cmcreator2")
         neighbor = _tenant("cm_n")
@@ -192,7 +192,7 @@ class CircleMemberCapTest(TestCase):
         _accepted(creator, neighbor)
         circle = circles.create_circle(creator, creator.user, name="Solo")  # already at cap of 1
         with self.assertRaises(ValidationError):
-            circles.add_circle_member(creator, creator.user, circle.id, "cmn")
+            circles.invite_to_circle(creator, creator.user, circle.id, ["cmn"])
 
 
 # ── friends_agent_propose_enabled split ───────────────────────────────────────

@@ -630,6 +630,20 @@ def create_grant(shared_lesson, friendship=None, circle=None, granted_by=None) -
     return grant
 
 
+def open_circle_invites_qs() -> QuerySet[CircleMembership]:
+    """Circle invitations that can still be answered: whoever sent one is still in the
+    circle and still a neighbor. Ending the friendship or blocking takes it back."""
+    from_neighbor = Friendship.objects.filter(
+        Q(requester_id=OuterRef("invited_by_id"), addressee_id=OuterRef("tenant_id"))
+        | Q(addressee_id=OuterRef("invited_by_id"), requester_id=OuterRef("tenant_id")),
+        status=Friendship.Status.ACCEPTED,
+    )
+    from_member = CircleMembership.objects.filter(
+        circle_id=OuterRef("circle_id"), tenant_id=OuterRef("invited_by_id"), status="active"
+    )
+    return CircleMembership.objects.filter(Exists(from_neighbor), Exists(from_member), status="invited")
+
+
 def my_active_circle_ids(tenant) -> list:
     return list(_active_circle_ids_qs(tenant))
 

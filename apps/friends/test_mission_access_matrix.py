@@ -265,7 +265,8 @@ NON_MISSION = {
         waves/{friendship_id}/block/ shares/{pending_share_id}/approve/ shares/{pending_share_id}/reject/
         shares/{shared_lesson_id}/adopt/ absorbed/purge-group/ absorbed/{absorbed_item_id}/purge/
         threads/ threads/{thread_id}/messages/ threads/{thread_id}/read/ circles/ circles/join/
-        circles/{circle_id}/members/ circles/{circle_id}/leave/ circles/{circle_id}/remove/
+        circles/{circle_id}/members/ circles/{circle_id}/accept/ circles/{circle_id}/decline/
+        circles/{circle_id}/leave/ circles/{circle_id}/remove/
         circles/{circle_id}/invite-code/ circles/{circle_id}/group-link/ {friendship_id}/visited/ {friendship_id}/sky/
         {friendship_id}/unblock/ invites/ invites/{token}/claim/""",
     "PATCH": "profile/ threads/{thread_id}/membership/",

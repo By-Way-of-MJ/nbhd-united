@@ -18,6 +18,7 @@ import { getErrorMessage } from "@/lib/errors";
 import { buildNeeds, countsLine, groupKeeps, keepsSummary, messageRows, type MessageRow, type Need } from "@/lib/neighborhood";
 import { parsePlan, type ProjectPlan } from "@/lib/project-plan";
 import {
+  useAnswerCircleInviteMutation,
   useAbsorbedQuery,
   useAcceptWaveMutation,
   useApproveGoalActionMutation,
@@ -94,6 +95,7 @@ export function NeighborhoodPage() {
   const accept = useAcceptWaveMutation();
   const decline = useDeclineWaveMutation();
   const join = useJoinMissionMutation();
+  const answerCircle = useAnswerCircleInviteMutation();
   const declineAsk = useDeclineMissionMutation();
   const approveAction = useApproveGoalActionMutation();
   const rejectAction = useRejectGoalActionMutation();
@@ -136,8 +138,8 @@ export function NeighborhoodPage() {
   }, [projectIds, missionData, v2]);
 
   const needs = useMemo(
-    () => buildNeeds({ shares: sharesQ.data, waves: home.data?.pending_in, asks, actions: actionsQ.data }),
-    [sharesQ.data, home.data?.pending_in, asks, actionsQ.data],
+    () => buildNeeds({ shares: sharesQ.data, waves: home.data?.pending_in, circles: home.data?.circle_invites, asks, actions: actionsQ.data }),
+    [sharesQ.data, home.data?.pending_in, home.data?.circle_invites, asks, actionsQ.data],
   );
   const rows = useMemo(() => messageRows(threadsQ.data ?? [], neighbors), [threadsQ.data, neighbors]);
   const keeps = useMemo(() => keepsSummary(groupKeeps(absorbedQ.data ?? [], names, myHandle)), [absorbedQ.data, names, myHandle]);
@@ -145,6 +147,7 @@ export function NeighborhoodPage() {
   const busyKey =
     accept.isPending ? `wave:${accept.variables}` :
     decline.isPending ? `wave:${decline.variables}` :
+    answerCircle.isPending ? `circle:${answerCircle.variables?.id}` :
     join.isPending ? `ask:${join.variables?.id}` :
     declineAsk.isPending ? `ask:${declineAsk.variables}` :
     approveAction.isPending ? `action:${approveAction.variables}` :
@@ -155,11 +158,13 @@ export function NeighborhoodPage() {
       const share = sharesQ.data?.find((s) => s.id === n.id);
       if (share) setPanel({ kind: "review", share });
     } else if (n.kind === "wave") accept.mutate(n.id, { onSuccess: () => emitToast("You’re neighbors now.", "success") });
+    else if (n.kind === "circle") answerCircle.mutate({ id: n.id, yes: true }, { onSuccess: () => openCluster(n.id) });
     else if (n.kind === "ask") join.mutate({ id: n.id }, { onSuccess: () => emitToast("You’re in. It’s under Projects.", "success") });
     else if (n.kind === "action") approveAction.mutate(n.id, { onSuccess: () => emitToast("Added to your tasks.", "success") });
   };
   const dismiss = (n: Need) => {
     if (n.kind === "wave") decline.mutate(n.id);
+    else if (n.kind === "circle") answerCircle.mutate({ id: n.id, yes: false });
     else if (n.kind === "ask") declineAsk.mutate(n.id, { onSuccess: () => emitToast("No problem. Maybe next time.", "success") });
     else if (n.kind === "action") rejectAction.mutate(n.id);
   };

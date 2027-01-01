@@ -137,14 +137,14 @@ class CircleCreateJoinTest(TestCase):
         with self.assertRaises(NotFound):
             circles.join_circle(self.friend, self.friend.user, "not-a-real-code")
 
-    def test_add_member_requires_neighbor_of_adder(self):
+    def test_invite_requires_neighbor_of_inviter(self):
         circle = circles.create_circle(self.creator, self.creator.user, name="Nishi-ku")
         # creator is NOT a neighbor of stranger → can't wave them in.
         with self.assertRaises(PermissionDenied):
-            circles.add_circle_member(self.creator, self.creator.user, circle.id, "stranger")
+            circles.invite_to_circle(self.creator, self.creator.user, circle.id, ["stranger"])
         # creator IS a neighbor of friend → can.
-        circles.add_circle_member(self.creator, self.creator.user, circle.id, "friendly")
-        self.assertEqual(CircleMembership.objects.get(circle=circle, tenant=self.friend).status, "active")
+        circles.invite_to_circle(self.creator, self.creator.user, circle.id, ["friendly"])
+        self.assertEqual(CircleMembership.objects.get(circle=circle, tenant=self.friend).status, "invited")
 
     def test_cap_enforced_at_max(self):
         for i in range(circles.MAX_CIRCLES_PER_TENANT):

@@ -2624,14 +2624,18 @@ export function fetchCircleDetail(circleId: string): Promise<import("@/lib/types
   return apiFetch<import("@/lib/types").CircleDetail>(`/api/v1/friends/circles/${circleId}/`);
 }
 
-/** POST /api/v1/friends/circles/<id>/members/ {handle} — wave a neighbor into the circle. */
-export function addCircleMember(
-  circleId: string,
-  handle: string,
-): Promise<{ circle_id: string; added: string }> {
-  return apiFetch<{ circle_id: string; added: string }>(`/api/v1/friends/circles/${circleId}/members/`, {
+/** POST /api/v1/friends/circles/<id>/members/ {handles} — ask neighbors into the circle. They answer yes or no. */
+export function inviteToCircle(circleId: string, handles: string[]): Promise<{ circle_id: string; invited: string[] }> {
+  return apiFetch<{ circle_id: string; invited: string[] }>(`/api/v1/friends/circles/${circleId}/members/`, {
     method: "POST",
-    body: JSON.stringify({ handle }),
+    body: JSON.stringify({ handles }),
+  });
+}
+
+/** POST /api/v1/friends/circles/<id>/accept/ or /decline/ — my answer to an invitation. */
+export function answerCircleInvite(circleId: string, yes: boolean): Promise<{ circle_id: string; status: string }> {
+  return apiFetch<{ circle_id: string; status: string }>(`/api/v1/friends/circles/${circleId}/${yes ? "accept" : "decline"}/`, {
+    method: "POST",
   });
 }
 

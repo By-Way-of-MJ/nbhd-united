@@ -634,7 +634,8 @@ def _assistant_choice(request, default=None):
 
 
 class CirclesView(FriendsView):
-    """GET /api/v1/friends/circles/ — my circles. POST — create one (I'm admin)."""
+    """GET /api/v1/friends/circles/ — my circles. POST — create one (I'm admin) and
+    invite neighbors into it ({name, description?, hue?, invite_handles?})."""
 
     def get(self, request):
         tenant = self.get_tenant(request)
@@ -649,6 +650,7 @@ class CirclesView(FriendsView):
             description=request.data.get("description", ""),
             hue=request.data.get("hue", 210),
             agent_absorb_enabled=_assistant_choice(request, True),
+            invite_handles=request.data.get("invite_handles") or (),
         )
         return Response({"circle_id": str(circle.id)}, status=status.HTTP_201_CREATED)
 
@@ -676,11 +678,29 @@ class CircleDetailView(FriendsView):
 
 
 class CircleMembersView(FriendsView):
-    """POST /api/v1/friends/circles/<id>/members/ {handle} — wave a neighbor in."""
+    """POST /api/v1/friends/circles/<id>/members/ {handles: [...]} or {handle} —
+    invite neighbors. Each of them answers yes or no; nobody is added at once."""
 
     def post(self, request, circle_id):
         tenant = self.get_tenant(request)
-        return Response(circles.add_circle_member(tenant, request.user, circle_id, request.data.get("handle", "")))
+        handles = request.data.get("handles")
+        if handles is None:
+            handles = [request.data.get("handle", "")]
+        return Response(circles.invite_to_circle(tenant, request.user, circle_id, handles))
+
+
+class CircleInviteAnswerView(FriendsView):
+    """POST /api/v1/friends/circles/<id>/accept/ {agent_absorb_enabled?} and
+    /decline/ — my answer to a neighbor's invitation."""
+
+    accept = True
+
+    def post(self, request, circle_id):
+        tenant = self.get_tenant(request)
+        if not self.accept:
+            return Response(circles.decline_circle_invite(tenant, circle_id))
+        learn = _assistant_choice(request, False)
+        return Response(circles.accept_circle_invite(tenant, request.user, circle_id, agent_absorb_enabled=learn))
 
 
 class CircleLeaveView(FriendsView):

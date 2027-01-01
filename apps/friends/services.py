@@ -630,6 +630,8 @@ def neighborhood_home(tenant, since=None) -> dict:
     call for the iOS home + moments dock. Bounded queries (no per-neighbor N+1),
     sent in two round trips: what the tenant has, then the details of those rows.
     All cross-tenant reads route through :mod:`apps.friends.access`."""
+    from .circles import circle_invites_plan
+
     memberships = access.authorize_mission(tenant, A.HOME, {})
     edges = access.accepted_edges_qs(tenant)
     pending = Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.PENDING)
@@ -641,6 +643,7 @@ def neighborhood_home(tenant, since=None) -> dict:
         bonds,  # Web Neighborhood line thickness: a qualitative bucket, never a count.
         (reach, reach_total),  # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
         (crew, crew_invited),  # The people in my unfinished projects, neighbors or not.
+        circle_invites,  # Circles a neighbor asked me into; mine to answer.
     ) = run_together(
         _home_people_plan(tenant, edges, pending, since=since),
         access.neighbor_sparks_plan(tenant, edges),
@@ -649,6 +652,7 @@ def neighborhood_home(tenant, since=None) -> dict:
         access.bond_plan(tenant, edges, memberships=memberships),
         access.reach_plan(tenant, edges),
         _crew_plan(tenant, edges, memberships),
+        circle_invites_plan(tenant),
         as_tenant=tenant,
     )
     if me is None:
@@ -700,6 +704,7 @@ def neighborhood_home(tenant, since=None) -> dict:
         "reach_total": reach_total,
         "pending_in": pending_in,
         "pending_out": pending_out,
+        "circle_invites": circle_invites,
         "moments": moments,
         "cursor": cursor,
     }

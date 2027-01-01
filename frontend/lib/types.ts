@@ -1139,11 +1139,23 @@ export interface HomeWave {
   created_at: string;
 }
 
+export interface CircleInvite {
+  circle_id: string;
+  name: string;
+  description: string;
+  hue: number;
+  member_count: number;
+  invited_by: { handle: string | null; display_name: string; avatar_hue: number };
+  created_at: string | null;
+}
+
 export interface NeighborhoodHome {
   profile: { handle: string; display_name: string; avatar_hue: number } | null;
   neighbors: HomeNeighbor[];
   pending_in: HomeWave[];
   pending_out: HomeWave[];
+  /** Circles a neighbor asked me into. I'm not in one until I say yes. */
+  circle_invites?: CircleInvite[];
   // Same buckets as HomeNeighbor.reach, across everyone. Optional.
   reach_total?: null | "3+" | "5+" | "10+" | "25+" | "50+" | "100+";
 }
@@ -1408,8 +1420,8 @@ export interface PendingGoalAction {
 
 // ── Circles (PR7) ────────────────────────────────────────────────────────
 // A named group of accepted neighbors, built ON edges (design §2.11): you
-// join only via invite code or by being waved in by a member you're already
-// neighbors with. See apps/friends/circles.py.
+// join by saying yes to a neighbor's invitation, with an invite code, or with
+// the host's group link. See apps/friends/circles.py.
 export type CircleRole = "admin" | "member";
 
 export interface CircleSummary {
@@ -1447,6 +1459,8 @@ export interface CircleDetail {
   // Host only; null when there is no live link.
   group_link?: GroupLink | null;
   spots_left?: number;
+  // Host only: people who were asked in and haven't answered.
+  invited?: { handle: string | null; display_name: string; avatar_hue: number }[];
 }
 
 export interface CircleJoinResult {

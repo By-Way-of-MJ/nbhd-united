@@ -26,7 +26,7 @@
 
 import qrcode from "qrcode-generator";
 
-import { clusterFixture, clusterGroupLink, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
+import { clusterAsked, clusterFixture, clusterGroupLink, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
 import { hasProjectFixture, projectFixture, projectFixtureTitle } from "./dev-fixtures-projects";
 import { splitJournalBlocks } from "./journal-blocks";
 import { localMonday } from "./horizons-tasks";
@@ -317,7 +317,7 @@ function clusterDetail(id: string) {
     ...c.friends.map((h) => ({ handle: h, display_name: byHandle.get(h)?.display_name ?? h, avatar_hue: byHandle.get(h)?.avatar_hue ?? 200, role: h === c.admin ? "admin" : "member", is_me: false })),
     ...STRANGERS.slice(0, c.strangers).map((n, i) => ({ handle: `${n.toLowerCase()}${i}`, display_name: n, avatar_hue: (i * 53) % 360, role: "member", is_me: false })),
   ].filter((m) => !clusterRemoved(c.circle_id).has(m.handle));
-  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code), group_link: c.my_role === "admin" ? clusterGroupLink(c.circle_id) : null, spots_left: 50 - members.length };
+  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code), group_link: c.my_role === "admin" ? clusterGroupLink(c.circle_id) : null, spots_left: 50 - members.length, invited: neighborsNow().filter((n) => clusterAsked(c.circle_id).includes(n.handle)) };
 }
 
 const postedUpdates = new Map<string, { id: string; kind: string; text: string; created_at: string; author_name: string }[]>();
@@ -406,6 +406,7 @@ function fixtureMode(): string | null {
   return typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("fixture");
 }
 
+let circleAnswered = false;
 let wavesIn = [
   { friendship_id: "w-1", direction: "incoming", display_name: "Tomo", handle: "tomo", avatar_hue: 170, note: "We met at the running club!", created_at: "" },
 ];
@@ -907,6 +908,7 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
       reach_total: isEmpty ? null : fixtureMode() === "two" ? "10+" : fixtureMode() === "many" ? "100+" : "25+",
       pending_in: isEmpty ? [] : wavesIn,
       pending_out: isEmpty ? [] : [{ friendship_id: "w-2", direction: "outgoing", display_name: "Mei", handle: "mei", avatar_hue: 330, note: "", created_at: isoAt(-3, 9) }],
+      circle_invites: isEmpty || circleAnswered ? [] : [{ circle_id: "c-b3", name: "Building 3", description: "Borrowing tools, parcels and the bike room.", hue: 212, member_count: 3, invited_by: { handle: "mei", display_name: "Mei", avatar_hue: 330 }, created_at: isoAt(-1, 12) }],
       moments: [],
       cursor: null,
     });
@@ -982,6 +984,11 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
     return json({ circle_id: "c-b3", status: "active" });
   }
   if (p === "/api/v1/friends/circles/" && method === "POST") return json({ circle_id: "c-b3" });
+  const circleAnswer = p.match(/^\/api\/v1\/friends\/circles\/([^/]+)\/(accept|decline)\/$/);
+  if (circleAnswer && method === "POST") {
+    circleAnswered = true;
+    return json({ circle_id: circleAnswer[1], status: circleAnswer[2] === "accept" ? "active" : "declined" });
+  }
   const circleM = p.match(/^\/api\/v1\/friends\/circles\/([^/]+)\/$/);
   if (circleM && method === "GET") {
     const d = clusterDetail(circleM[1]);
