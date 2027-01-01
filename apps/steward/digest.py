@@ -62,9 +62,12 @@ def _report_lines(facts: dict[str, Any]) -> list[str]:
     lines = []
     for item in facts.get("content_reports", []):
         age = _age_label(item["age_seconds"]).removesuffix(" ago")
+        if item["target_kind"].startswith("assistant_"):
+            ending = "read the report, then mark reviewed or dismiss"
+        else:
+            ending = "read the report, then hide, block/warn, or dismiss"
         lines.append(
-            f"- {item['id']} — {item.get('category') or 'report'} on {item['target_kind']} — {age} old "
-            "— read the report, then hide, block/warn, or dismiss"
+            f"- {item['id']} — {item.get('category') or 'report'} on {item['target_kind']} — {age} old — {ending}"
         )
     return lines
 
