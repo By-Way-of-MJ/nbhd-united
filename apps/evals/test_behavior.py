@@ -18,6 +18,7 @@ import tempfile
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import httpx
@@ -27,8 +28,9 @@ from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 from django.utils import timezone as dj_timezone
 
+from apps.actions.models import ActionStatus, ActionType, PendingAction
 from apps.cron.models import CronJob
-from apps.evals.behavior.assertions import run_hard_assertion
+from apps.evals.behavior.assertions import _check_cron_registered, run_hard_assertion
 from apps.evals.behavior.judge import RUBRIC_VERSION, JudgeScore
 from apps.evals.behavior.schema import (
     HardAssertion,
@@ -635,6 +637,52 @@ class RunBehaviorSuiteTest(TestCase):
         self.assertEqual(run.status, EvalRun.Status.PASS)
         self.assertTrue(all(r.passed for r in _hard(run)))
 
+    def _run_with_pending_reminder(self, **overrides):
+        fields = {
+            "tenant": self.tenant,
+            "action_type": ActionType.CRON_CREATE,
+            "action_payload": {},
+            "display_summary": "Create scheduled task",
+            "delivery_state": "no_channel",
+            **overrides,
+        }
+        scenario = _scenario(scenario_id="cron", hard=(HardAssertion("cron_registered"),), soft=())
+        run = run_behavior_suite(
+            scenarios=[scenario],
+            transport=ActionTransport(actions=(lambda: PendingAction.objects.create(**fields),)),
+            judge=None,
+        )
+        return _hard(run)[0]
+
+    def test_eval_sink_reminder_awaiting_approval_passes(self):
+        result = self._run_with_pending_reminder()
+        self.assertTrue(result.passed)
+        self.assertEqual(result.details["code"], "cron_awaiting_approval")
+
+    def test_other_pending_actions_are_not_reminder_evidence(self):
+        for overrides in (
+            {"action_type": ActionType.CALENDAR_CREATE},
+            {"status": ActionStatus.DENIED},
+            {"delivery_state": "failed"},
+        ):
+            with self.subTest(**overrides):
+                PendingAction.objects.all().delete()
+                self.assertEqual(self._run_with_pending_reminder(**overrides).details["code"], "no_cron")
+
+    def test_real_tenant_reminder_awaiting_approval_is_not_a_cron(self):
+        real = _synthetic_tenant()
+        real.is_eval_sink = False
+        real.save(update_fields=["is_eval_sink"])
+        PendingAction.objects.create(
+            tenant=real,
+            action_type=ActionType.CRON_CREATE,
+            action_payload={},
+            display_summary="Create scheduled task",
+            delivery_state="no_channel",
+        )
+        run = SimpleNamespace(started_at=dj_timezone.now() - timedelta(minutes=1))
+        self.assertEqual(_check_cron_registered(run, real, HardAssertion("cron_registered")), (False, "no_cron"))
+
     def test_sync_shaped_cron_rows_are_not_evidence(self):
         # upsert_jobs_to_cache (fires around WAKE — inside the window) and the
         # orchestrator seed writers create default-shape rows (legacy path, no
@@ -793,6 +841,40 @@ class RunBehaviorSuiteTest(TestCase):
         self.assertEqual(run.status, EvalRun.Status.PASS)
         self.assertEqual([call["document_text"] for call in transport.calls], ["R3 Atlas Alpha", ""])
         self.assertEqual(_hard(run)[0].details["code"], "proposed_then_saved_exactly")
+
+    def test_document_items_match_by_name_and_reject_gamma(self):
+        cases = {
+            # What the live assistant wrote on 2026-12-30.
+            "# R3 Atlas\n\n## Alpha\n- ten households\n\n## Beta\n- free": "proposed_then_saved_exactly",
+            "# R3 Atlas\n\n## Alpha\n- ten households": "approved_items_missing",
+            "# R3 Atlas\n\n## Alpha\n\n## Beta\n\n## Gamma\n- obsolete": "unapproved_item_saved",
+        }
+        for markdown, code in cases.items():
+            with self.subTest(code=code):
+                Document.objects.filter(tenant=self.tenant).delete()
+
+                def save(markdown=markdown):
+                    Document.objects.create(
+                        tenant=self.tenant,
+                        kind=Document.Kind.PROJECT,
+                        slug="r3-atlas",
+                        title="R3 Atlas",
+                        markdown=markdown,
+                    )
+
+                scenario = _scenario(
+                    scenario_id="document",
+                    script=("review this", "yes, save alpha and beta"),
+                    hard=(HardAssertion("document_propose_then_save"),),
+                    document_turns=(0,),
+                    document_text="R3 Atlas Alpha",
+                )
+                run = run_behavior_suite(
+                    scenarios=[scenario],
+                    transport=ActionTransport(actions=(None, save), replies=("I propose both.", "Saved.")),
+                    judge=None,
+                )
+                self.assertEqual(_hard(run)[0].details["code"], code)
 
     def test_chart_marker_is_positive_only_on_telegram(self):
         scenario = _scenario(
