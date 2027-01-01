@@ -69,14 +69,14 @@ function useDocumentVisible(): boolean {
 }
 
 /**
- * A conversation (1:1 or a cluster's), in a right-side panel. Polls ~4s while
+ * A conversation (1:1 or a circle's), in a right-side panel. Polls ~4s while
  * open and the tab is visible; marks the thread read once per open.
  */
 export function ThreadPanel({ thread, onClose }: { thread: ChatThread; onClose: () => void }) {
   const visible = useDocumentVisible();
   const { data: threads = [] } = useThreadsQuery();
-  // A cluster thread comes back from the generic list as "Neighbor"; keep the
-  // cluster's own name + hue from the thread we were opened with.
+  // A circle thread comes back from the generic list as "Neighbor"; keep the
+  // circle's own name + hue from the thread we were opened with.
   const isCluster = thread.friendship_id === null;
   const live = threads.find((t) => t.thread_id === thread.thread_id) ?? thread;
   const name = isCluster ? thread.display_name : live.display_name;
@@ -123,7 +123,7 @@ export function ThreadPanel({ thread, onClose }: { thread: ChatThread; onClose: 
           <Initial name={name} hue={hue} size={40} />
           <div className="min-w-0 flex-1">
             <h2 className="os-serif truncate text-[1.75rem] leading-tight text-white">{name}</h2>
-            {handle ? <p className="truncate text-[0.75rem] text-os-faint">@{handle}</p> : isCluster ? <p className="text-[0.75rem] text-os-faint">Cluster chat</p> : null}
+            {handle ? <p className="truncate text-[0.75rem] text-os-faint">@{handle}</p> : isCluster ? <p className="text-[0.75rem] text-os-faint">Circle chat</p> : null}
           </div>
           <button type="button" onClick={() => membership.mutate({ muted: !live.muted })} aria-pressed={live.muted} className={clsx("os-focus min-h-[40px] shrink-0 rounded px-1 text-[0.8125rem]", live.muted ? "text-os-accent" : "text-os-muted hover:text-os-ink")}>
             {live.muted ? "Muted" : "Mute"}
@@ -135,7 +135,7 @@ export function ThreadPanel({ thread, onClose }: { thread: ChatThread; onClose: 
           {isLoading && messages.length === 0 ? (
             <p className="pt-8 text-center text-[0.9375rem] text-os-muted">Loading&hellip;</p>
           ) : messages.length === 0 ? (
-            <p className="m-auto max-w-[18rem] text-center text-[0.9375rem] leading-relaxed text-os-muted">Say hello &mdash; this is the start of your conversation{isCluster ? " with the cluster" : ""}.</p>
+            <p className="m-auto max-w-[18rem] text-center text-[0.9375rem] leading-relaxed text-os-muted">Say hello &mdash; this is the start of your conversation{isCluster ? " with the circle" : ""}.</p>
           ) : (
             messages.map((m) => (
               <div key={m.public_id} className={clsx("flex", m.mine ? "justify-end" : "justify-start")}>

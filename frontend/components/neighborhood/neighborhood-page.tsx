@@ -75,7 +75,7 @@ function skyErrorMessage(err: unknown): string {
 
 /**
  * Neighborhood (Open Sky): your people as a star cluster, one list of what's
- * waiting on you, Clusters and Projects side by side, Messages, and a few quiet
+ * waiting on you, Circles and Projects side by side, Messages, and a few quiet
  * links. Everything else lives one step away, in its own panel or page.
  */
 export function NeighborhoodPage() {
@@ -164,8 +164,8 @@ export function NeighborhoodPage() {
     else if (n.kind === "action") rejectAction.mutate(n.id);
   };
   const openProject = (id: string) => (v2 ? router.push(`/friends/project?id=${encodeURIComponent(id)}`) : setPanel({ kind: "project", id }));
-  // A cluster opens on its own page: its conversation, its people, its invitation.
-  const openCluster = (id: string, invite = false) => router.push(`/friends/cluster?id=${encodeURIComponent(id)}${invite ? "&invite=1" : ""}`);
+  // A circle opens on its own page: its conversation, its people, its invitation.
+  const openCluster = (id: string, invite = false) => router.push(`/friends/circle?id=${encodeURIComponent(id)}${invite ? "&invite=1" : ""}`);
 
   const messageNeighbor = async (n: HomeNeighbor) => {
     const existing = (threadsQ.data ?? []).find((t) => t.friendship_id === n.friendship_id);
