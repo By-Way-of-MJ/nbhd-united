@@ -29,8 +29,8 @@ from apps.orchestrator.config_generator import (
 from apps.tenants.services import create_tenant
 
 _PINNED_CONTEXTUAL_LOCATION_CONFIRM_ASK_BLOCK = (
-    "**Location:** USER.md: compare the user's own `Conversation so far` + recent journal "
-    "with `## Right now`. Named away city with no fresh match or ask in today's note → "
+    "**Location:** USER.md: compare the user's own `Conversation so far` with `## Right now`. "
+    "Named away city with no fresh match or ask in today's note → "
     "weave in once: “Sounds like you're in <X>—want me to use it for weather and suggestions "
     "here? Want things to do nearby?” Log with this check-in's content. Reply confirms → "
     "`nbhd_update_situation`(X); decline/no reply → no re-ask this trip. Silent: vague/no "
@@ -189,7 +189,6 @@ class ContextualLocationPromptEmissionTest(TestCase):
         self.assertLessEqual(len(block), 500)
         for required in (
             "Conversation so far",
-            "recent journal",
             "## Right now",
             "away city with no fresh match or ask in today's note",
             "Sounds like you're in <X>",

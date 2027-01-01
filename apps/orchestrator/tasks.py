@@ -1370,6 +1370,7 @@ def nightly_extraction_task() -> dict:
 
     from apps.journal.extraction import run_extraction_for_tenant
     from apps.tenants.models import Tenant
+    from apps.tenants.trip_check import run_trip_check
 
     logger = logging.getLogger(__name__)
     now = datetime.now(UTC)
@@ -1398,6 +1399,12 @@ def nightly_extraction_task() -> dict:
         except Exception:
             counts["errored"] += 1
             logger.exception("nightly_extraction: failed for tenant %s", str(tenant.id)[:8])
+        # On its own: a night with nothing to extract can still name a city.
+        try:
+            outcome = run_trip_check(tenant)
+            logger.info("trip_check tenant=%s outcome=%s", str(tenant.id)[:8], outcome)
+        except Exception:
+            logger.exception("trip_check: failed for tenant %s", str(tenant.id)[:8])
 
     logger.info(
         "nightly_extraction: considered=%d fired=%d skipped_window=%d skipped_already_ran=%d errored=%d",

@@ -1345,6 +1345,11 @@ class UserSituation(models.Model):
     current_place_since = models.DateTimeField(null=True)
     current_place_last_observed_at = models.DateTimeField(null=True)
     current_place_source = models.CharField(max_length=16, blank=True, default="")
+    # End of the user's last day there, as they told us. Null = no end date given.
+    current_place_until = models.DateTimeField(null=True)
+    # The last location question sent (apps.tenants.trip_check), so it is asked once.
+    place_asked_label = models.CharField(max_length=64, blank=True, default="")
+    place_asked_at = models.DateTimeField(null=True)
     device_tz = models.CharField(max_length=64, blank=True, default="")
     device_tz_since = models.DateTimeField(null=True)
     device_tz_last_observed_at = models.DateTimeField(null=True)

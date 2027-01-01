@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import httpx
 from django.core.cache import cache
 from django.test import TestCase
 from django.test.utils import override_settings
+from django.utils import timezone
 
 from apps.journal.models import JournalEntry, WeeklyReview
 from apps.lessons.models import Lesson, StarJournalEntry, TutoringSession
@@ -471,6 +473,46 @@ class RuntimeSituationPlaceTimezoneTest(TestCase):
         response.json.return_value = {"results": results}
         client.get.return_value = response
         return client
+
+    def _post_body(self, **body):
+        return self.client.post(self._url(), body, content_type="application/json", **self._headers()).json()
+
+    @patch("apps.tenants.situation.resolve_place_timezone", return_value=PlaceTz(kind="zone", tz="UTC"))
+    def test_trip_length_is_asked_once_and_saved(self, _mock_tz):
+        first = self._post_body(place_label="Gifu", takes_away_until=True)
+        self.assertIn("How long will you be there?", first["guidance"])
+
+        last_day = (timezone.now() + timedelta(days=4)).date().isoformat()
+        second = self._post_body(place_label="Gifu", takes_away_until=True, away_until=last_day)
+        self.assertTrue(second["ok"])
+        self.assertNotIn("How long", second["guidance"])
+        situation = UserSituation.objects.get(tenant=self.tenant)
+        self.assertEqual(situation.current_place_until.date().isoformat(), last_day)
+
+    @patch("apps.tenants.situation.resolve_place_timezone", return_value=PlaceTz(kind="zone", tz="UTC"))
+    def test_trip_length_is_not_asked_at_home_or_of_older_images(self, _mock_tz):
+        self.assertNotIn("How long", self._post_body(place_label="Gifu")["guidance"])
+        self.assertNotIn("How long", self._post_body(place_label="Tokyo", takes_away_until=True)["guidance"])
+
+    @patch("apps.tenants.situation.resolve_place_timezone", return_value=PlaceTz(kind="zone", tz="UTC"))
+    def test_a_second_trip_to_the_same_city_asks_again(self, _mock_tz):
+        self._post_body(place_label="Gifu", takes_away_until=True)
+        self.assertNotIn("How long", self._post_body(place_label="Gifu", takes_away_until=True)["guidance"])
+        UserSituation.objects.filter(tenant=self.tenant).update(current_place_until=timezone.now() - timedelta(days=30))
+        self.assertIn("How long", self._post_body(place_label="Gifu", takes_away_until=True)["guidance"])
+
+    def test_unusable_end_date_changes_nothing(self):
+        result = self._post_body(place_label="Gifu", away_until="next Tuesday")
+        self.assertEqual((result["ok"], result["reason"]), (False, "invalid_away_until"))
+        self.assertFalse(UserSituation.objects.filter(tenant=self.tenant).exists())
+
+    @patch("apps.tenants.situation.resolve_place_timezone", return_value=PlaceTz(kind="zone", tz="UTC"))
+    def test_masked_city_is_saved_by_its_name(self, _mock_tz):
+        self.tenant.pii_entity_map = {"[LOCATION_2]": {"name": "Gifu"}}
+        self.tenant.save(update_fields=["pii_entity_map"])
+        self.assertTrue(self._post_body(place_label="[LOCATION_2]")["ok"])
+        self.assertEqual(UserSituation.objects.get(tenant=self.tenant).current_place_label, "Gifu")
+        self.assertEqual(self._post_body(place_label="[LOCATION_9]")["reason"], "invalid_label")
 
     def test_city_resolving_to_a_different_zone_appends_known_guidance(self):
         client = self._geocode_client(

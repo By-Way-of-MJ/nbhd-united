@@ -410,7 +410,11 @@ _ANSWER_BINDING_GUIDANCE = (
 
 
 def _asked_block(row: ProactiveOutbound) -> str:
-    """What a message's suggestions card asks, which its text doesn't repeat."""
+    """What a message asks beyond its text: how to act on a yes or a no."""
+    from apps.tenants.trip_check import ANSWER_GUIDANCE, JOB_NAME
+
+    if row.job_name == JOB_NAME:
+        return ANSWER_GUIDANCE
     from apps.router.panels import suggestions_day
 
     day = suggestions_day(row.panels)

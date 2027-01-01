@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import unicodedata
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Literal
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -15,6 +15,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 
+from apps.common.tenant_tz import tenant_tz
 from apps.tenants.models import Tenant, UserSituation
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,28 @@ class PlaceTz:
 
 def _capture_enabled(tenant: Tenant) -> bool:
     return bool(getattr(tenant, "situational_context_enabled", False)) and not getattr(tenant, "is_eval_sink", False)
+
+
+def same_place(a: str, b: str) -> bool:
+    """Whether two labels name the same city: "Osaka" and "Osaka, Japan" do."""
+    first, second = (_normalize_place_text(label).partition(",")[0].strip() for label in (a, b))
+    return bool(first) and first == second
+
+
+def end_of_trip(tenant: Tenant, last_day: object) -> datetime | None:
+    """End of ``last_day`` (YYYY-MM-DD) in the tenant's timezone.
+
+    None unless it is a real date from today up to a year ahead.
+    """
+    try:
+        day = date.fromisoformat(str(last_day).strip())
+    except ValueError:
+        return None
+    tz = tenant_tz(tenant)
+    today = timezone.now().astimezone(tz).date()
+    if not today <= day <= today + timedelta(days=366):
+        return None
+    return datetime.combine(day, time.max, tzinfo=tz)
 
 
 def clean_place_label(label: object) -> str:
@@ -229,8 +252,12 @@ def record_place_observation(
     label: object,
     source: str,
     observed_at=None,
+    until=None,
 ) -> bool:
-    """Record one labeled place observation; return whether the label changed."""
+    """Record one labeled place observation; return whether the label changed.
+
+    ``until`` is the end of the user's last day there, when they gave one.
+    """
     if not _capture_enabled(tenant):
         return False
 
@@ -244,11 +271,20 @@ def record_place_observation(
     with transaction.atomic():
         situation, _ = UserSituation.objects.select_for_update().get_or_create(tenant=tenant)
         changed = situation.current_place_label != clean_label
-        if not changed and _is_throttled(situation.current_place_last_observed_at, observed_at):
+        # Naming the same place again after its end date means the trip went on.
+        kept_until = situation.current_place_until
+        if changed or (kept_until is not None and kept_until < observed_at):
+            kept_until = None
+        new_until = until or kept_until
+        until_changed = new_until != situation.current_place_until
+        if not changed and not until_changed and _is_throttled(situation.current_place_last_observed_at, observed_at):
             return False
 
         update_fields = ["current_place_last_observed_at", "updated_at"]
         situation.current_place_last_observed_at = observed_at
+        if until_changed:
+            situation.current_place_until = new_until
+            update_fields.append("current_place_until")
         if changed:
             situation.current_place_label = clean_label
             situation.current_place_source = clean_source
