@@ -73,7 +73,7 @@ function MessageMenu({ author, onReply, onReport }: { author: string; onReply: (
 }
 
 /**
- * The cluster's shared conversation: ask clearly, offer freely, share what
+ * The circle's shared conversation: ask clearly, offer freely, share what
  * you've learned. Everyone's name is on what they wrote. Polls ~4s while the
  * tab is visible; marks the thread read once per open.
  */
@@ -181,7 +181,7 @@ export function ClusterConversation({ threadId, clusterName }: { threadId: strin
       ) : null}
       <form onSubmit={submit} className="flex items-end gap-3 pt-2">
         <label htmlFor="cluster-draft" className="sr-only">
-          Share with this cluster
+          Share with this circle
         </label>
         <textarea
           id="cluster-draft"
@@ -195,7 +195,7 @@ export function ClusterConversation({ threadId, clusterName }: { threadId: strin
             }
           }}
           rows={Math.min(6, Math.max(1, draft.split("\n").length))}
-          placeholder="Share with this cluster…"
+          placeholder="Share with this circle…"
           className="min-h-[44px] flex-1 resize-none border-0 border-b border-os-ring bg-transparent py-2.5 text-[0.9375rem] leading-relaxed text-os-ink outline-none placeholder:text-os-faint focus:border-os-accent focus-visible:shadow-none focus-visible:outline-none"
         />
         <button type="submit" disabled={!draft.trim() || send.isPending} className={clsx(ghostBtnCls, "min-h-[44px] px-5 text-[0.875rem]")}>

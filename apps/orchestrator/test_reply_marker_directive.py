@@ -14,8 +14,8 @@ _LOAD_BEARING_PHRASES = (
 )
 # Phones wrap character art into noise; the app was once exempt and drew ASCII timelines.
 _NO_CHARACTER_DRAWINGS = (
-    "**Never draw with characters, on any channel** — no ASCII / box-drawing charts, timelines or diagrams; "
-    "use a list (app: Markdown tables work too)."
+    "**Never draw with characters (█ ━ 🟦), even in a code block.** For a diagram, chart or timeline, "
+    "give a list (app: or a Markdown table of words)."
 )
 _CHANNEL_BEHAVIOR = (
     "Insight markers fire on the app, Telegram, and LINE; quick replies on the app only; charts only on Telegram/LINE."

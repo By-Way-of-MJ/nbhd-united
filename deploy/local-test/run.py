@@ -39,8 +39,6 @@ def environment():
         "OPENCLAW_CONFIG_PATH": str(TEST_HOME / "openclaw.json"),
         "NBHD_API_BASE_URL": "http://127.0.0.1:18080",
         "API_BASE_URL": "http://127.0.0.1:18080",
-        "ADMIN_OPENCLAW_GATEWAY_URL": "",
-        "ADMIN_OPENCLAW_GATEWAY_TOKEN": "",
     }.items():
         if values.get(key) != expected:
             raise RuntimeError("Refusing unexpected local integration configuration")

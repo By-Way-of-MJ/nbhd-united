@@ -978,7 +978,7 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
   }
   if (p === "/api/v1/friends/circles/join/" && method === "POST") {
     const code = String(bodyOf(init).invite_code ?? "");
-    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a cluster." });
+    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a circle." });
     return json({ circle_id: "c-b3", status: "active" });
   }
   if (p === "/api/v1/friends/circles/" && method === "POST") return json({ circle_id: "c-b3" });

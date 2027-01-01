@@ -20,7 +20,7 @@ test("starters: ask, offer, learn — the same three as the iPhone", () => {
 test("reply: names who you're answering and quotes them briefly", () => {
   assert.equal(withReply("", "Maya", "I could use  a hand\nwith meals."), "Replying to Maya: “I could use a hand with meals.”\n\n");
   assert.equal(withReply("Thanks!", "Maya", "ok"), "Thanks!\n\nReplying to Maya: “ok”\n\n");
-  assert.equal(withReply("", "", "x"), "Replying to a cluster member: “x”\n\n");
+  assert.equal(withReply("", "", "x"), "Replying to a circle member: “x”\n\n");
   const long = withReply("", "Jordan", "a".repeat(400));
   assert.equal(long.length, "Replying to Jordan: “”\n\n".length + 180, "long messages are cut at 180 characters");
 });
@@ -28,7 +28,7 @@ test("reply: names who you're answering and quotes them briefly", () => {
 test("conversation: who wrote it, and the day it was written", () => {
   assert.equal(messageAuthor({ mine: true, author: { handle: "y", display_name: "Yuki", avatar_hue: 1 } }), "You");
   assert.equal(messageAuthor({ mine: false, author: { handle: "m", display_name: "Maya", avatar_hue: 1 } }), "Maya");
-  assert.equal(messageAuthor({ mine: false }), "Cluster member", "older servers send no author");
+  assert.equal(messageAuthor({ mine: false }), "Circle member", "older servers send no author");
 
   const now = new Date(2026, 9, 1, 15, 0);
   assert.equal(messageDay(new Date(2026, 9, 1, 0, 5).toISOString(), now), "Today");
@@ -43,11 +43,11 @@ test("conversation: who wrote it, and the day it was written", () => {
   assert.deepEqual(messagesByDay([], now), []);
 });
 
-test("people: the heading, roles, order, and what sharing a cluster does not mean", () => {
-  assert.equal(clusterEyebrow(7, true), "Cluster · 7 people · you host");
-  assert.equal(clusterEyebrow(1, false), "Cluster · 1 person");
-  assert.equal(memberRole({ role: "admin" }), "Cluster host");
-  assert.equal(memberRole({ role: "member" }), "Cluster member");
+test("people: the heading, roles, order, and what sharing a circle does not mean", () => {
+  assert.equal(clusterEyebrow(7, true), "Circle · 7 people · you host");
+  assert.equal(clusterEyebrow(1, false), "Circle · 1 person");
+  assert.equal(memberRole({ role: "admin" }), "Circle host");
+  assert.equal(memberRole({ role: "member" }), "Circle member");
 
   const m = (display_name: string, role: "admin" | "member", is_me = false) => ({ display_name, role, is_me, handle: display_name.toLowerCase(), avatar_hue: 0 });
   assert.deepEqual(sortedMembers([m("Taro", "member"), m("Kiho", "admin"), m("Yuki", "member", true), m("Emi", "member")]).map((x) => x.display_name), ["Yuki", "Kiho", "Emi", "Taro"]);
@@ -55,7 +55,7 @@ test("people: the heading, roles, order, and what sharing a cluster does not mea
   const neighbors = [{ handle: "Kiho" }];
   assert.equal(memberRelation(m("Yuki", "member", true), neighbors), "me");
   assert.equal(memberRelation(m("Kiho", "admin"), neighbors), "neighbor", "handles compare without case");
-  assert.equal(memberRelation(m("Emi", "member"), neighbors), "member", "sharing a cluster isn't being neighbors");
+  assert.equal(memberRelation(m("Emi", "member"), neighbors), "member", "sharing a circle isn't being neighbors");
   assert.equal(memberRelation({ is_me: false, handle: null }, neighbors), "member");
 });
 
@@ -78,11 +78,11 @@ test("blocked: the tag and note use the approved words", () => {
   assert.equal(BLOCKED_TAG, "Blocked");
   assert.equal(
     blockedNote({ handle: "dogwood", display_name: "Dogwood" }),
-    "You blocked @dogwood. You won’t see each other’s messages here, but you’re both still in this group.",
+    "You blocked @dogwood. You won’t see each other’s messages here, but you’re both still in this circle.",
   );
   assert.equal(
     blockedNote({ handle: null, display_name: "Dogwood" }),
-    "You blocked Dogwood. You won’t see each other’s messages here, but you’re both still in this group.",
+    "You blocked Dogwood. You won’t see each other’s messages here, but you’re both still in this circle.",
     "no handle: the display name stands in with no @",
   );
 });
