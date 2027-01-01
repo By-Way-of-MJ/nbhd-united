@@ -2195,8 +2195,8 @@ def run_health_check(request):
     URL: /api/cron/run-health-check/
     Auth: QStash signature or X-Deploy-Secret header.
 
-    Sends alerts to MJ's personal OpenClaw agent (via Cloudflare tunnel)
-    when any tenant has a gateway failure. Config drift is informational
+    Sends an operator alert (Pushover, then email) when any tenant has a
+    gateway failure. Config drift is informational
     only. Alerts are rate-limited to one per 30 minutes.
     """
     if not verify_qstash_signature(request):
@@ -2267,7 +2267,7 @@ def run_health_check(request):
             status = send_operator_alert("\n".join(lines), subject=subject)
             # Cooldown policy:
             #   delivered / undeliverable -> full 30-min cooldown (it landed, or
-            #     retrying won't fix it: missing config / CF-Access 302 / 4xx).
+            #     retrying won't fix it: missing config / 4xx).
             #   timeout -> short 10-min backoff: the gateway was slow/cold (read
             #     timeout or 5xx). Don't hammer every 5-min tick, but retry soon so
             #     the alert lands once it warms. THIS is the storm fix.

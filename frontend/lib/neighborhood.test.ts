@@ -33,12 +33,12 @@ test("needs you: a wave note is quoted; a circle share without audience still re
   const [w] = buildNeeds({ waves: [{ friendship_id: "w", display_name: "Tomo", handle: "t", avatar_hue: 0, note: "We met at the running club!", created_at: "" }] });
   assert.equal(w.text, "Tomo waved at you: “We met at the running club!”");
   const [s] = buildNeeds({ shares: [{ id: "s", lesson_id: 1, lesson_preview: "x", proposed_by: "a", friendship_id: null, circle_id: "c", audience: null, created_at: "" }] });
-  assert.equal(s.tag, "Share to a cluster");
+  assert.equal(s.tag, "Share to a circle");
 });
 
 test("counts line", () => {
-  assert.equal(countsLine(2, 2, 1), "2 neighbors · 2 clusters · 1 project");
-  assert.equal(countsLine(1, 0, 0), "1 neighbor · 0 clusters · 0 projects");
+  assert.equal(countsLine(2, 2, 1), "2 neighbors · 2 circles · 1 project");
+  assert.equal(countsLine(1, 0, 0), "1 neighbor · 0 circles · 0 projects");
 });
 
 const neighbor = (id: string, name: string, sky = false): HomeNeighbor => ({ friendship_id: id, display_name: name, handle: name.toLowerCase(), avatar_hue: 10, spark_count: 0, in_my_sky: sky, bond: "light", friends_since: "2025-01-01", has_unread_thread: false, thread_id: null });

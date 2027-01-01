@@ -13,6 +13,7 @@ from apps.evals.models import EvalResult, EvalRun
 from apps.evals.suites.slo_snapshot import SUITE as SLO_SUITE
 from apps.evals.suites.slo_snapshot import _metric_series
 from apps.friends.models import ContentReport
+from apps.router.models import AssistantReplyReport
 from apps.steward.collectors.github import GITHUB_REPOS
 from apps.steward.collectors.openrouter import NULL_RATE_THRESHOLD_PCT
 from apps.steward.models import (
@@ -158,9 +159,9 @@ def _stalled(now: datetime) -> list[dict[str, Any]]:
     return facts
 
 
-def _content_report_link(report_id: UUID) -> str | None:
+def _report_link(view_name: str, report_id: UUID) -> str | None:
     try:
-        path = reverse("admin:friends_contentreport_change", args=[report_id])
+        path = reverse(view_name, args=[report_id])
     except NoReverseMatch:
         return None
     return f"{settings.API_BASE_URL.rstrip('/')}{path}"
@@ -174,21 +175,57 @@ def _content_reports(now: datetime) -> list[dict[str, Any]]:
         .values("id", "created_at", "target_kind", "status")
     )
     target_kinds = dict(ContentReport._meta.get_field("target_kind").choices)
-    return [
-        {
-            "id": f"content-report:{report['id']}",
-            "created_at": _iso(report["created_at"]),
-            "age_seconds": _age_seconds(now, report["created_at"]),
-            # The model's reason is user-authored text, not a category code.
-            "category": None,
-            "target_kind": report["target_kind"] if report["target_kind"] in target_kinds else "unknown",
-            "status": report["status"],
-            "hint": "read the report, then hide the content, block/warn the user, or dismiss (24h promise)",
-            "link": _content_report_link(report["id"]),
-            "already_alerted": False,
-        }
-        for report in reports
-    ]
+    items: list[tuple[datetime, UUID, dict[str, Any]]] = []
+    for report in reports:
+        items.append(
+            (
+                report["created_at"],
+                report["id"],
+                {
+                    "id": f"content-report:{report['id']}",
+                    "created_at": _iso(report["created_at"]),
+                    "age_seconds": _age_seconds(now, report["created_at"]),
+                    # The model's reason is user-authored text, not a category code.
+                    "category": None,
+                    "target_kind": report["target_kind"] if report["target_kind"] in target_kinds else "unknown",
+                    "status": report["status"],
+                    "hint": "read the report, then hide the content, block/warn the user, or dismiss (24h promise)",
+                    "link": _report_link("admin:friends_contentreport_change", report["id"]),
+                    "already_alerted": False,
+                },
+            )
+        )
+
+    assistant_reports = (
+        AssistantReplyReport.objects.filter(status="open", resolved_at__isnull=True)
+        .order_by("created_at", "id")
+        .values("id", "created_at", "kind", "reason", "status")
+    )
+    assistant_target_kinds = {
+        AssistantReplyReport.Kind.APP_REPLY: "assistant_reply",
+        AssistantReplyReport.Kind.PROACTIVE: "assistant_proactive",
+    }
+    for report in assistant_reports:
+        items.append(
+            (
+                report["created_at"],
+                report["id"],
+                {
+                    "id": f"content-report:{report['id']}",
+                    "created_at": _iso(report["created_at"]),
+                    "age_seconds": _age_seconds(now, report["created_at"]),
+                    "category": report["reason"] if report["reason"] in AssistantReplyReport.REASONS else None,
+                    "target_kind": assistant_target_kinds.get(report["kind"], "unknown"),
+                    "status": report["status"],
+                    "hint": "read the report, then mark it reviewed or dismiss it (24h promise)",
+                    "link": _report_link("admin:router_assistantreplyreport_change", report["id"]),
+                    "already_alerted": False,
+                },
+            )
+        )
+
+    items.sort(key=lambda entry: (entry[0], entry[1]))
+    return [item for _, _, item in items]
 
 
 def _trains(now: datetime) -> list[dict[str, Any]]:

@@ -2,7 +2,7 @@
 target-version = "py312"
 line-length = 120
 # One-off audit/process tooling, not application code — exclude from lint.
-extend-exclude = ["docs/feature-audit"]
+extend-exclude = ["docs/feature-audit", "scripts/test-guard"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

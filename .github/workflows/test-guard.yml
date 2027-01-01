@@ -1,0 +1,43 @@
+name: Test guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  test-guard:
+    name: Test guard
+    # Public repo: always a GitHub machine, never Basecamp.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Run test guard
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TEST_GUARD: ${{ vars.TEST_GUARD }}
+        run: |
+          set -euo pipefail
+          guard="$RUNNER_TEMP/test_guard.py"
+          checker="$RUNNER_TEMP/test-integrity.py"
+
+          if ! git show "$BASE_SHA:scripts/test-guard/test_guard.py" > "$guard" 2>/dev/null; then
+            git show "$HEAD_SHA:scripts/test-guard/test_guard.py" > "$guard"
+            echo "test-guard: guard not in base commit; using head copy"
+          fi
+          if ! git show "$BASE_SHA:scripts/test-guard/test-integrity.py" > "$checker" 2>/dev/null; then
+            git show "$HEAD_SHA:scripts/test-guard/test-integrity.py" > "$checker"
+            echo "test-guard: checker not in base commit; using head copy"
+          fi
+
+          python3 "$guard" --repo "$GITHUB_WORKSPACE" --base "$BASE_SHA" --head "$HEAD_SHA" --checker "$checker"

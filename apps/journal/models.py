@@ -305,6 +305,15 @@ class PendingExtraction(models.Model):
         null=True,
         blank=True,
     )
+    # Set when the proposal is a step under an existing task; approval creates
+    # the new task as its child.
+    parent_task = models.ForeignKey(
+        "Task",
+        on_delete=models.SET_NULL,
+        related_name="proposed_subtasks",
+        null=True,
+        blank=True,
+    )
 
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
     resolved_at = models.DateTimeField(null=True, blank=True)
@@ -584,18 +593,19 @@ class Task(models.Model):
 
 
 class PendingTaskAction(models.Model):
-    """An auto-applied reconciliation action on a Task or Goal with undo capability.
+    """A reconciliation change to a Task or Goal, asked first or applied with undo.
 
     Created by the extended nightly extraction pass when journal evidence
     matches an open ``Task`` or active ``Goal``. Mirrors the
-    ``PendingExtraction`` pattern: each action is applied immediately at
-    21:30 UTC, recorded here with a ``before_state`` snapshot, and the user
-    gets a morning Telegram/LINE summary with per-item Remove buttons that
-    revert by restoring the snapshot.
+    ``PendingExtraction`` pattern: a row starts ``PROPOSED`` and is applied when
+    the user says yes. Users whose app can't show the question get the change
+    applied at once (``APPLIED``). ``before_state`` is the snapshot undo restores.
 
     Distinct from ``PendingExtraction``: that table tracks net-new items
-    (lessons/goals/tasks) the LLM proposed; this one tracks state changes
-    on rows that already existed.
+    (lessons/goals/tasks/subtasks) the LLM proposed; this one tracks state
+    changes on rows that already existed. ``SUBTASK_CREATE`` is historical:
+    new subtasks are proposed as ``PendingExtraction`` rows, but old rows can
+    still be undone.
     """
 
     class Kind(models.TextChoices):
@@ -611,6 +621,10 @@ class PendingTaskAction(models.Model):
         APPLIED = "applied", "Applied"
         UNDONE = "undone", "Undone"
         FAILED = "failed", "Failed"
+        # Asked first: nothing has changed yet.
+        PROPOSED = "proposed", "Proposed"
+        DISMISSED = "dismissed", "Dismissed"
+        EXPIRED = "expired", "Expired"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(
@@ -641,6 +655,8 @@ class PendingTaskAction(models.Model):
     # Encryption-at-rest Phase 3 sidecar (AAD ``enc_columns.PENDING_TASK_ACTION_EVIDENCE``) — ships DARK.
     evidence_enc = models.BinaryField(null=True)
     source_date = models.DateField()
+    # Set only on changes the user was asked about first (``apps.journal.suggestions``).
+    expires_at = models.DateTimeField(null=True, blank=True)
     before_state = models.JSONField(null=True, blank=True)
 
     telegram_message_id = models.CharField(max_length=64, blank=True, default="")

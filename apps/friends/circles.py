@@ -292,7 +292,7 @@ def join_by_group_link(tenant, user, token) -> dict:
         raise NotFound("Invite not found.")  # no-reveal
     # The link is public, so without this a removal would last one click.
     if membership is not None and membership.status == "removed":
-        raise PermissionDenied("You can't rejoin this group with a link. Ask the host to add you.")
+        raise PermissionDenied("You can't rejoin this circle with a link. Ask the host to add you.")
     _assert_circle_has_room(circle, tenant)
     ensure_neighbor_profile(tenant, user)
     _add_active_member(circle, tenant, user, role="member")

@@ -75,9 +75,9 @@ export function TasksSection({ goals }: { goals: HorizonsGoal[] }) {
   const create = useCreateTaskMutation();
   const [title, setTitle] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const [shown, setShown] = useState<Record<string, number>>({ "Due soon": 10, Anytime: 10, Done: 10 });
+  const [shown, setShown] = useState<Record<string, number>>({ "Due soon": 10, Anytime: 10, Later: 10, Done: 10 });
   const donePage = taskPage(done.data ?? [], shown.Done);
-  const { dueSoon, anytime } = groupOpenTasks(open.data ?? []);
+  const { dueSoon, anytime, later } = groupOpenTasks(open.data ?? []);
   const names = new Map([...goals, ...(goalLabels.data ?? [])].map((goal) => [goal.id, goal.title]));
   return (
     <section aria-labelledby="horizons-to-do" className="space-y-6">
@@ -96,7 +96,7 @@ export function TasksSection({ goals }: { goals: HorizonsGoal[] }) {
       </form>
       {create.isError ? <p role="alert" className="text-sm text-os-danger">Couldn’t add your task. Your text is kept above; try again.</p> : null}
       {open.isPending ? <p className="text-sm text-os-muted">Loading your tasks…</p> : open.isError ? <p role="alert" className="text-sm text-os-danger">Couldn’t load tasks. <button className="os-btn-text" onClick={() => void open.refetch()}>Try again</button></p> : <>
-        {[{ label: "Due soon", tasks: dueSoon, soon: true }, { label: "Anytime", tasks: anytime, soon: false }].map(({ label, tasks, soon }) => {
+        {[{ label: "Due soon", tasks: dueSoon, soon: true }, { label: "Anytime", tasks: anytime, soon: false }, ...(later.length ? [{ label: "Later", tasks: later, soon: false }] : [])].map(({ label, tasks, soon }) => {
           const page = taskPage(tasks, shown[label]);
           return (
           <div key={label}>

@@ -64,9 +64,10 @@ class AttentionConfigTests(SimpleTestCase):
         # Captured from the committed parent before implementing holds. This
         # pins the complete generated config and AGENTS.md, not selected fields.
         # Re-captured 2026-12-29: image_generate joined tools.deny; AGENTS.md says it cannot create images.
+        # Re-captured 2027-01-01: the no-character-drawing sentence names bars and blocks (the only change).
         expected = (
             "a3785fb512d34b8265d488420660acc561c148a579bc005e55cdcde65abdb2d2",
-            "8987a13a318330f9c5f99d6a4c8e4369294d710c4ad811e54b86efce27ca2922",
+            "c3c781b8a282b7e55ae66d756f52efc8407fe5491f25dd3c7f982bc7ee5ce13e",
         )
         rendered = self.rendered()
         self.assertEqual(tuple(hashlib.sha256(x.encode()).hexdigest() for x in rendered), expected)

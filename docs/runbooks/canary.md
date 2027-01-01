@@ -151,8 +151,8 @@ DEPLOY_SECRET=... make canary-health
 
 Polls `/api/v1/cron/admin-health/` and filters to the canary container.
 Must report `"healthy": true` with no `config_drift` or `response_time`
-anomalies. Admin-health alerts auto-route to `agent.bywayofmj.com` via
-Cloudflare tunnel (see `59a926e`) — a silent hour with no alerts is a
+anomalies. Health alerts go to Pushover, then email if that fails
+(`apps/common/operator_alert.py`) — a silent hour with no alerts is a
 good sign.
 
 ### 6. Decision
