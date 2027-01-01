@@ -209,11 +209,26 @@ def get_circle_detail(tenant, circle_id) -> dict:
         "members": members,
         "my_role": membership.role,
         "thread_id": str(thread.id) if thread else None,
+        "last_message": _last_message(thread, tenant),
         "invite_code": circle.invite_code if membership.role == "admin" else None,
         "group_link": group_link_result(live_group_link(circle)) if membership.role == "admin" else None,
         "spots_left": spots_left(circle),
         # Only the host sees who hasn't answered yet.
         "invited": _waiting_for_an_answer(circle) if membership.role == "admin" else [],
+    }
+
+
+def _last_message(thread, tenant) -> dict | None:
+    """What the circle page shows on its Chat row. Skips people this viewer blocked."""
+    last = access.latest_visible_message(thread, tenant.id) if thread else None
+    if last is None:
+        return None
+    author = NeighborProfile.objects.filter(tenant_id=last.sender_tenant_id).first()
+    return {
+        "text": last.text[:80],
+        "author_name": author.display_name if author else "Neighbor",
+        "mine": last.sender_tenant_id == tenant.id,
+        "created_at": last.created_at,
     }
 
 

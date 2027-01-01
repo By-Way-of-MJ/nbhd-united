@@ -11,7 +11,7 @@ from apps.tenants.models import Tenant, User
 
 from . import access, circles, services
 from .access import compute_pair_key
-from .models import Circle, CircleMembership, Friendship, FriendThreadMembership, NeighborProfile
+from .models import Circle, CircleMembership, Friendship, FriendThread, FriendThreadMembership, NeighborProfile
 
 
 def _tenant(name: str) -> Tenant:
@@ -174,3 +174,19 @@ class CircleInviteTest(TestCase):
     def test_an_invitation_shares_nothing(self):
         self._invite(self.host, "ana")
         self.assertEqual(access.my_active_circle_ids(self.ana), [])
+
+    def test_the_circle_page_gets_the_last_message_but_not_from_someone_i_blocked(self):
+        def last(tenant):
+            return self._call(tenant, "get", f"circles/{self.circle.id}/").json()["last_message"]
+
+        self.assertIsNone(last(self.host))
+        self._invite(self.host, "ana")
+        self._answer(self.ana, "accept")
+        thread = FriendThread.objects.get(circle=self.circle)
+        services.send_friend_message(self.host, self.host.user, thread.id, "m1", "Who can cook?")
+        services.send_friend_message(self.ana, self.ana.user, thread.id, "m2", "I'm cooking Sunday")
+        seen = last(self.host)
+        self.assertEqual((seen["text"], seen["author_name"], seen["mine"]), ("I'm cooking Sunday", "Ana", False))
+        self.assertTrue(last(self.ana)["mine"])
+        services.block_person(self.host, self.host.user, self.ana)
+        self.assertEqual(last(self.host)["text"], "Who can cook?")
