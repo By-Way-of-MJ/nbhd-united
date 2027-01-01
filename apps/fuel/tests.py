@@ -1889,6 +1889,8 @@ class RuntimeSessionLifecycleTests(TestCase):
 class RuntimeFuelAuditTests(TestCase):
     def setUp(self):
         self.tenant = create_tenant(display_name="Audit Test", telegram_chat_id=800301)
+        self.tenant.openclaw_version = "2026.5.28"  # gateway path; 9.4 reads the share (_audit_on_94)
+        self.tenant.save(update_fields=["openclaw_version"])
         seed_internal_key(self.tenant)
         self.client = APIClient()
         self.headers = {
@@ -2106,6 +2108,61 @@ class RuntimeFuelAuditTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.data["fuel_crons"], [])
         self.assertIsNotNone(resp.data["cron_list_error"])
+
+    def _audit_on_94(self, state_doc):
+        """Run the audit for a 2026.9.4 tenant whose gateway refuses every cron call."""
+        from apps.cron.gateway_client import GatewayError
+
+        self.tenant.openclaw_version = "2026.9.4"
+        self.tenant.save(update_fields=["openclaw_version"])
+        with (
+            patch(
+                "apps.cron.gateway_client.invoke_gateway_tool",
+                side_effect=GatewayError("Gateway returned 500"),
+            ),
+            patch(
+                "apps.orchestrator.azure_client.download_workspace_file_binary",
+                return_value=json.dumps(state_doc).encode(),
+            ),
+        ):
+            return self.client.get(f"/api/v1/fuel/runtime/{self.tenant.id}/audit/", **self.headers)
+
+    def _state_doc(self, workout, *, age_seconds=0):
+        import time
+
+        return {
+            "v": 1,
+            "writtenAtMs": int((time.time() - age_seconds) * 1000),
+            "jobs": [
+                {
+                    "id": "j-94",
+                    "name": f"_fuel:{str(workout.id).split('-')[0]}",
+                    "enabled": True,
+                    "schedule": {"kind": "cron", "expr": "0 7 * * *", "tz": "UTC"},
+                    "state": {"nextRunAtMs": 1893456000000},
+                }
+            ],
+        }
+
+    def test_audit_reads_reminders_on_openclaw_94(self):
+        workout = self._make(scheduled_at=datetime.now(tz=UTC))
+
+        resp = self._audit_on_94(self._state_doc(workout))
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([c["id"] for c in resp.data["fuel_crons"]], ["j-94"])
+        self.assertEqual(resp.data["fuel_crons"][0]["next_fire_at_ms"], 1893456000000)
+        self.assertIsNone(resp.data["cron_list_error"])
+        self.assertEqual(resp.data["conflicts"]["orphan_workouts"], [])
+
+    def test_audit_on_94_reports_a_stale_reminder_list(self):
+        workout = self._make(scheduled_at=datetime.now(tz=UTC))
+
+        resp = self._audit_on_94(self._state_doc(workout, age_seconds=3600))
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["fuel_crons"], [])
+        self.assertIn("stale", resp.data["cron_list_error"])
 
     def test_audit_unauthorized(self):
         resp = self.client.get(f"/api/v1/fuel/runtime/{self.tenant.id}/audit/")
