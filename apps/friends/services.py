@@ -662,6 +662,7 @@ def neighborhood_home(tenant, since=None) -> dict:
     for edge in edges:
         cid = edge.addressee_id if edge.requester_id == tenant.id else edge.requester_id
         state = thread_state.get(cid, {})
+        last = state.get("last")
         spark_count, new_spark_count = sparks.get(cid, (0, 0))
         neighbors.append(
             {
@@ -675,6 +676,13 @@ def neighborhood_home(tenant, since=None) -> dict:
                 "reach": reach.get(cid),
                 "has_unread_thread": state.get("has_unread", False),
                 "thread_id": state.get("thread_id"),
+                "last_message": {
+                    "text": last.text[:80],
+                    "mine": last.sender_tenant_id == tenant.id,
+                    "created_at": last.created_at,
+                }
+                if last
+                else None,
             }
         )
 

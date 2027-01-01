@@ -41,6 +41,7 @@ ALLOWED_NEIGHBOR_KEYS = {
     "in_my_sky",
     "has_unread_thread",
     "thread_id",
+    "last_message",  # our own chat, already readable at threads/<id>/messages/
     "bond",
     "friends_since",
     "reach",  # bucketed friends-of-friends count (test_reach.py), never names
