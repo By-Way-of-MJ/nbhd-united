@@ -131,6 +131,18 @@ class TripCheckTests(TestCase):
         self.clock.return_value = NOW + timedelta(days=5)
         self.assertEqual(trip_check.run_trip_check(self.tenant), "nothing_to_ask")
 
+    def test_a_trip_that_runs_past_its_end_date_is_asked_about_again(self):
+        self.note("New Year with the family in Gifu.")
+        self.reads("Gifu")
+        self.assertEqual(trip_check.run_trip_check(self.tenant), "ask_switch")
+        self.clock.return_value = NOW + timedelta(minutes=5)
+        self.told("Gifu", days_ago=-0.01, until=end_of_trip(self.tenant, "2027-01-03"))
+
+        self.clock.return_value = NOW + timedelta(days=3)
+        self.note("Staying in Gifu a bit longer.", day="2027-01-04")
+        self.assertEqual(trip_check.run_trip_check(self.tenant), "ask_switch")
+        self.assertEqual(trip_check.run_trip_check(self.tenant), "already_asked")
+
     def test_a_failed_or_malformed_reading_asks_nothing(self):
         self.note("New Year with the family in Gifu.")
         self.llm.side_effect = RuntimeError("down")

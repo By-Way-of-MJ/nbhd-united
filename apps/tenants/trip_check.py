@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 JOB_NAME = "_trip_check"
 CHECK_IN_EVERY = timedelta(days=3)
-# One question per city per trip: a no, or no answer, is not asked again.
+# A no, or no answer, is not asked again this soon.
 ASK_AGAIN_AFTER = timedelta(days=14)
 MAX_NOTE_CHARS = 20_000
 # Same models, and the same notes, as the nightly extraction.
@@ -174,7 +174,12 @@ def _claim(tenant: Tenant, place: str, now, *, repeat: bool) -> bool:
         asked_at = situation.place_asked_at
         if asked_at is not None:
             wait = CHECK_IN_EVERY - timedelta(hours=1) if repeat else ASK_AGAIN_AFTER
-            if (repeat or same_place(situation.place_asked_label, place)) and now - asked_at < wait:
+            # A location saved since then answered that question, so notes that
+            # disagree again are news: a trip that ran past its end date, say.
+            told_at = situation.current_place_last_observed_at
+            answered = not repeat and told_at is not None and told_at > asked_at
+            same = repeat or same_place(situation.place_asked_label, place)
+            if same and not answered and now - asked_at < wait:
                 return False
         situation.place_asked_label = place
         situation.place_asked_at = now
