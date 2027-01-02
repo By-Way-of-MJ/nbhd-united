@@ -53,6 +53,10 @@ def _positive_int_env(name: str, default: int) -> int:
 PII_PROVISIONAL_TENANT_IDS = frozenset(
     value.strip() for value in env("PII_PROVISIONAL_TENANT_IDS", default="").split(",") if value.strip()
 )
+# Tenants whose assistant-written notes get new people's names hidden by the hourly sweep.
+PII_NOTE_NAMES_TENANT_IDS = frozenset(
+    value.strip() for value in env("PII_NOTE_NAMES_TENANT_IDS", default="").split(",") if value.strip()
+)
 PII_PROVISIONAL_SWEEP_ENABLED = env.bool("PII_PROVISIONAL_SWEEP_ENABLED", default=False)
 PII_PROVISIONAL_TTL_HOURS = _positive_int_env("PII_PROVISIONAL_TTL_HOURS", 72)
 
@@ -270,11 +274,16 @@ CRON_WAKE_REARM_TENANT_IDS = env("CRON_WAKE_REARM_TENANT_IDS", default="")
 # direct urgent delivery, and the external dead-man. Every value is optional
 # at process boot; ingest fails closed with 503 while its secret is empty.
 STEWARD_INGEST_SECRET = env("STEWARD_INGEST_SECRET", default="")
+# Read-only key held by the owner's private dashboard app. Separate from the
+# ingest secret, which can write evidence. Empty = the status endpoint is off.
+OWNER_STATUS_KEY = env("OWNER_STATUS_KEY", default="")
 STEWARD_TELEGRAM_BOT_TOKEN = env("STEWARD_TELEGRAM_BOT_TOKEN", default="")
 STEWARD_TELEGRAM_CHAT_ID = env("STEWARD_TELEGRAM_CHAT_ID", default="")
 STEWARD_ALERT_EMAIL = env("STEWARD_ALERT_EMAIL", default="")
 STEWARD_DEADMAN_URL = env("STEWARD_DEADMAN_URL", default="")
+# Read-only GitHub keys: one per owner (MJ's own repos, then By-Way-of-MJ's).
 STEWARD_GITHUB_TOKEN = env("STEWARD_GITHUB_TOKEN", default="")
+STEWARD_GITHUB_ORG_TOKEN = env("STEWARD_GITHUB_ORG_TOKEN", default="")
 STEWARD_ASC_KEY_ID = env("STEWARD_ASC_KEY_ID", default="")
 STEWARD_ASC_ISSUER_ID = env("STEWARD_ASC_ISSUER_ID", default="")
 STEWARD_ASC_PRIVATE_KEY = env("STEWARD_ASC_PRIVATE_KEY", default="").replace("\\n", "\n")
@@ -302,6 +311,9 @@ MEDITATION_TRENDS_TENANT_IDS = env("MEDITATION_TRENDS_TENANT_IDS", default="")
 # Empty = everyone hibernates as usual. The idle sweep also wakes a listed
 # tenant that is already asleep, so setting it takes effect within one sweep.
 HIBERNATION_EXEMPT_TENANT_IDS = env("HIBERNATION_EXEMPT_TENANT_IDS", default="")
+# Comma-separated tenant UUIDs kept awake only while an app version is with App
+# Review; empty = feature off.
+APP_REVIEW_DEMO_TENANT_IDS = env("APP_REVIEW_DEMO_TENANT_IDS", default="")
 
 # Storage key cache canary gate. Container App env var names MUST match;
 # empty keeps the existing per-operation listKeys behavior.
@@ -516,11 +528,6 @@ TELEGRAM_BOT_USERNAME = env("TELEGRAM_BOT_USERNAME", default="NbhdUnitedBot")
 TELEGRAM_WEBHOOK_SECRET = env("TELEGRAM_WEBHOOK_SECRET", default="")
 # Admin Telegram chat ID for health alerts (operator notifications)
 ADMIN_TELEGRAM_CHAT_ID = env.int("ADMIN_TELEGRAM_CHAT_ID", default=0)
-# Personal OpenClaw gateway for admin alerts (Cloudflare tunnel)
-ADMIN_OPENCLAW_GATEWAY_URL = env("ADMIN_OPENCLAW_GATEWAY_URL", default="")
-ADMIN_OPENCLAW_GATEWAY_TOKEN = env("ADMIN_OPENCLAW_GATEWAY_TOKEN", default="")
-CF_ACCESS_CLIENT_ID = env("CF_ACCESS_CLIENT_ID", default="")
-CF_ACCESS_CLIENT_SECRET = env("CF_ACCESS_CLIENT_SECRET", default="")
 
 # Pushover push notifications — the health-alert delivery channel (replaced the
 # personal-OpenClaw gateway route, which silently 530'd for 13 days after its

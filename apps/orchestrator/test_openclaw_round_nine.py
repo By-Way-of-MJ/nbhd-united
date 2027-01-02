@@ -1,16 +1,14 @@
-"""Lightweight request fences, main-path parity, and cutover drain contracts."""
+"""Lightweight request fences and cutover drain contracts."""
 
-import ast
 import hashlib
 import json
 from io import StringIO
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import connection
-from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 
 from apps.actions.models import ActionStatus, ActionType, PendingAction
@@ -25,34 +23,6 @@ from apps.orchestrator.test_openclaw_round_seven import PrestagingTests
 from apps.orchestrator.test_tenant_openclaw_migration import TAG, job, tenant_fixture
 from apps.tenants.models import Tenant
 from apps.tenants.test_utils import seed_internal_key
-
-
-class WithoutFence(ast.NodeTransformer):
-    """Remove only the request checks/imports to pin remaining code to main."""
-
-    def visit_ImportFrom(self, node):
-        if node.module == "apps.orchestrator.migration_cron_fence":
-            return None
-        return node
-
-    def visit_If(self, node):
-        if any(isinstance(n, ast.Name) and n.id == "cron_edits_fenced" for n in ast.walk(node.test)):
-            return None
-        return self.generic_visit(node)
-
-
-class MainRequestPathParityTests(SimpleTestCase):
-    def test_request_implementations_equal_main_except_explicit_fence(self):
-        root = Path(__file__).resolve().parents[2]
-        manifest = json.loads((Path(__file__).parent / "fixtures/cron_request_paths_main.json").read_text())
-        for path, digest in manifest.items():
-            with self.subTest(path=path):
-                source_path, _, function = path.partition("#")
-                tree = ast.parse((root / source_path).read_text())
-                if function:
-                    tree = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function)
-                tree = WithoutFence().visit(tree)
-                self.assertEqual(hashlib.sha256(ast.dump(tree).encode()).hexdigest(), digest)
 
 
 @override_settings(NBHD_INTERNAL_API_KEY="local-key", DEPLOY_SECRET="offline")

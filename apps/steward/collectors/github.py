@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -16,6 +17,7 @@ from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Coalesce, Greatest
 from django.utils import timezone
 
+from apps.steward.collectors.github_alerts import alert_if_github_key_expiring
 from apps.steward.collectors.status import (
     acquire_collector_lease,
     collector_failed,
@@ -42,11 +44,14 @@ from apps.steward.trains import advance_train, ci_evidence_epoch
 logger = logging.getLogger(__name__)
 
 GITHUB_REPOS = [
-    ("performlikemj", "nbhd-united", "nbhd_united"),
-    ("performlikemj", "nbhd-ios", "nbhd_ios"),
+    ("By-Way-of-MJ", "nbhd-united", "nbhd_united"),
+    ("By-Way-of-MJ", "nbhd-ios", "nbhd_ios"),
     ("performlikemj", "sautai", "sautai"),
     ("performlikemj", "the-academy-watch", "academy_watch"),
 ]
+# A fine-grained GitHub token only reaches repositories of one owner, so the
+# organization's repositories need their own.
+GITHUB_ORG_TOKEN_OWNERS = {"By-Way-of-MJ"}
 GITHUB_API_BASE_URL = "https://api.github.com"
 GITHUB_TIMEOUT_SECONDS = 15.0
 GITHUB_PER_PAGE = 100
@@ -115,6 +120,51 @@ def _parse_timestamp(value: Any) -> datetime:
 def _response_json(response: httpx.Response) -> Any:
     response.raise_for_status()
     return response.json()
+
+
+def _token_for(owner: str) -> tuple[str, str]:
+    """Return the setting name and token for an owner, falling back to the main token."""
+    names = ["STEWARD_GITHUB_TOKEN"]
+    if owner in GITHUB_ORG_TOKEN_OWNERS:
+        names.insert(0, "STEWARD_GITHUB_ORG_TOKEN")
+    for name in names:
+        token = str(getattr(settings, name, "") or "").strip()
+        if token:
+            return name, token
+    return names[0], ""
+
+
+def _token_expiry(value: str) -> datetime | None:
+    """Parse GitHub's ``github-authentication-token-expiration`` response header."""
+    for pattern in ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S %z"):
+        try:
+            parsed = datetime.strptime(value.strip(), pattern)
+        except ValueError:
+            continue
+        return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    return None
+
+
+def _github_client(token: str, on_response: Callable[[httpx.Response], None]) -> httpx.Client:
+    return httpx.Client(
+        base_url=GITHUB_API_BASE_URL,
+        timeout=GITHUB_TIMEOUT_SECONDS,
+        # GitHub answers 301 for a renamed or transferred repository.
+        follow_redirects=True,
+        max_redirects=3,
+        event_hooks={"response": [on_response]},
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"http_{exc.response.status_code}"
+    return type(exc).__name__
 
 
 def _checked_get(
@@ -675,8 +725,7 @@ def collect_github() -> dict[str, int]:
 
 def _collect_github(*, collected_at: datetime) -> dict[str, int]:
     """Collect GitHub state with bounded HTTP work and atomic per-repo persistence."""
-    token = str(getattr(settings, "STEWARD_GITHUB_TOKEN", "") or "").strip()
-    if not token:
+    if not any(_token_for(owner)[1] for owner, _repo, _product in GITHUB_REPOS):
         logger.info("Steward GitHub collector disabled: STEWARD_GITHUB_TOKEN is unset")
         collector_failed(
             CollectorStatus.Collector.GITHUB,
@@ -697,75 +746,70 @@ def _collect_github(*, collected_at: datetime) -> dict[str, int]:
     failures: list[str] = []
     truncations: list[str] = []
     notices: list[str] = []
-    try:
-        with httpx.Client(
-            base_url=GITHUB_API_BASE_URL,
-            timeout=GITHUB_TIMEOUT_SECONDS,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        ) as client:
-            for owner, repo, product in GITHUB_REPOS:
-                repo_started_at = time.monotonic()
-                if repo_started_at >= overall_expires_at:
-                    truncations.append(f"deadline_after={totals['repos']}")
-                    break
-                totals["repos"] += 1
-                try:
-                    existing_prs = {pr.number: pr for pr in RepoPullRequest.objects.filter(repo=repo)}
-                    spec = RepoSpec(owner, repo, product)
-                    deadline = CollectionDeadline(
-                        min(
-                            overall_expires_at,
-                            repo_started_at + GITHUB_REPO_DEADLINE_SECONDS,
-                        )
-                    )
-                    collection = _collect_repo(
-                        client,
-                        spec,
-                        collected_at=collected_at,
-                        existing_prs=existing_prs,
-                        deadline=deadline,
-                    )
-                    deadline.check()
-                    evidence, advances, ambiguity_detail = _persist_repo(
-                        spec=spec,
-                        collection=collection,
-                        collected_at=collected_at,
-                    )
-                    totals["pull_requests"] += len(collection.mirrors)
-                    totals["evidence"] += evidence
-                    totals["train_advances"] += advances
-                    if ambiguity_detail:
-                        notices.append(ambiguity_detail)
-                    if collection.history_truncated:
-                        notices.append(f"{repo}:history_truncated")
-                    if collection.incomplete:
-                        truncations.append(collection.detail or f"{repo}:truncated")
-                except Exception as exc:
-                    failures.append(f"{repo}:{type(exc).__name__}")
-                    logger.warning(
-                        "Steward GitHub repo collection failed repo=%s error_class=%s",
-                        repo,
-                        type(exc).__name__,
-                    )
-    except Exception as exc:
-        collector_failed(
-            CollectorStatus.Collector.GITHUB,
-            attempted_at=collected_at,
-            error_class=type(exc).__name__,
-            detail="client setup failed",
-        )
-        raise
+    key_expiries: dict[str, datetime] = {}
+    for owner, repo, product in GITHUB_REPOS:
+        repo_started_at = time.monotonic()
+        if repo_started_at >= overall_expires_at:
+            truncations.append(f"deadline_after={totals['repos']}")
+            break
+        totals["repos"] += 1
+        token_setting, token = _token_for(owner)
+        if not token:
+            failures.append(f"{repo}:no_token")
+            continue
+
+        def note_expiry(response: httpx.Response, setting: str = token_setting) -> None:
+            expires_at = _token_expiry(response.headers.get("github-authentication-token-expiration", ""))
+            if expires_at is not None:
+                key_expiries[setting] = expires_at
+
+        try:
+            existing_prs = {pr.number: pr for pr in RepoPullRequest.objects.filter(repo=repo)}
+            spec = RepoSpec(owner, repo, product)
+            deadline = CollectionDeadline(
+                min(
+                    overall_expires_at,
+                    repo_started_at + GITHUB_REPO_DEADLINE_SECONDS,
+                )
+            )
+            with _github_client(token, note_expiry) as client:
+                collection = _collect_repo(
+                    client,
+                    spec,
+                    collected_at=collected_at,
+                    existing_prs=existing_prs,
+                    deadline=deadline,
+                )
+            deadline.check()
+            evidence, advances, ambiguity_detail = _persist_repo(
+                spec=spec,
+                collection=collection,
+                collected_at=collected_at,
+            )
+            totals["pull_requests"] += len(collection.mirrors)
+            totals["evidence"] += evidence
+            totals["train_advances"] += advances
+            if ambiguity_detail:
+                notices.append(ambiguity_detail)
+            if collection.history_truncated:
+                notices.append(f"{repo}:history_truncated")
+            if collection.incomplete:
+                truncations.append(collection.detail or f"{repo}:truncated")
+        except Exception as exc:
+            reason = _failure_reason(exc)
+            failures.append(f"{repo}:{reason}")
+            logger.warning(
+                "Steward GitHub repo collection failed repo=%s error_class=%s",
+                repo,
+                reason,
+            )
 
     if failures:
         collector_failed(
             CollectorStatus.Collector.GITHUB,
             attempted_at=collected_at,
             error_class=failures[0].split(":", 1)[1],
-            detail=";".join([*notices, *failures, *truncations]),
+            detail=";".join([*failures, *notices, *truncations]),
         )
     elif truncations:
         collector_failed(
@@ -780,4 +824,6 @@ def _collect_github(*, collected_at: datetime) -> dict[str, int]:
             attempted_at=collected_at,
             detail=";".join([f"repos={totals['repos']}", *notices]),
         )
+    for token_setting, expires_at in key_expiries.items():
+        alert_if_github_key_expiring(token_setting, expires_at, now=collected_at)
     return totals

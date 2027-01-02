@@ -1,0 +1,16 @@
+{% autoescape off %}NBHD weekly numbers
+7 days to {{ day }}
+{% if stopped %}
+THE NIGHTLY CHECK HAS STOPPED
+It did not run once in the last 7 days, so the first table is empty.
+To fix: check that the "slo-snapshot" schedule in QStash exists and is on.
+{% endif %}
+{{ to_look_at }} to look at, {{ ok }} OK, {{ not_measured }} not measured
+{% for table in text_tables %}
+{{ table }}
+{% endfor %}
+Not measured = too few messages or test runs to judge, or no recent data.
+Days = days with enough messages to measure.
+PRs = pull requests: code changes that wait for a decision.
+Azure leaves out the test accounts' own servers.
+{% endautoescape %}

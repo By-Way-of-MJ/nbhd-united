@@ -149,9 +149,19 @@ _DENIED_TOOLS_2026_5_28: tuple[str, ...] = _DENIED_TOOLS_2026_5_7 + ("web_fetch"
 
 _STARTER_ALLOW_2026_5_28: tuple[str, ...] = _STARTER_ALLOW_2026_5_7 + ("pdf",)
 
+# ── 2026.9.4 policy ─────────────────────────────────────────────────
+# Denies ``image_generate``. In a chat session 9.4 runs it as a background task:
+# the turn ends with no text (the gateway answers "No response from OpenClaw.",
+# stored as ``empty_response``) and the picture follows in a completion turn. We
+# drive chat over a plain HTTP request and deny ``message``, so that later turn has
+# nowhere to go. The user would see an error and never get the picture. Allow it
+# again only together with a delivery path for finished media.
+_DENIED_TOOLS_2026_9_4: tuple[str, ...] = _DENIED_TOOLS_2026_5_28 + ("image_generate",)
+
 # ── Version registry (newest first) ─────────────────────────────────
 
 _POLICY_VERSIONS: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
+    ("2026.9.4", _STARTER_ALLOW_2026_5_28, _DENIED_TOOLS_2026_9_4),
     ("2026.5.28", _STARTER_ALLOW_2026_5_28, _DENIED_TOOLS_2026_5_28),
     ("2026.5.7", _STARTER_ALLOW_2026_5_7, _DENIED_TOOLS_2026_5_7),
     ("2026.4.15", _STARTER_ALLOW_2026_4_15, _DENIED_TOOLS_2026_4_15),

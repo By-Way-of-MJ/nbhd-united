@@ -1,7 +1,8 @@
 """Circles (groups) service layer (design §2.11).
 
 A Circle is a named set of accepted neighbors, built ON edges: you join only via
-an invite code OR by being added by a member you're already neighbors with.
+an invite code OR by being added by a member you're already neighbors with, or
+through the host's group link, which anyone holding it may use (no edge is made).
 Membership IS the consent grant inside a Circle. Leaving/removal is honest —
 your circle-scoped shares are revoked and your circle-scoped absorbed items are
 purged (default) or kept (your explicit choice). None of Circle /
@@ -13,8 +14,10 @@ LessonShareGrant / FriendMessage access still routes through apps.friends.access
 from __future__ import annotations
 
 import secrets
+from datetime import timedelta
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 
@@ -25,6 +28,7 @@ from .models import (
     Circle,
     CircleMembership,
     ContentReport,
+    FriendInvite,
     Friendship,
     FriendThread,
     FriendThreadMembership,
@@ -33,6 +37,7 @@ from .models import (
 
 MAX_CIRCLES_PER_TENANT = 8
 MAX_CIRCLE_MEMBERS = 50
+GROUP_LINK_DAYS = 90
 
 
 def _assert_circle_has_room(circle, tenant) -> None:
@@ -204,7 +209,105 @@ def get_circle_detail(tenant, circle_id) -> dict:
         "my_role": membership.role,
         "thread_id": str(thread.id) if thread else None,
         "invite_code": circle.invite_code if membership.role == "admin" else None,
+        "group_link": group_link_result(live_group_link(circle)) if membership.role == "admin" else None,
+        "spots_left": spots_left(circle),
     }
+
+
+# ── Group link: one address that lets many people into one circle ────────────
+# A FriendInvite with ``circle`` set. Unlike ``invite_code`` it needs no existing
+# edge, so it works for strangers and brand-new accounts. It never creates one
+# either: joining a group is not becoming the host's neighbor.
+
+
+def spots_left(circle) -> int:
+    active = CircleMembership.objects.filter(circle=circle, status="active").count()
+    return max(0, MAX_CIRCLE_MEMBERS - active)
+
+
+def group_link_is_live(invite) -> bool:
+    """Not expired or turned off, and the person who made it still hosts the circle."""
+    return (
+        invite.expires_at > timezone.now()
+        and CircleMembership.objects.filter(
+            circle_id=invite.circle_id, tenant_id=invite.inviter_id, status="active", role="admin"
+        ).exists()
+    )
+
+
+def live_group_link(circle) -> FriendInvite | None:
+    links = FriendInvite.objects.filter(circle=circle, expires_at__gt=timezone.now()).order_by("-created_at")
+    return next((link for link in links if group_link_is_live(link)), None)
+
+
+def group_link_result(invite) -> dict | None:
+    if invite is None:
+        return None
+    from .services import invite_url
+
+    return {"url": invite_url(invite), "expires_at": invite.expires_at}
+
+
+def _end_group_links(circle) -> None:
+    now = timezone.now()
+    FriendInvite.objects.filter(circle=circle, expires_at__gt=now).update(expires_at=now)
+
+
+@transaction.atomic
+def create_group_link(tenant, circle_id) -> dict:
+    """The host's link for this circle. Making a new one stops the old one."""
+    circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
+    _end_group_links(circle)
+    invite = FriendInvite.objects.create(
+        inviter=tenant,
+        circle=circle,
+        token=secrets.token_urlsafe(32),
+        max_uses=MAX_CIRCLE_MEMBERS,  # informational: the circle's room is the real limit
+        expires_at=timezone.now() + timedelta(days=GROUP_LINK_DAYS),
+    )
+    return {"circle_id": str(circle.id), "group_link": group_link_result(invite), "spots_left": spots_left(circle)}
+
+
+@transaction.atomic
+def end_group_link(tenant, circle_id) -> dict:
+    circle, _membership = _assert_circle_admin(tenant, circle_id)
+    circle, _membership = _lock_and_recheck(circle, tenant, admin=True)
+    _end_group_links(circle)
+    return {"circle_id": str(circle.id), "group_link": None, "spots_left": spots_left(circle)}
+
+
+@transaction.atomic
+def join_by_group_link(tenant, user, token) -> dict:
+    from .services import ensure_neighbor_profile
+
+    circle_id = FriendInvite.objects.filter(token=token, circle__isnull=False).values_list("circle_id", flat=True)
+    circle = Circle.objects.select_for_update().filter(id__in=circle_id).first()
+    # Read the link under the circle lock: one turned off while we waited is off.
+    invite = FriendInvite.objects.filter(token=token, circle=circle).first() if circle else None
+    if invite is None:
+        raise NotFound("Invite not found.")
+    result = {"circle_id": str(circle.id), "circle_name": circle.name, "status": "active"}
+    membership = CircleMembership.objects.filter(circle=circle, tenant=tenant).first()
+    if membership is not None and membership.status == "active":
+        return result
+    if not group_link_is_live(invite):
+        raise ValidationError("This link has been turned off or has expired. Ask the host for a new one.")
+    if access.is_blocked_pair(tenant.id, invite.inviter_id):
+        raise NotFound("Invite not found.")  # no-reveal
+    # The link is public, so without this a removal would last one click.
+    if membership is not None and membership.status == "removed":
+        raise PermissionDenied("You can't rejoin this circle with a link. Ask the host to add you.")
+    _assert_circle_has_room(circle, tenant)
+    ensure_neighbor_profile(tenant, user)
+    _add_active_member(circle, tenant, user, role="member")
+    # Strangers may be in the room, so the assistant doesn't learn from it unless
+    # the person turns that on themselves.
+    FriendThreadMembership.objects.filter(thread=_circle_thread(circle), tenant=tenant).update(
+        agent_absorb_enabled=False
+    )
+    FriendInvite.objects.filter(id=invite.id).update(uses=F("uses") + 1)
+    return result
 
 
 @transaction.atomic

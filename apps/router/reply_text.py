@@ -90,8 +90,6 @@ def finalize_outbound_text(
     seam reaches :func:`guard_outbound_placeholders` and emits warning telemetry.
     """
     value = text or ""
-    if "[" not in value:
-        return value
     if entity_map:
         from apps.pii.redactor import rehydrate_text
 

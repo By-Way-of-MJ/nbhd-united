@@ -317,8 +317,8 @@ class QuarantineAlertTest(TestCase):
 
         send_mail.assert_called_once()
         suppressed.assert_called_once()
-        self.assertIn("above 1%", send_mail.call_args.kwargs["subject"])
-        self.assertIn("Quarantines: 1", send_mail.call_args.kwargs["message"])
+        self.assertIn("missing from the chat record", send_mail.call_args.kwargs["subject"])
+        self.assertIn("Not saved: 1", send_mail.call_args.kwargs["message"])
         guc_queries = [query["sql"] for query in queries if "set_config('app.tenant_id'" in query["sql"]]
         self.assertEqual(len(guc_queries), 2)
         self.assertTrue(all(str(tenant.id) in query for query in guc_queries))
@@ -343,5 +343,5 @@ class QuarantineAlertTest(TestCase):
             check_quarantine_alerts(tenant)
 
         send_mail.assert_called_once()
-        self.assertIn("Permanent capture loss", send_mail.call_args.kwargs["subject"])
-        self.assertIn("Source type: line", send_mail.call_args.kwargs["message"])
+        self.assertIn("lost from the chat record", send_mail.call_args.kwargs["subject"])
+        self.assertIn("Where they came from: line", send_mail.call_args.kwargs["message"])

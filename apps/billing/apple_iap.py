@@ -388,14 +388,14 @@ def _resolve_double_billing(tenant) -> None:
     if already_ending:
         return
     message = (
-        f"NBHD double billing: tenant {str(tenant.id)[:8]} pays in the App Store while a Stripe "
-        "subscription is live — setting Stripe to cancel at period end."
+        f"Account {str(tenant.id)[:8]} is paying twice: in the App Store and through Stripe. "
+        "The Stripe subscription is being set to end when its paid period ends."
     )
     try:
         stripe.Subscription.modify(tenant.stripe_subscription_id, cancel_at_period_end=True)
     except Exception:  # noqa: BLE001
         logger.exception("apple_iap: could not set Stripe cancel_at_period_end for %s", tenant.id)
-        message += " (Stripe update FAILED — fix by hand.)"
+        message += " THAT FAILED, so please end the Stripe subscription by hand."
     _alert(message)
 
 
@@ -404,7 +404,7 @@ def _alert(message: str) -> None:
     try:
         from apps.common.operator_alert import send_operator_alert
 
-        send_operator_alert(message, subject="NBHD Apple IAP alert")
+        send_operator_alert(message, subject="NBHD: someone is paying twice")
     except Exception:  # noqa: BLE001
         logger.warning("apple_iap: alert not sent", exc_info=True)
 

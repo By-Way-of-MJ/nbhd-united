@@ -71,10 +71,11 @@ import {
   generateLineLink,
   unlinkLine,
   setPreferredChannel,
+  answerSuggestion,
   approveExtraction,
+  dismissExtraction,
   confirmInsight,
   createPurpose,
-  dismissExtraction,
   refuteInsight,
   updatePurpose,
   completeTask,
@@ -228,6 +229,7 @@ import {
   leaveCircle,
   removeCircleMember,
   regenerateInviteCode,
+  setGroupLink,
   declineMission,
   fetchProjectPlan,
   fetchProjectProposals,
@@ -410,6 +412,17 @@ export function useDismissExtractionMutation() {
     mutationFn: dismissExtraction,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["horizons"] });
+    },
+  });
+}
+
+export function useAnswerSuggestionMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: answerSuggestion,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["horizons"] });
+      void queryClient.invalidateQueries({ queryKey: ["journal-tasks"] });
     },
   });
 }
@@ -2301,6 +2314,7 @@ export function useClaimFriendInviteMutation(token: string) {
     },
     meta: { skipErrorToast: true },
     onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["circles"] });
       void qc.invalidateQueries({ queryKey: ["neighborhood"] });
     },
   });
@@ -2915,6 +2929,19 @@ export function useRegenerateInviteCodeMutation() {
         old ? { ...old, invite_code: data.invite_code } : old,
       );
       void qc.invalidateQueries({ queryKey: ["circles"] });
+    },
+  });
+}
+
+export function useGroupLinkMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, on }: { id: string; on: boolean }) => setGroupLink(id, on),
+    meta: { skipErrorToast: true },
+    onSuccess: (data) => {
+      qc.setQueryData<CircleDetail>(["circle", data.circle_id], (old) =>
+        old ? { ...old, group_link: data.group_link, spots_left: data.spots_left } : old,
+      );
     },
   });
 }

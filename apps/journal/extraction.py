@@ -2,15 +2,18 @@
 
 Runs nightly via the 'Nightly Extraction' cron job. Reads today's daily note
 (falling back to recent conversation pairs), calls a small LLM for structured
-extraction, creates PendingExtraction records, and delivers Telegram inline
-button prompts for user approval.
+extraction, and creates PendingExtraction records.
+
+Goals, tasks and steps under a task are proposals: nothing reaches the user's
+lists until they say yes, in Horizons or with the Telegram/LINE buttons. Lessons
+are still added straight away with a Remove button, because the iPhone app has
+nowhere to approve one.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import date, timedelta
 
 import requests
@@ -21,11 +24,11 @@ from apps.billing.constants import DEEPSEEK_MODEL
 from apps.billing.services import record_usage
 from apps.common.openrouter import chat_completion
 from apps.journal.dedup import find_duplicate_goal, find_duplicate_task
-from apps.journal.models import DailyNote, Document, PendingExtraction
+from apps.journal.models import DailyNote, Document, PendingExtraction, PendingTaskAction
 from apps.lessons.models import Lesson
 from apps.lessons.services import generate_embedding
 from apps.pii.redactor import rehydrate_text
-from apps.router.extraction_callbacks import _approve_goal, _approve_lesson, _approve_task
+from apps.router.extraction_callbacks import _approve_lesson
 from apps.router.telegram_availability import telegram_inbound_enabled
 from apps.tenants.models import Tenant
 
@@ -107,7 +110,8 @@ Reconciliation rules:
 - "defer" requires intent to do it later ("doing X tomorrow", "pushing X to next week").
 - "achieve" (goal): the user stated they reached the goal's outcome.
 - "abandon" (goal): explicit decision to stop pursuing.
-- Subtasks: only emit when the journal reveals work that is a sub-step of an open task.
+- Subtasks: only emit when the journal reveals work that is a sub-step of a task whose status is "open" or "in_progress".
+- Items with status "deferred" are postponed on purpose. The only change allowed is "complete", when the user says it is done. Never add a subtask under one, and never list it or a step of it under "tasks", even if the journal mentions it or a future date for it.
 - evidence MUST be a verbatim quote from the journal, <=140 chars.
 - If you propose ANY task_update for an item, do NOT also list it under "tasks". Same for goals.
 - If the journal mentions something that matches an existing open task by intent but the user did NOT change its state, omit it entirely — do not duplicate it as a new task.
@@ -356,33 +360,90 @@ def _format_task_action_line(action, entity_map: dict | None = None) -> str:
 _KIND_EMOJI = {"lesson": "💡", "goal": "🎯", "task": "✅"}
 
 
+def _proposal_line(p: PendingExtraction, entity_map: dict | None = None) -> str:
+    """e.g. '✅ Book a photo booth (a step for: Renew passport)'."""
+    text = p.text
+    parent = getattr(p, "parent_task", None)
+    if parent is not None:
+        text = f"{text} (a step for: {parent.title})"
+    if entity_map:
+        text = rehydrate_text(text, entity_map)
+    return f"{_KIND_EMOJI.get(p.kind, '•')} {text}"
+
+
+def _change_line(change, entity_map: dict | None = None) -> str:
+    """e.g. '☑️ Book the dentist — mark this as done?'."""
+    from apps.journal.suggestions import change_copy
+
+    item = change.task or change.goal
+    title = rehydrate_text(item.title, entity_map) if entity_map else item.title
+    question = change_copy(change.kind)[0]
+    return f"{_TASK_ACTION_LABEL[change.kind][0]} {title[:60]} — {question[0].lower()}{question[1:]}"
+
+
+def _app_message(items: list, task_actions: list, proposals: list, changes: list, *, card: bool) -> str:
+    """The Chat message. With a card the questions are on it, so the text only counts them."""
+    if not (proposals or changes):
+        return _build_summary_text(items, task_actions)
+    if card:
+        asked = len(proposals) + len(changes)
+        questions = (
+            f"From today's notes, I have {asked} question{'' if asked == 1 else 's'} for you. "
+            "Nothing changes until you say yes. You can also answer in Horizons."
+        )
+        done = _build_summary_text(items, task_actions)
+        return f"{done}\n\n{questions}" if done else questions
+    return (
+        _build_summary_text(items, task_actions, proposals=proposals, changes=changes)
+        + "\n\nNothing is added until you say yes. You can answer each one in Horizons."
+    )
+
+
+def _can_ask_about_changes(tenant: Tenant, channel: str) -> bool:
+    """Whether the user has somewhere to answer "mark this as done?".
+
+    Telegram and LINE have buttons and the web has Horizons. An iPhone build that
+    can't show the question would leave the change waiting unseen, so those users
+    keep getting it applied at once and listed in the summary.
+    """
+    if channel != "app":
+        return True
+    from apps.router.push_views import eligible_device_tokens
+
+    return eligible_device_tokens(tenant.user).filter(asks__gte=1).exists()
+
+
 def _build_summary_text(
     items: list[PendingExtraction],
     task_actions: list | None = None,
     entity_map: dict | None = None,
+    proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> str:
     """Channel-agnostic plain-text summary of tonight's extractions + reconciliation.
 
     Shared by the Telegram deliverer and the iOS/app proactive delivery. The
-    interactive Remove/Undo affordances are channel-specific (Telegram inline
-    keyboard / LINE postback) and are added by those deliverers; the app shows
-    the same content as plain text.
+    interactive affordances are channel-specific (Telegram inline keyboard /
+    LINE postback) and are added by those deliverers; the app shows the same
+    content as plain text and the user answers in Horizons.
     """
-    task_actions = task_actions or []
-    lines: list[str] = []
+    sections: list[str] = []
+    if proposals:
+        lines = [_proposal_line(p, entity_map) for p in proposals]
+        sections.append("From today's notes, want me to add these?\n\n" + "\n".join(lines))
+    if changes:
+        lines = [_change_line(c, entity_map) for c in changes]
+        sections.append("Want me to change these?\n\n" + "\n".join(lines))
     if items:
-        lines.append("From today's notes, I added:\n")
-        for p in items:
-            emoji = _KIND_EMOJI.get(p.kind, "•")
-            ptext = rehydrate_text(p.text, entity_map) if entity_map else p.text
-            lines.append(f"{emoji} {ptext}")
+        lines = [
+            f"{_KIND_EMOJI.get(p.kind, '•')} {rehydrate_text(p.text, entity_map) if entity_map else p.text}"
+            for p in items
+        ]
+        sections.append("From today's notes, I added:\n\n" + "\n".join(lines))
     if task_actions:
-        if lines:
-            lines.append("")
-        lines.append("From today's journal, I also updated:\n")
-        for a in task_actions:
-            lines.append(_format_task_action_line(a, entity_map))
-    return "\n".join(lines)
+        lines = [_format_task_action_line(a, entity_map) for a in task_actions]
+        sections.append("From today's journal, I also updated:\n\n" + "\n".join(lines))
+    return "\n\n".join(sections)
 
 
 def _deliver_summary_telegram(
@@ -391,21 +452,45 @@ def _deliver_summary_telegram(
     items: list[PendingExtraction],
     task_actions: list | None = None,
     entity_map: dict | None = None,
+    proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> None:
-    """Send ONE summary message with per-item Remove buttons.
+    """Send ONE summary message: Add / Not now per proposal, Remove per added item.
 
     When ``task_actions`` is non-empty (reconciliation deltas applied),
     they're rendered below the net-new extractions with their own
     ``task_action:undo:<id>`` callback prefix.
     """
 
+    from apps.journal.suggestions import change_copy
+
     task_actions = task_actions or []
-    if not (items or task_actions):
+    proposals = proposals or []
+    changes = changes or []
+    if not (items or task_actions or proposals or changes):
         return
 
     # Buttons are Telegram-specific (inline keyboard); the text body is shared
     # with the iOS/app delivery via _build_summary_text.
     buttons: list[list[dict]] = []
+    for p in proposals:
+        ptext = rehydrate_text(p.text, entity_map) if entity_map else p.text
+        buttons.append(
+            [
+                {"text": f"Add: {ptext[:30]}", "callback_data": f"extract:approve_{p.kind}:{p.id}"},
+                {"text": "Not now", "callback_data": f"extract:dismiss:{p.id}"},
+            ]
+        )
+    for c in changes:
+        title = (c.task or c.goal).title
+        if entity_map:
+            title = rehydrate_text(title, entity_map)
+        buttons.append(
+            [
+                {"text": f"{change_copy(c.kind)[1]}: {title[:24]}", "callback_data": f"task_action:approve:{c.id}"},
+                {"text": "Not now", "callback_data": f"task_action:dismiss:{c.id}"},
+            ]
+        )
     for p in items:
         ptext = rehydrate_text(p.text, entity_map) if entity_map else p.text
         buttons.append([{"text": f"Remove: {ptext[:30]}", "callback_data": f"extract:undo_{p.kind}:{p.id}"}])
@@ -413,15 +498,22 @@ def _deliver_summary_telegram(
         action_line = _format_task_action_line(a, entity_map)
         buttons.append([{"text": f"Undo: {action_line[:30]}", "callback_data": f"task_action:undo:{a.id}"}])
 
-    text = _build_summary_text(items, task_actions, entity_map) + "\n\nTap Remove/Undo to revert any item."
+    text = _build_summary_text(items, task_actions, entity_map, proposals, changes)
+    if items or task_actions:
+        text += "\n\nTap Remove/Undo to revert any item."
 
     msg_id = _send_telegram_with_buttons(bot_token, chat_id, text, buttons)
     if msg_id:
         msg_id_str = str(msg_id)
-        if items:
-            for p in items:
+        extractions = [*proposals, *items]
+        if extractions:
+            for p in extractions:
                 p.telegram_message_id = msg_id_str
-            PendingExtraction.objects.bulk_update(items, ["telegram_message_id"])
+            PendingExtraction.objects.bulk_update(extractions, ["telegram_message_id"])
+        if changes:
+            for c in changes:
+                c.telegram_message_id = msg_id_str
+            type(changes[0]).objects.bulk_update(changes, ["telegram_message_id"])
         if task_actions:
             for a in task_actions:
                 a.telegram_message_id = msg_id_str
@@ -431,17 +523,53 @@ def _deliver_summary_telegram(
 # ── LINE delivery ────────────────────────────────────────────────────────────
 
 
+def _line_bubble(text: str, buttons: list[tuple[str, str, str]], *, background: str) -> dict:
+    """One carousel card. ``buttons`` are ``(label, postback data, display text)``."""
+    return {
+        "type": "bubble",
+        "size": "kilo",
+        "styles": {
+            "body": {"backgroundColor": background},
+            "footer": {"backgroundColor": background},
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "paddingAll": "16px",
+            "contents": [{"type": "text", "text": text, "wrap": True, "size": "sm", "color": "#12232c"}],
+        },
+        "footer": {
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "paddingAll": "12px",
+            "paddingTop": "0px",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "action": {"type": "postback", "label": label, "data": data, "displayText": display},
+                }
+                for label, data, display in buttons
+            ],
+        },
+    }
+
+
 def _deliver_summary_line(
     channel_token: str,
     line_user_id: str,
     items: list[PendingExtraction],
     task_actions: list | None = None,
     entity_map: dict | None = None,
+    proposals: list[PendingExtraction] | None = None,
+    changes: list | None = None,
 ) -> bool:
-    """Send a Flex Message carousel — one bubble per item with a Remove/Undo button.
+    """Send a Flex Message carousel — one bubble per item.
 
-    Reconciliation deltas (task_actions) render as additional bubbles in the
-    same carousel with their own ``task_action:undo:<id>`` postback prefix.
+    Proposals carry Add / Not now, added items Remove, and reconciliation deltas
+    (task_actions) Undo via their own ``task_action:undo:<id>`` postback prefix.
     Returns True if delivery succeeded, False otherwise.
     """
     from apps.common.eval_sink import blocks_real_transport_for_identifier
@@ -449,119 +577,58 @@ def _deliver_summary_line(
     if blocks_real_transport_for_identifier("line", line_user_id):
         return False
 
-    task_actions = task_actions or []
-    kind_emoji = {"lesson": "💡", "goal": "🎯", "task": "✅"}
-    bubbles = []
-
     # LINE Flex text renders no markdown — strip inline markers so extracted
     # item text never shows raw **bold**/[links] on the card.
+    from apps.journal.suggestions import change_copy
     from apps.router.line_flex import _strip_md_inline
 
-    # LINE carousel max is 10 bubbles total — prioritise extractions, fill
-    # remainder with reconciliation actions
-    remaining = 10
-    items_to_send = items[:remaining]
-    remaining -= len(items_to_send)
-    actions_to_send = task_actions[:remaining]
-
-    for p in items_to_send:
-        emoji = kind_emoji.get(p.kind, "•")
-        ptext = rehydrate_text(p.text, entity_map) if entity_map else p.text
-        # LINE Flex renders no markdown — strip inline markers from item text.
-        ptext = _strip_md_inline(ptext)
-        undo_action = f"undo_{p.kind}"
-        label = re.sub(r"^[^\w]*", "", "Remove").strip()[:20]
+    proposals = proposals or []
+    bubbles = []
+    for p in proposals:
+        line = _strip_md_inline(_proposal_line(p, entity_map))
         bubbles.append(
-            {
-                "type": "bubble",
-                "size": "kilo",
-                "styles": {
-                    "body": {"backgroundColor": "#f6f4ee"},
-                    "footer": {"backgroundColor": "#f6f4ee"},
-                },
-                "body": {
-                    "type": "box",
-                    "layout": "vertical",
-                    "paddingAll": "16px",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": f"{emoji} {ptext[:120]}",
-                            "wrap": True,
-                            "size": "sm",
-                            "color": "#12232c",
-                        }
-                    ],
-                },
-                "footer": {
-                    "type": "box",
-                    "layout": "horizontal",
-                    "spacing": "sm",
-                    "paddingAll": "12px",
-                    "paddingTop": "0px",
-                    "contents": [
-                        {
-                            "type": "button",
-                            "style": "secondary",
-                            "height": "sm",
-                            "action": {
-                                "type": "postback",
-                                "label": label,
-                                "data": f"extract:{undo_action}:{p.id}",
-                                "displayText": f"Remove: {ptext[:30]}",
-                            },
-                        }
-                    ],
-                },
-            }
+            _line_bubble(
+                f"Add this? {line}"[:160],
+                [
+                    ("Add", f"extract:approve_{p.kind}:{p.id}", f"Add: {line[:30]}"),
+                    ("Not now", f"extract:dismiss:{p.id}", f"Not now: {line[:30]}"),
+                ],
+                background="#f6f4ee",
+            )
         )
-
-    for a in actions_to_send:
+    for c in changes or []:
+        line = _strip_md_inline(_change_line(c, entity_map))
+        bubbles.append(
+            _line_bubble(
+                line[:160],
+                [
+                    (change_copy(c.kind)[1], f"task_action:approve:{c.id}", f"Yes: {line[:30]}"),
+                    ("Not now", f"task_action:dismiss:{c.id}", f"Not now: {line[:30]}"),
+                ],
+                background="#f0eef9",
+            )
+        )
+    for p in items:
+        ptext = _strip_md_inline(rehydrate_text(p.text, entity_map) if entity_map else p.text)
+        bubbles.append(
+            _line_bubble(
+                f"{_KIND_EMOJI.get(p.kind, '•')} {ptext[:120]}",
+                [("Remove", f"extract:undo_{p.kind}:{p.id}", f"Remove: {ptext[:30]}")],
+                background="#f6f4ee",
+            )
+        )
+    for a in task_actions or []:
         line = _strip_md_inline(_format_task_action_line(a, entity_map))
         bubbles.append(
-            {
-                "type": "bubble",
-                "size": "kilo",
-                "styles": {
-                    "body": {"backgroundColor": "#f0eef9"},
-                    "footer": {"backgroundColor": "#f0eef9"},
-                },
-                "body": {
-                    "type": "box",
-                    "layout": "vertical",
-                    "paddingAll": "16px",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": line[:120],
-                            "wrap": True,
-                            "size": "sm",
-                            "color": "#12232c",
-                        }
-                    ],
-                },
-                "footer": {
-                    "type": "box",
-                    "layout": "horizontal",
-                    "spacing": "sm",
-                    "paddingAll": "12px",
-                    "paddingTop": "0px",
-                    "contents": [
-                        {
-                            "type": "button",
-                            "style": "secondary",
-                            "height": "sm",
-                            "action": {
-                                "type": "postback",
-                                "label": "Undo",
-                                "data": f"task_action:undo:{a.id}",
-                                "displayText": f"Undo: {line[:30]}",
-                            },
-                        }
-                    ],
-                },
-            }
+            _line_bubble(
+                line[:120],
+                [("Undo", f"task_action:undo:{a.id}", f"Undo: {line[:30]}")],
+                background="#f0eef9",
+            )
         )
+    # LINE carousels hold at most 10 bubbles. Questions come first; any that
+    # don't fit are still waiting in Horizons.
+    bubbles = bubbles[:10]
 
     if not bubbles:
         return True
@@ -574,7 +641,11 @@ def _deliver_summary_line(
                 "messages": [
                     {
                         "type": "flex",
-                        "altText": "From today's notes, I added some items. Tap to undo.",
+                        "altText": (
+                            "From today's notes, I have some questions for you."
+                            if proposals or changes
+                            else "From today's notes, I added some items. Tap to undo."
+                        ),
                         "contents": {"type": "carousel", "contents": bubbles},
                     }
                 ],
@@ -610,9 +681,11 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
     For tenants with ``experimental_typed_journal_lifecycle`` on, the LLM
     is given today's journal *plus* the tenant's open Tasks + active
     Goals; its response carries both net-new extractions (lessons /
-    goals / tasks) and reconciliation deltas
-    (task_updates / subtasks_added / goal_updates) that get applied via
+    goals / tasks / subtasks) and reconciliation deltas
+    (task_updates / goal_updates) that get applied via
     typed-model mutations and recorded as ``PendingTaskAction`` rows.
+
+    Net-new goals, tasks and subtasks are left PENDING for the user to accept.
 
     Returns: {"lessons": n, "goals": n, "tasks": n, "task_actions": n, "skipped": reason|None}
     """
@@ -620,7 +693,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
     # stripped by the lint-on-Edit hook when added in a separate patch
     # from their first usage. Keeping them local mirrors the existing
     # pattern for embed_daily_note / run_agenda_hint_pass below.
-    from apps.journal.reconciliation import gather_reconciliation_context
+    from apps.journal.reconciliation import gather_reconciliation_context, resolve_subtask_proposal
 
     today = date.today()
     reconciling = bool(getattr(tenant, "experimental_typed_journal_lifecycle", False))
@@ -705,6 +778,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
     now = timezone.now()
     counts = {"lessons": 0, "goals": 0, "tasks": 0}
     added_items: list[PendingExtraction] = []
+    proposals: list[PendingExtraction] = []
 
     # Process lessons — auto-add immediately
     for item in extracted.get("lessons", []):
@@ -736,7 +810,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
         added_items.append(pending)
         counts["lessons"] += 1
 
-    # Process goals — auto-add immediately
+    # Process goals — propose, never add: the user says yes or no
     for item in extracted.get("goals", []):
         text = (item.get("text") or "").strip()
         if not text or len(text) < 20:
@@ -752,23 +826,20 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
             text=text,
             confidence=item.get("confidence", "medium"),
             expires_at=expires_at,
-            status=PendingExtraction.Status.APPROVED,
-            resolved_at=now,
             source_date=today,
         )
-        _approve_goal(pending)
-        added_items.append(pending)
+        proposals.append(pending)
         counts["goals"] += 1
 
-    # Process tasks — auto-add immediately
+    # Process tasks — propose, never add
     for item in extracted.get("tasks", []):
         text = (item.get("text") or "").strip()
         if not text or len(text) < 10:
             continue
         if _is_duplicate(tenant, PendingExtraction.Kind.TASK, text):
             continue
-        if find_duplicate_task(tenant, text, now=now) is not None:
-            continue  # already a typed task (open or recently closed) — don't resurrect
+        if find_duplicate_task(tenant, text, now=now, match_all_deferred=True) is not None:
+            continue  # already a typed task (open, recently closed, or postponed) — don't resurrect
         pending = _create_pending_extraction(
             tenant=tenant,
             seam="journal.pending_extraction.task.background",
@@ -776,17 +847,13 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
             text=text,
             confidence=item.get("confidence", "medium"),
             expires_at=expires_at,
-            status=PendingExtraction.Status.APPROVED,
-            resolved_at=now,
             source_date=today,
         )
-        _approve_task(pending)
-        added_items.append(pending)
+        proposals.append(pending)
         counts["tasks"] += 1
 
-    # Purpose hypotheses — a North Star proposal. UNLIKE goals/tasks these are
-    # NOT auto-added: a direction the user hasn't endorsed must not become a
-    # fact. At most one per night, cross-pillar evidence required, and kept
+    # Purpose hypotheses — a North Star proposal. A direction the user hasn't
+    # endorsed must not become a fact. At most one per night, cross-pillar evidence required, and kept
     # sparse (~1/week) via _recent_purpose_card_exists. Lands as a PENDING card
     # the user confirms/edits/rejects on the Horizons page — approval creates a
     # confirmed Purpose (see ExtractionApproveView + _approve_purpose).
@@ -815,26 +882,75 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
         break
     counts["purpose_hypotheses"] = purpose_cards
 
-    # Reconciliation deltas — typed-lifecycle tenants only. Apply state
-    # changes the LLM proposed against existing open Tasks / active Goals
-    # and record each one as a PendingTaskAction for undo from the
-    # morning summary.
+    # Reconciliation deltas — typed-lifecycle tenants only. Ask before changing an
+    # existing Task / Goal; where the user has no way to answer, apply the change
+    # and list it in the summary with undo.
     task_actions = []
+    changes = []
     if reconciling:
-        from apps.journal.reconciliation import apply_reconciliation_deltas
+        from apps.journal.reconciliation import apply_reconciliation_deltas, propose_reconciliation_deltas
 
-        task_actions = apply_reconciliation_deltas(tenant=tenant, deltas=extracted, source_date=today)
+        if _can_ask_about_changes(tenant, channel):
+            changes = propose_reconciliation_deltas(
+                tenant=tenant, deltas=extracted, source_date=today, expires_at=expires_at
+            )
+        else:
+            task_actions = apply_reconciliation_deltas(tenant=tenant, deltas=extracted, source_date=today)
+        # Don't offer a new step for a task tonight's note may close or postpone.
+        moving = {c.task_id for c in changes if c.kind != PendingTaskAction.Kind.TASK_PROGRESS}
+
+        # Steps under an existing task.
+        for entry in extracted.get("subtasks_added") or []:
+            if not isinstance(entry, dict):
+                continue
+            resolved = resolve_subtask_proposal(
+                tenant=tenant,
+                parent_task_id=str(entry.get("parent_task_id") or ""),
+                title=str(entry.get("title") or ""),
+            )
+            if resolved is None:
+                continue
+            parent, title = resolved
+            if parent.id in moving:
+                continue
+            if _is_duplicate(tenant, PendingExtraction.Kind.TASK, title):
+                continue
+            proposals.append(
+                _create_pending_extraction(
+                    tenant=tenant,
+                    seam="journal.pending_extraction.subtask.background",
+                    kind=PendingExtraction.Kind.TASK,
+                    text=title,
+                    parent_task=parent,
+                    expires_at=expires_at,
+                    source_date=today,
+                )
+            )
+            counts["tasks"] += 1
     counts["task_actions"] = len(task_actions)
+    counts["task_questions"] = len(changes)
 
     # Send ONE summary message — extractions + reconciliation actions in a single payload
-    if added_items or task_actions:
+    if added_items or task_actions or proposals or changes:
         if channel == "telegram":
             _deliver_summary_telegram(
-                channel_token, recipient_id, added_items, task_actions=task_actions, entity_map=tenant.pii_entity_map
+                channel_token,
+                recipient_id,
+                added_items,
+                task_actions=task_actions,
+                entity_map=tenant.pii_entity_map,
+                proposals=proposals,
+                changes=changes,
             )
         elif channel == "line":
             ok = _deliver_summary_line(
-                channel_token, recipient_id, added_items, task_actions=task_actions, entity_map=tenant.pii_entity_map
+                channel_token,
+                recipient_id,
+                added_items,
+                task_actions=task_actions,
+                entity_map=tenant.pii_entity_map,
+                proposals=proposals,
+                changes=changes,
             )
             if not ok:
                 # Fallback to Telegram if LINE delivery fails
@@ -845,16 +961,26 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                         "extraction: LINE failed, falling back to Telegram for tenant %s", str(tenant.id)[:8]
                     )
                     _deliver_summary_telegram(
-                        bot_token, chat_id, added_items, task_actions=task_actions, entity_map=tenant.pii_entity_map
+                        bot_token,
+                        chat_id,
+                        added_items,
+                        task_actions=task_actions,
+                        entity_map=tenant.pii_entity_map,
+                        proposals=proposals,
+                        changes=changes,
                     )
                 elif not telegram_inbound_enabled():
                     channel = "app"
         if channel == "app":
-            # iOS/web app: no inline buttons — deliver the same content as a
-            # proactive message. record_proactive_outbound writes the ?since=
-            # feed row AND fires the APNs wake-push (fail-soft, off-thread).
+            # Deliver as a proactive message. record_proactive_outbound writes the
+            # ?since= feed row AND fires the APNs wake-push (fail-soft, off-thread).
+            # A build that can draw the suggestions card gets the questions on it;
+            # older ones get them listed, to answer in Horizons.
+            from apps.router.panels import SUGGESTIONS_PANEL
             from apps.router.proactive_context import record_proactive_outbound
 
+            card = bool(proposals or changes) and _can_ask_about_changes(tenant, "app")
+            summary = _app_message(added_items, task_actions, proposals, changes, card=card)
             record_proactive_outbound(
                 tenant=tenant,
                 channel="app",
@@ -864,7 +990,8 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
                 # keeps ProactiveOutbound.message_text real-name-free.
                 # record_proactive_outbound rehydrates for the owner-facing iOS
                 # push and the ?since= feed rehydrates on read.
-                message_text=_build_summary_text(added_items, task_actions, entity_map=None),
+                message_text=summary,
+                panels=[{"kind": SUGGESTIONS_PANEL, "params": {"day": today.isoformat()}}] if card else None,
                 job_name="nightly_extraction",
             )
         elif channel not in {"telegram", "line"}:  # No delivery surface or explicit eval sink
@@ -885,7 +1012,7 @@ def run_extraction_for_tenant(tenant: Tenant) -> dict:
         )
 
     logger.info(
-        "extraction: tenant=%s added lessons=%d goals=%d tasks=%d task_actions=%d channel=%s",
+        "extraction: tenant=%s added lessons=%d proposed goals=%d tasks=%d applied task_actions=%d channel=%s",
         str(tenant.id)[:8],
         counts["lessons"],
         counts["goals"],

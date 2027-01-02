@@ -9,6 +9,7 @@ Django template variables:
   - {{ cap_dollars }}    — e.g. "$5.00"
   - {{ used_pct }}       — integer percentage 0-100
   - {{ reset_date }}     — e.g. "June 1, 2026"
+  - {{ telegram_available }} — whether people can chat through Telegram now
 
 Inherits the privacy_rotation_2026 template's Outlook-compatibility
 strategy: MSO conditional gradient fallback, web-font progressive
@@ -154,7 +155,7 @@ Tested width: 600px. Mobile breakpoint: 600px.
                 What counts toward this
               </p>
               <p style="margin: 0 0 14px 0; font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif; font-size: 13px; line-height: 1.65; color: rgba(226,232,240,0.62);">
-                Conversations with your assistant — Telegram, LINE, or the web dashboard — plus scheduled turns like the morning briefing and evening check-in.
+                Conversations with your assistant — in the NBHD app, on the web, or in {% if telegram_available %}Telegram or LINE{% else %}LINE{% endif %} — plus scheduled turns like the morning briefing and evening check-in.
               </p>
               <p style="margin: 0; font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif; font-size: 13px; line-height: 1.65; color: rgba(226,232,240,0.62);">
                 If you've connected your own <span style="color: rgba(226,232,240,0.92);">Claude</span> subscription, those turns run on your own plan and don't count toward this number.

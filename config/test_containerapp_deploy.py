@@ -218,6 +218,10 @@ class PrepareContainerAppDeploymentTests(SimpleTestCase):
                 next(item for item in container["env"] if item["name"] == "PII_PROVISIONAL_TENANT_IDS")["value"],
                 "",
             )
+            self.assertEqual(
+                next(item for item in container["env"] if item["name"] == "PII_NOTE_NAMES_TENANT_IDS")["value"],
+                "",
+            )
 
     def test_ci_deploy_applies_the_prepared_readiness_spec(self):
         workflow = (Path(__file__).parents[1] / ".github/workflows/ci-cd.yml").read_text()
@@ -240,6 +244,8 @@ class PrepareContainerAppDeploymentTests(SimpleTestCase):
         self.assertIn("--pii-detector-engine ${{ env.PII_DETECTOR_ENGINE }}", workflow)
         self.assertIn("--pii-detector-transport ${{ env.PII_DETECTOR_TRANSPORT }}", workflow)
         self.assertIn("--pii-provisional-tenant-ids ${{ env.PII_PROVISIONAL_TENANT_IDS }}", workflow)
+        self.assertIn("PII_NOTE_NAMES_TENANT_IDS: ${{ vars.PII_NOTE_NAMES_TENANT_IDS || '", workflow)
+        self.assertIn("--pii-note-names-tenant-ids ${{ env.PII_NOTE_NAMES_TENANT_IDS }}", workflow)
 
         dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text()
         self.assertIn(

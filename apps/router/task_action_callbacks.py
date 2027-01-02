@@ -8,7 +8,10 @@ This module routes that button press back to
 ``apps.journal.reconciliation.undo_task_action`` and edits the channel
 message accordingly.
 
-Callback data format:  ``task_action:undo:<action_id>``
+Changes that are asked about first carry Yes / Not now instead, routed through
+``apps.journal.suggestions`` so the answer is shared with Chat and Horizons.
+
+Callback data format:  ``task_action:<undo|approve|dismiss>:<action_id>``
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from django.utils import timezone
 from apps.common.eval_sink import blocks_real_transport_for_identifier
 from apps.journal.models import PendingTaskAction
 from apps.journal.reconciliation import undo_task_action
+from apps.router.extraction_callbacks import drop_button_row
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,17 @@ def _label_for(action: PendingTaskAction) -> str:
     return str(action.id)[:8]
 
 
+def _answer(action: PendingTaskAction, verb: str) -> tuple[bool, str]:
+    """Answer a proposed change. Returns ``(ok, outcome)`` for the user."""
+    from apps.journal.suggestions import CHANGE, SuggestionError, answer_suggestion
+
+    try:
+        suggestion = answer_suggestion(action.tenant, CHANGE, action.id, verb)
+    except SuggestionError:
+        return False, "Something went wrong — try again"
+    return (True, suggestion["outcome"]) if suggestion else (False, "Not found")
+
+
 def handle_task_action_callback(update: dict, tenant: Tenant) -> JsonResponse:
     """Telegram callback-query handler for ``task_action:undo:<id>``."""
     callback_query = update["callback_query"]
@@ -78,13 +93,21 @@ def handle_task_action_callback(update: dict, tenant: Tenant) -> JsonResponse:
     message_id = callback_query["message"]["message_id"]
 
     parts = callback_data.split(":")
-    if len(parts) != 3 or parts[1] != "undo":
+    if len(parts) != 3 or parts[1] not in ("undo", "approve", "dismiss"):
         return _answer_callback(callback_id, "Invalid action")
 
-    _, _action, action_id = parts
+    _, verb, action_id = parts
     action = _resolve_action(tenant, action_id)
     if action is None:
         return _answer_callback(callback_id, "Not found")
+
+    if verb != "undo":
+        ok, outcome = _answer(action, verb)
+        if ok and not drop_button_row(callback_query, action_id):
+            from apps.pii.redactor import rehydrate_for_tenant
+
+            _edit_message(chat_id, message_id, f"{rehydrate_for_tenant(tenant, _label_for(action))} — {outcome}")
+        return _answer_callback(callback_id, outcome)
 
     if action.status == PendingTaskAction.Status.UNDONE:
         return _answer_callback(callback_id, "Already undone")
@@ -110,7 +133,8 @@ def handle_task_action_callback(update: dict, tenant: Tenant) -> JsonResponse:
     action.resolved_at = timezone.now()
     action.save(update_fields=["status", "resolved_at"])
 
-    _edit_message(chat_id, message_id, f"~{label}~ — undone")
+    if not drop_button_row(callback_query, action_id):
+        _edit_message(chat_id, message_id, f"~{label}~ — undone")
     return _answer_callback(callback_id, "Undone!")
 
 
@@ -122,13 +146,17 @@ def handle_task_action_postback_line(tenant: Tenant, data: str) -> tuple[bool, s
     follow-up status bubble.
     """
     parts = data.split(":")
-    if len(parts) != 3 or parts[1] != "undo":
+    if len(parts) != 3 or parts[1] not in ("undo", "approve", "dismiss"):
         return False, "Invalid action"
 
-    _, _action, action_id = parts
+    _, verb, action_id = parts
     action = _resolve_action(tenant, action_id)
     if action is None:
         return False, "Not found"
+
+    if verb != "undo":
+        ok, outcome = _answer(action, verb)
+        return ok, f"{outcome}: {_label_for(action)}" if ok else outcome
 
     if action.status == PendingTaskAction.Status.UNDONE:
         return True, "👍 Already undone!"

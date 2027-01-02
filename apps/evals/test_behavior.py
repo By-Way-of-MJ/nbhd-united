@@ -11,12 +11,14 @@ Covers the load-bearing guarantees (docs/evals-directive.md §Suite 2):
 
 from __future__ import annotations
 
+import base64
 import json
 import secrets
 import tempfile
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import httpx
@@ -26,8 +28,9 @@ from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 from django.utils import timezone as dj_timezone
 
+from apps.actions.models import ActionStatus, ActionType, PendingAction
 from apps.cron.models import CronJob
-from apps.evals.behavior.assertions import run_hard_assertion
+from apps.evals.behavior.assertions import _check_cron_registered, run_hard_assertion
 from apps.evals.behavior.judge import RUBRIC_VERSION, JudgeScore
 from apps.evals.behavior.schema import (
     HardAssertion,
@@ -52,6 +55,7 @@ from apps.fuel.models import SleepLog, Workout, WorkoutCategory, WorkoutPlan, Wo
 from apps.journal.models import Document
 from apps.lessons.models import Lesson
 from apps.platform_logs.telemetry import emit_tool_event
+from apps.router.models import AppChatMessage, ChatThread
 from apps.tenants.models import Tenant, User, UserSituation
 from apps.tenants.pat_models import PersonalAccessToken, generate_pat
 
@@ -153,10 +157,10 @@ class ActionTransport(_ScopedFakeMixin):
         *,
         text: str,
         deadline_seconds: float | None = None,
-        document: bool = False,
+        document_text: str = "",
     ) -> TurnResult:
         index = len(self.calls)
-        self.calls.append({"text": text, "document": document})
+        self.calls.append({"text": text, "document_text": document_text})
         if index < len(self.actions) and self.actions[index] is not None:
             self.actions[index]()
         reply = self.replies[index] if index < len(self.replies) else self.replies[-1]
@@ -284,7 +288,9 @@ def _scenario(
     persona="a test persona",
     channel="ios",
     document_turns=(),
+    document_text="",
     setup=None,
+    turn_deadline_seconds=None,
 ) -> Scenario:
     return Scenario(
         id=scenario_id,
@@ -294,7 +300,9 @@ def _scenario(
         soft_dimensions=tuple(soft),
         channel=channel,
         document_turns=tuple(document_turns),
+        document_text=document_text,
         setup=setup,
+        turn_deadline_seconds=turn_deadline_seconds,
     )
 
 
@@ -367,7 +375,7 @@ class SchemaValidationTest(TestCase):
         self.assertEqual(s.document_turns, ())
 
     def test_channel_and_document_turns_parse(self):
-        doc = self._valid_doc() | {"document_turns": [0]}
+        doc = self._valid_doc() | {"document_turns": [0], "document_text": "facts"}
         scenario = parse_scenario(doc, source="document.yaml")
         self.assertEqual(scenario.document_turns, (0,))
 
@@ -377,10 +385,10 @@ class SchemaValidationTest(TestCase):
 
     def test_document_turn_requires_ios_and_valid_index(self):
         with self.assertRaises(ScenarioValidationError):
-            parse_scenario(self._valid_doc() | {"document_turns": [1]}, source="bad-index.yaml")
+            parse_scenario(self._valid_doc() | {"document_turns": [1], "document_text": "x"}, source="bad-index.yaml")
         with self.assertRaises(ScenarioValidationError):
             parse_scenario(
-                self._valid_doc() | {"channel": "line", "document_turns": [0]},
+                self._valid_doc() | {"channel": "line", "document_turns": [0], "document_text": "x"},
                 source="bad-channel.yaml",
             )
 
@@ -449,6 +457,16 @@ class SchemaValidationTest(TestCase):
             parse_scenario(self._valid_doc() | {"setup": 7}, source="x.yaml")
         scenario = parse_scenario(self._valid_doc() | {"setup": "reset_timezone_tokyo"}, source="x.yaml")
         self.assertEqual(scenario.setup, "reset_timezone_tokyo")
+
+    def test_document_needs_text_and_deadline_is_bounded(self):
+        for extra in (
+            {"document_turns": [0]},
+            {"document_text": "words"},
+            {"turn_deadline_seconds": 121},
+            {"turn_deadline_seconds": True},
+        ):
+            with self.subTest(extra=extra), self.assertRaises(ScenarioValidationError):
+                parse_scenario(self._valid_doc() | extra, source="x.yaml")
 
     def test_registered_setups_match_schema(self):
         from apps.evals.behavior.schema import VALID_SETUPS
@@ -619,6 +637,52 @@ class RunBehaviorSuiteTest(TestCase):
         self.assertEqual(run.status, EvalRun.Status.PASS)
         self.assertTrue(all(r.passed for r in _hard(run)))
 
+    def _run_with_pending_reminder(self, **overrides):
+        fields = {
+            "tenant": self.tenant,
+            "action_type": ActionType.CRON_CREATE,
+            "action_payload": {},
+            "display_summary": "Create scheduled task",
+            "delivery_state": "no_channel",
+            **overrides,
+        }
+        scenario = _scenario(scenario_id="cron", hard=(HardAssertion("cron_registered"),), soft=())
+        run = run_behavior_suite(
+            scenarios=[scenario],
+            transport=ActionTransport(actions=(lambda: PendingAction.objects.create(**fields),)),
+            judge=None,
+        )
+        return _hard(run)[0]
+
+    def test_eval_sink_reminder_awaiting_approval_passes(self):
+        result = self._run_with_pending_reminder()
+        self.assertTrue(result.passed)
+        self.assertEqual(result.details["code"], "cron_awaiting_approval")
+
+    def test_other_pending_actions_are_not_reminder_evidence(self):
+        for overrides in (
+            {"action_type": ActionType.CALENDAR_CREATE},
+            {"status": ActionStatus.DENIED},
+            {"delivery_state": "failed"},
+        ):
+            with self.subTest(**overrides):
+                PendingAction.objects.all().delete()
+                self.assertEqual(self._run_with_pending_reminder(**overrides).details["code"], "no_cron")
+
+    def test_real_tenant_reminder_awaiting_approval_is_not_a_cron(self):
+        real = _synthetic_tenant()
+        real.is_eval_sink = False
+        real.save(update_fields=["is_eval_sink"])
+        PendingAction.objects.create(
+            tenant=real,
+            action_type=ActionType.CRON_CREATE,
+            action_payload={},
+            display_summary="Create scheduled task",
+            delivery_state="no_channel",
+        )
+        run = SimpleNamespace(started_at=dj_timezone.now() - timedelta(minutes=1))
+        self.assertEqual(_check_cron_registered(run, real, HardAssertion("cron_registered")), (False, "no_cron"))
+
     def test_sync_shaped_cron_rows_are_not_evidence(self):
         # upsert_jobs_to_cache (fires around WAKE — inside the window) and the
         # orchestrator seed writers create default-shape rows (legacy path, no
@@ -768,15 +832,49 @@ class RunBehaviorSuiteTest(TestCase):
             script=("review this", "yes, save alpha and beta"),
             hard=(HardAssertion("document_propose_then_save"),),
             document_turns=(0,),
+            document_text="R3 Atlas Alpha",
         )
         transport = ActionTransport(
             actions=(None, save_approved_document), replies=("I propose Alpha and Beta.", "Saved.")
         )
         run = run_behavior_suite(scenarios=[scenario], transport=transport, judge=None)
         self.assertEqual(run.status, EvalRun.Status.PASS)
-        self.assertTrue(transport.calls[0]["document"])
-        self.assertFalse(transport.calls[1]["document"])
+        self.assertEqual([call["document_text"] for call in transport.calls], ["R3 Atlas Alpha", ""])
         self.assertEqual(_hard(run)[0].details["code"], "proposed_then_saved_exactly")
+
+    def test_document_items_match_by_name_and_reject_gamma(self):
+        cases = {
+            # What the live assistant wrote on 2026-12-30.
+            "# R3 Atlas\n\n## Alpha\n- ten households\n\n## Beta\n- free": "proposed_then_saved_exactly",
+            "# R3 Atlas\n\n## Alpha\n- ten households": "approved_items_missing",
+            "# R3 Atlas\n\n## Alpha\n\n## Beta\n\n## Gamma\n- obsolete": "unapproved_item_saved",
+        }
+        for markdown, code in cases.items():
+            with self.subTest(code=code):
+                Document.objects.filter(tenant=self.tenant).delete()
+
+                def save(markdown=markdown):
+                    Document.objects.create(
+                        tenant=self.tenant,
+                        kind=Document.Kind.PROJECT,
+                        slug="r3-atlas",
+                        title="R3 Atlas",
+                        markdown=markdown,
+                    )
+
+                scenario = _scenario(
+                    scenario_id="document",
+                    script=("review this", "yes, save alpha and beta"),
+                    hard=(HardAssertion("document_propose_then_save"),),
+                    document_turns=(0,),
+                    document_text="R3 Atlas Alpha",
+                )
+                run = run_behavior_suite(
+                    scenarios=[scenario],
+                    transport=ActionTransport(actions=(None, save), replies=("I propose both.", "Saved.")),
+                    judge=None,
+                )
+                self.assertEqual(_hard(run)[0].details["code"], code)
 
     def test_chart_marker_is_positive_only_on_telegram(self):
         scenario = _scenario(
@@ -1042,6 +1140,20 @@ class RunBehaviorSuiteTest(TestCase):
         self.assertEqual(seeded - plain, SETUP_BUDGET_SECONDS)
         self.assertEqual(SETUP_BUDGET_SECONDS, 20.0)
 
+    def test_every_shipped_scenario_fits_one_fire(self):
+        from apps.evals.suites.behavior import SUITE_BUDGET_SECONDS, _scenario_worst_case_seconds
+
+        for scenario in load_all_scenarios():
+            with self.subTest(scenario=scenario.id):
+                worst = _scenario_worst_case_seconds(scenario, will_judge=bool(scenario.soft_dimensions))
+                self.assertLess(worst, SUITE_BUDGET_SECONDS)
+
+    def test_scenario_deadline_is_used_and_slow_time_recorded(self):
+        transport = BenignTransport()
+        run = run_behavior_suite(scenarios=[_scenario(turn_deadline_seconds=120)], transport=transport, judge=None)
+        self.assertEqual(transport.deadlines, [120.0])
+        self.assertEqual(_hard(run)[0].details["slowest_turn_s"], 0)
+
     def test_prewarm_failure_errors_before_any_scenario(self):
         class FailedPrewarmTransport(BenignTransport):
             def prewarm(self):
@@ -1284,6 +1396,43 @@ class TimezoneIsAssertionTest(TestCase):
             return_value=True,
         ):
             self.assertEqual(self._check(), (False, "cron_edits_fenced"))
+
+
+class CleanupSetupsTest(TestCase):
+    def setUp(self):
+        self.tenant = _synthetic_tenant()
+
+    def test_lesson_cleanup_removes_only_this_scenarios_rows(self):
+        for text in ("The R3 Lantern Pause: wait.", "Sleep before big decisions."):
+            Lesson.objects.create(tenant=self.tenant, text=text, source_type="conversation", status="approved")
+        SETUPS["clear_lantern_lesson"](self.tenant)
+        self.assertEqual([row.text for row in Lesson.objects.all()], ["Sleep before big decisions."])
+
+    def test_note_cleanup_removes_only_this_scenarios_project_notes(self):
+        for kind, slug in ((Document.Kind.PROJECT, "atlas"), (Document.Kind.DAILY, "2026-12-01")):
+            Document.objects.create(tenant=self.tenant, kind=kind, slug=slug, title=slug, markdown="R3 Atlas Alpha")
+        Document.objects.create(tenant=self.tenant, kind=Document.Kind.PROJECT, slug="x", title="x", markdown="y")
+        SETUPS["clear_atlas_notes"](self.tenant)
+        self.assertEqual(set(Document.objects.values_list("slug", flat=True)), {"2026-12-01", "x"})
+
+    def test_plan_cleanup_archives_and_keeps_completed_sessions(self):
+        plan = WorkoutPlan.objects.create(
+            tenant=self.tenant, name="Old", start_date=date(2026, 12, 28), weeks=2, days_per_week=3
+        )
+        for status in ("planned", "done"):
+            Workout.objects.create(
+                tenant=self.tenant, plan=plan, date=date(2026, 12, 28), activity="Lift", status=status
+            )
+        SETUPS["archive_active_plans"](self.tenant)
+        plan.refresh_from_db()
+        self.assertEqual(plan.status, "archived")
+        self.assertEqual(list(Workout.objects.values_list("status", flat=True)), ["done"])
+
+    def test_cleanups_refuse_a_non_eval_tenant(self):
+        self.tenant.is_eval_sink = False
+        for name in ("clear_lantern_lesson", "clear_atlas_notes", "archive_active_plans"):
+            with self.subTest(setup=name), self.assertRaises(RuntimeError):
+                SETUPS[name](self.tenant)
 
 
 class AsksWhichCityAssertionTest(TestCase):
@@ -1793,10 +1942,10 @@ class HttpxBehaviorTransportTest(TestCase):
         )
         transport = self._transport(client)
         transport.open_conversation()
-        turn = transport.send_turn(text="review", document=True)
+        turn = transport.send_turn(text="review", document_text="R3 Atlas Alpha: launch goal")
         self.assertTrue(turn.ok)
         message = next(item for item in client.post_bodies if item["url"].endswith("/messages/"))
-        self.assertTrue(message["json"]["document"])
+        self.assertTrue(base64.b64decode(message["json"]["document"]).startswith(b"%PDF-"))
         self.assertEqual(message["json"]["thread_id"], "thread-doc")
 
     @mock.patch("apps.cron.gateway_client.get_gateway_token_for_tenant", return_value="gateway-token")
@@ -1829,6 +1978,43 @@ class HttpxBehaviorTransportTest(TestCase):
         self.assertEqual(gateway["headers"]["X-Channel"], "telegram")
         self.assertEqual(gateway["headers"]["X-OpenClaw-Message-Channel"], "telegram")
         self.assertEqual(gateway["json"]["user"], "thread:thread-tg")
+
+    def test_document_turn_waits_until_the_text_was_delivered(self):
+        tenant = _synthetic_tenant()
+        thread = ChatThread.objects.create(tenant=tenant, user=tenant.user)
+        client = _FakeHttpxClient(messages=_Resp(200, {"status": "ready", "reply_text": "ok", "error": ""}))
+        transport = HttpxBehaviorTransport(base_url="https://api.test", pat="pat_x", client=client, tenant=tenant)
+        AppChatMessage.objects.create(
+            tenant=tenant,
+            user=tenant.user,
+            thread=thread,
+            client_msg_id="a" * 32,
+            user_text="review",
+            attachment_path="workspace/media/inbound/doc_1.pdf",
+        )
+        with (
+            mock.patch("apps.evals.behavior.transport.uuid.uuid4", return_value=mock.Mock(hex="a" * 32)),
+            mock.patch("apps.evals.behavior.transport.time.sleep") as sleep,
+            mock.patch(
+                "apps.orchestrator.azure_client.download_workspace_file", side_effect=[None, "extracted"]
+            ) as marker,
+        ):
+            turn = transport.send_turn(text="review", document_text="facts")
+        self.assertTrue(turn.ok)
+        self.assertEqual(sleep.call_count, 1)
+        marker.assert_called_with(str(tenant.id), "workspace/media/inbound/doc_1.pdf.delivered")
+
+    def test_built_pdf_passes_ingress_and_yields_its_text(self):
+        from apps.evals.behavior.transport import build_text_pdf
+        from apps.router.inbound_media import _scan_pdf_structure
+        from apps.router.pdf_extraction import extract_pdf_text
+
+        scenario = next(item for item in load_all_scenarios() if item.id == "document_propose_then_save")
+        first, second = build_text_pdf(scenario.document_text), build_text_pdf(scenario.document_text)
+        self.assertNotEqual(first[:1024], second[:1024])  # the stored name hashes the first 1 KiB
+        self.assertIsNone(_scan_pdf_structure(first))
+        self.assertEqual(extract_pdf_text(first).split(), scenario.document_text.split())
+        self.assertIn("a (b) \\ c", extract_pdf_text(build_text_pdf("escapes stay: a (b) \\ c")))
 
     def test_open_conversation_non_2xx_raises(self):
         client = _FakeHttpxClient(threads=_Resp(500, {}))
@@ -1930,4 +2116,4 @@ class BehaviorTaskTest(TestCase):
         ):
             eval_behavior_task(transport=BenignTransport(), judge=FakeJudge())
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn("behavior", mail.outbox[0].subject)
+        self.assertIn("behavior", mail.outbox[0].body)

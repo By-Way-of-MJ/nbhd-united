@@ -133,6 +133,10 @@ chat waits for one run at most. `golden_check` proves batched and single answers
 match on the built image before every deploy. `PII_SHARED_BATCH_MAX=0` turns
 batching off.
 
+The model's ~1.1 GB of weights are mapped from disk, so they count as used memory
+only from the first check after a start. `startup.sh` sets `MALLOC_TRIM_THRESHOLD_`
+for the sidecar alone, so the working space of a long text is given back afterwards.
+
 Text the assistant writes is stored without a model check (the hourly sweep does
 that later), so the owner's first save of it would wait for all of it.
 `check_store_ahead` therefore reads a workout when the assistant logs it and when
@@ -162,12 +166,34 @@ running baseline merely to reserve time for optional windows. Client limits rema
 5 seconds foreground and 30 seconds background. These are local-socket margins,
 not an absolute guarantee against scheduling delays or unusually slow inference.
 
-Expected production consequence (not measured in production): at roughly
-2.7–5.3 seconds per full window, a foreground over-length message will almost
-always return exactly origin/main's baseline in about the same inference time;
-window 2 will not fit. A background request with 30 seconds can usually complete
-all 3–4 windows. Queue time and latency outliers can still exhaust either budget.
-An unexpired long request retains the worker across admitted windows.
+Measured in production (2026-12-25 to 29): about 10 seconds per full window, not the
+2.7–5.3 first estimated. So 30 seconds reads two windows and no more, and a
+foreground over-length message does not finish even one within its 5 seconds.
+
+**Long background text is read one window per turn.** After each window the job goes
+to the back of the queue (`_read_part`), so a waiting chat message waits for one
+window, not a whole note. If time still runs out, the reply carries
+`"complete": false`; the client returns `PartialSpans`, whatever was found is still
+hidden, and the text's receipt is `unconfirmed`, never `placeholder`. This holds for
+foreground requests too. A finished window is remembered by its own text and token
+ids (never as text), so a retry continues where the last one stopped and a note that
+grew at the end re-reads only its first window and the changed ones. Only the hourly
+sweep runs inside `patient_reads()`, which gives texts over 8,192 bytes
+`PII_BACKGROUND_LONG_DEADLINE_S` (90 seconds). A long text starts only if the run has time left to finish it, at an
+estimated 10 seconds per 4,000 bytes and read (`has_time_for`); one that does not fit is
+passed over, so shorter notes behind it still go. No read runs past
+`PATIENT_RUN_LIMIT_S` (225), before Azure's 240-second request limit.
+
+**New names in assistant-written notes** are hidden only for tenants in
+`PII_NOTE_NAMES_TENANT_IDS`, and only by the hourly sweep over the four note stores
+(`apps/pii/note_names.py`). Everyone else keeps the old rule: a new name is flagged
+(`residual`), not hidden. Listed tenants' notes are also read line by line, because one
+full read misses more names and joins neighbours. Only people are hidden, never places,
+the owner's own name, or a one-word name that is also an everyday word ("Will"): hiding
+that would rewrite the word in every note. New entries carry `minted_from: "note"` and
+`minted_at`, so they can be counted or undone. Notes given up on earlier over a possible
+name are read once more. The deploy workflow sets the list; the repository variable of
+the same name overrides it (`none` switches it off at the next release).
 
 Shared foreground/ephemeral requests retain the 5-second client limit and caller
 deadline clamp. `PII_BACKGROUND_DEADLINE_S=30` sets a separate per-request limit
@@ -178,16 +204,13 @@ This prevents expected background queue/long-text timeouts from disabling chat.
 all residual checks. Repair scalar and JSON-leaf authoring already use that writer.
 Owner/runtime authoring, chat and ephemeral callers keep foreground defaults.
 
-The 30-second default allows roughly 3–4 windows for a 6000-token text: using the
-prior production CPU-scaling estimate of 2.7–5.3 seconds/window suggests 8–21 seconds
-of inference plus some queue headroom. This is an estimate, not a production SLA;
-local inference is synchronous and cannot be forcibly interrupted by the client.
+Local inference is synchronous and cannot be forcibly interrupted by the client.
 The former estimated-chunk settings and 60-second client whole-text budget are gone.
 
 The repair sweep retains `PII_REPAIR_BUDGET_SECONDS=120`, checked before each new
 string/JSON leaf and shared across tenants. Unstarted work is untouched and incurs
 no attempt. An admitted field may finish after that budget, potentially requiring
-two 30-second background detector requests plus database work. No orchestrator
+two background detector requests (30 seconds each, 90 for long text) plus database work. No orchestrator
 code or automatic-path fixture pin is changed.
 
 R1–R5 evidence stays in `scratch/pii-chunking/`; historical measurement scripts

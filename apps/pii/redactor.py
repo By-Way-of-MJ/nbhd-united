@@ -18,12 +18,14 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
 
 from apps.fuel import catalog as fuel_catalog
+from apps.pii import note_names
 from apps.pii.config import ADDRESS_CONTEXT_LABELS, DEBERTA_LABEL_MAP, LABEL_SCORE_OVERRIDES, TIER_POLICIES
 from apps.pii.entity_registry import (
     canonical_key as _canonical_key,
@@ -190,6 +192,21 @@ _PLACEHOLDER_RE = re.compile(r"\[([A-Z_]+)_(\d+)(?:\|[^\]]*)?\]")
 # daily notes). Kept separate from ``_PLACEHOLDER_RE`` because detection /
 # metadata paths operate on redactor-emitted text, which is never escaped.
 _REHYDRATE_PLACEHOLDER_RE = re.compile(r"\\?\[([A-Z_]+)_(\d+)(?:\|[^\]]*)?\\?\]")
+
+# A placeholder the assistant wrote WITHOUT its brackets (``PERSON_12``). It is
+# only ever acted on when ``[PERSON_12]`` is a key of the tenant's own map, so an
+# ordinary constant such as ``HTTP_404`` is left alone. Two cut-off shapes are
+# excluded because the number may be incomplete, and ``PERSON_10`` cut from
+# ``PERSON_1088`` would show a different person's name: a token followed by an
+# ellipsis, and one whose opening bracket has no closing partner. A bracketed
+# list (``[PERSON_1 / PERSON_2]``) is still accepted.
+_BARE_PLACEHOLDER = (
+    r"(?<![A-Za-z0-9_])(?:(?<!\[)|(?=[A-Z_]+_\d+\s*[,;/&]))"
+    r"([A-Z]+(?:_[A-Z]+)*)_(\d+)(?![A-Za-z0-9_]|\u2026|\.\.\.)"
+)
+# Bracketed tokens come first so their interiors (including an annotation such as
+# ``[PERSON_1|coworker at ORG_2]``) are consumed whole, never matched as bare.
+_ANY_PLACEHOLDER_RE = re.compile(_REHYDRATE_PLACEHOLDER_RE.pattern + "|" + _BARE_PLACEHOLDER)
 
 _RELATIONSHIP_ENTITY_TYPES = frozenset({"PERSON", "ORG", "PLACE", "LOCATION"})
 _MAX_PLACEHOLDER_ANNOTATION_CHARS = 80
@@ -1188,7 +1205,10 @@ MINT_NEVER = "never"  # agent-authored markdown (memory sync, co-pilot) — mint
 # placeholder or touching the tenant registry/counters. Unlike NEVER, this does
 # not leave unfamiliar detected values in the output.
 MINT_REDACT_ONLY = "redact_only"
-_MINT_POLICIES = frozenset({MINT_ALL, MINT_VALIDATED, MINT_NEVER, MINT_REDACT_ONLY})
+# Notes the assistant wrote, for listed tenants: validated types plus people,
+# read line by line (see ``apps.pii.note_names``).
+MINT_NOTE_PEOPLE = "note_people"
+_MINT_POLICIES = frozenset({MINT_ALL, MINT_VALIDATED, MINT_NEVER, MINT_REDACT_ONLY, MINT_NOTE_PEOPLE})
 
 
 def _structured_validator():
@@ -1245,6 +1265,8 @@ def _should_mint_new(mint: str, entity_type: str, text: str) -> bool:
         return True
     if mint in {MINT_NEVER, MINT_REDACT_ONLY}:
         return False
+    if mint == MINT_NOTE_PEOPLE and entity_type == "PERSON":
+        return True
     validate = _structured_validator()
     if validate is None:
         return _fallback_structured_valid(entity_type, text)
@@ -1623,7 +1645,8 @@ def rehydrate_text(text: str, entity_map: dict[str, Any]) -> str:
     """Replace PII placeholders with original values.
 
     Args:
-        text: Text potentially containing ``[ENTITY_TYPE_N]`` placeholders.
+        text: Text potentially containing ``[ENTITY_TYPE_N]`` placeholders,
+            including ones the assistant wrote without the brackets.
         entity_map: Mapping from placeholder to entry. Entries may be
             either the legacy string shape (``"Nana"``) or the registry
             dict shape (``{"name": "Nana", "relationship": ...}``);
@@ -1636,21 +1659,41 @@ def rehydrate_text(text: str, entity_map: dict[str, Any]) -> str:
     if not text or not entity_map:
         return text
 
-    # Quick check: does the text contain any placeholders at all?
-    if "[" not in text:
+    # Quick check: every placeholder form, bracketed or bare, has an underscore.
+    if "_" not in text:
         return text
 
     def _replace(match: re.Match) -> str:
-        # Normalize the (possibly markdown-escaped) match back to the
-        # canonical ``[TYPE_N]`` key the entity map is keyed by.
-        placeholder = f"[{match.group(1)}_{match.group(2)}]"
-        entry = entity_map.get(placeholder)
+        # Normalize the (possibly markdown-escaped or bracketless) match back to
+        # the canonical ``[TYPE_N]`` key the entity map is keyed by.
+        entity_type, number = (match.group(1), match.group(2)) if match.group(1) else (match.group(3), match.group(4))
+        entry = entity_map.get(f"[{entity_type}_{number}]")
         if entry is None:
             return match.group(0)
         name = _entry_name(entry)
         return name or match.group(0)
 
-    return _REHYDRATE_PLACEHOLDER_RE.sub(_replace, text)
+    return _ANY_PLACEHOLDER_RE.sub(_replace, text)
+
+
+def restore_placeholder_brackets(text: str, entity_map: dict[str, Any] | None) -> str:
+    """Put the brackets back on known placeholders written without them.
+
+    The assistant sometimes writes ``PERSON_12`` for ``[PERSON_12]``. Every other
+    placeholder-aware seam (receipts, masking, hygiene) keys on the bracketed
+    form, so assistant-written text is normalized before it is stored. Tokens
+    absent from the map, and tokens already inside brackets, are unchanged.
+    """
+    if not text or not entity_map or "_" not in text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        if match.group(1):
+            return match.group(0)
+        placeholder = f"[{match.group(3)}_{match.group(4)}]"
+        return placeholder if placeholder in entity_map else match.group(0)
+
+    return _ANY_PLACEHOLDER_RE.sub(_replace, text)
 
 
 def rehydrate_for_tenant(tenant: Tenant | None, text: str) -> str:
@@ -1788,6 +1831,13 @@ def redact_user_message_checked(
     return RedactionOutcome(text=redacted, confirmed=True, reason="redacted")
 
 
+def _owner_names(tenant) -> set[str]:
+    """The tenant user's own full, first and last name."""
+    display_name = getattr(getattr(tenant, "user", None), "display_name", "") or ""
+    parts = display_name.split()
+    return {display_name, parts[0], parts[-1]} if parts else set()
+
+
 def _redact_user_message(
     text: str,
     tenant: Tenant,
@@ -1886,21 +1936,12 @@ def _redact_user_message(
     # Build allow-list for tenant's own name (full, first, and last).
     # Skipped for tool responses (allow_user_name=False) so the model never
     # sees raw name fragments it can mix with contact placeholders.
-    allow_names: set[str] = set()
-    if allow_user_name:
-        user = getattr(tenant, "user", None)
-        if user is not None:
-            display_name = getattr(user, "display_name", "") or ""
-            if display_name:
-                allow_names.add(display_name)
-                parts = display_name.split()
-                if len(parts) > 1:
-                    allow_names.add(parts[0])  # first name
-                    allow_names.add(parts[-1])  # last name
-                elif parts:
-                    allow_names.add(parts[0])
+    allow_names = _owner_names(tenant) if allow_user_name else set()
 
-    results = _detect_pii(out, entities, score_threshold, **({"background": True} if background else {}))
+    if mint == MINT_NOTE_PEOPLE:
+        results = note_names.detect(out, entities, score_threshold)
+    else:
+        results = _detect_pii(out, entities, score_threshold, **({"background": True} if background else {}))
     results = _filter_results(results, out, allow_names, denylist=denylist, tenant=tenant)
 
     # Drop NER hits that fall inside an existing placeholder. Some models
@@ -1950,6 +1991,8 @@ def _redact_user_message(
         # while an email-shaped or checksummed span still mints so inbound
         # correspondents stay protected. Chat ingress runs ``all`` (unchanged).
         if not _should_mint_new(mint, etype, original):
+            continue
+        if mint == MINT_NOTE_PEOPLE and etype == "PERSON" and not note_names.may_hide(original, out):
             continue
 
         to_mint.append((result.start, result.end, etype, original, result.score))
@@ -2078,6 +2121,9 @@ def _redact_user_message(
                 )
             else:
                 entry = _entry_storage(original)
+            if mint == MINT_NOTE_PEOPLE and etype == "PERSON":
+                # Lets us count these names, and undo them if they turn out wrong.
+                entry.update(minted_from="note", minted_at=datetime.now(UTC).isoformat())
             logger.info(
                 "pii_policy_mint tenant=%s type=%s outcome=%s",
                 getattr(tenant, "id", "?"),
@@ -2413,7 +2459,11 @@ def _detect_pii(
                 model_results = pii_pipeline(detect_text)
             if monotonic() >= deadline:
                 raise TimeoutError("Redaction deadline exceeded")
-        _neural_detector_outcome.available = True
+        from apps.pii.shared_client import PartialSpans
+
+        # A read that ran out of time still hides what it found, but the text
+        # must not be recorded as checked: a name may sit in the unread part.
+        _neural_detector_outcome.available = not isinstance(model_results, PartialSpans)
     except Exception as exc:
         _neural_detector_outcome.available = False
         if deadline is not None and (isinstance(exc, TimeoutError) or getattr(exc, "outcome", None) == "timeout"):

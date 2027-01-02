@@ -42,3 +42,14 @@ def validate_steward_hmac(request: HttpRequest, *, body: bytes | None = None) ->
     expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, expected):
         raise StewardAuthError("Invalid Steward signature.", 401)
+
+
+def validate_owner_status_key(request: HttpRequest) -> None:
+    """Validate the read-only key of the owner's dashboard app, failing closed."""
+    expected = getattr(settings, "OWNER_STATUS_KEY", "").strip()
+    if not expected:
+        raise StewardAuthError("App status is not configured.", 503)
+
+    provided = request.headers.get("X-Owner-Status-Key", "").strip()
+    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise StewardAuthError("Invalid app status key.", 401)

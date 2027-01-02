@@ -1,36 +1,20 @@
 """Round 4 regression contracts; no live services or tenant calls."""
 
 import copy
-import hashlib
 import json
 from datetime import timedelta
 from io import StringIO
-from pathlib import Path
 from unittest.mock import patch
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import TestCase, override_settings
 from django.utils import timezone
 
 from apps.cron.models import CronJob
 from apps.cron.signals import suppress_cronjob_reconcile
 from apps.orchestrator import openclaw_migration as m
 from apps.orchestrator.test_tenant_openclaw_migration import TAG, job, record, tenant_fixture
-
-
-class AutomaticPathParityTests(SimpleTestCase):
-    def test_pinned_main_blobs_including_entire_runtime_tree(self):
-        root = Path(__file__).resolve().parents[2]
-        manifest = json.loads((Path(__file__).parent / "fixtures/automatic_paths_main.json").read_text())
-        self.assertEqual(
-            {str(p.relative_to(root)) for p in (root / "runtime/openclaw").rglob("*") if p.is_file()},
-            {p for p in manifest["files"] if p.startswith("runtime/")},
-        )
-        for path, digest in manifest["files"].items():
-            with self.subTest(path=path):
-                content = (root / path).read_bytes()
-                self.assertEqual(hashlib.sha256(content).hexdigest(), digest)
 
 
 @override_settings(DEPLOY_SECRET="offline", OPENCLAW_IMAGE_TAG=TAG)

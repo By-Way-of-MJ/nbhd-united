@@ -5,6 +5,7 @@ import { useSyncExternalStore } from "react";
 
 import { AppStoreBadge } from "@/components/app-store-badge";
 import { isLoggedIn } from "@/lib/auth";
+import { stashInviteToken } from "@/lib/invite-token";
 import { getErrorMessage, isNotFoundError } from "@/lib/errors";
 import { useClaimFriendInviteMutation, useFriendInviteQuery } from "@/lib/queries";
 
@@ -39,6 +40,11 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
   const invite = useFriendInviteQuery(token);
   const claim = useClaimFriendInviteMutation(token ?? "");
   const data = invite.data;
+  const group = data?.circle ?? null;
+  const joinedId = claim.data && "circle_id" in claim.data ? claim.data.circle_id : null;
+  const full = !!group && group.spots_left === 0;
+  // Every way out of this page may create an account, so each carries the invite.
+  const carry = () => { if (token) stashInviteToken(token); };
   const invalid = (ready && !token) || data?.valid === false || isNotFoundError(invite.error);
   const loading = !ready || (!!token && invite.isPending);
   const name = data?.inviter_display_name || data?.inviter_handle || "Your neighbor";
@@ -56,15 +62,22 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
         <div className={s.content} aria-live="polite" aria-busy={loading}>
           {claim.isSuccess ? (
             <>
-              <p className={s.label}>Connected</p>
-              <h1 id="invite-heading">You&apos;re neighbors with {name}.</h1>
-              <Link href="/friends" className={s.primary}>Go to your neighborhood</Link>
+              <p className={s.label}>{group ? "Joined" : "Connected"}</p>
+              <h1 id="invite-heading">{group ? `You're in ${group.name}.` : `You're neighbors with ${name}.`}</h1>
+              <Link href={joinedId ? `/friends/circle?id=${joinedId}` : "/friends"} className={s.primary}>{group ? "Open the circle" : "Go to your neighborhood"}</Link>
             </>
           ) : loading ? (
             <>
               <p className={s.label}>One moment</p>
               <h1 id="invite-heading">Opening your invitation.</h1>
               <p role="status">Loading invite…</p>
+            </>
+          ) : full ? (
+            <>
+              <p className={s.label}>Circle full</p>
+              <h1 id="invite-heading">{group!.name} has no places left.</h1>
+              <p>Ask {name} if a place opens up.</p>
+              <Link href="/" className={s.secondary}>Go to NBHD home</Link>
             </>
           ) : invalid ? (
             <>
@@ -86,25 +99,42 @@ function Invite({ token, ready, loggedIn }: { token: string | null; ready: boole
                 {name.slice(0, 1).toUpperCase()}
               </span>
               <h1 id="invite-heading">
-                <strong>{name}</strong> <span className={s.handle}>(@{data.inviter_handle})</span> wants to be your neighbor
+                {group ? (
+                  <>
+                    <strong>{name}</strong> invited you to join <strong>{group.name}</strong>
+                  </>
+                ) : (
+                  <>
+                    <strong>{name}</strong> <span className={s.handle}>(@{data.inviter_handle})</span> wants to be your neighbor
+                  </>
+                )}
               </h1>
+              {group ? (
+                <p>
+                  A circle is a small group on NBHD, and this one has {group.spots_left === 1 ? "1 place left" : `${group.spots_left} places left`}. Members see each other&apos;s names and what they share in the circle.
+                </p>
+              ) : null}
               {loggedIn ? (
                 <div className={s.actions}>
                   <button className={s.primary} onClick={() => claim.mutate()} disabled={claim.isPending}>
-                    {claim.isPending ? "Accepting…" : "Accept"}
+                    {claim.isPending ? (group ? "Joining…" : "Accepting…") : group ? "Join the circle" : "Accept"}
                   </button>
                   {claim.isError && <p role="alert">{getErrorMessage(claim.error)}</p>}
                 </div>
               ) : (
                 <div className={s.actions}>
-                  <p>Get NBHD to find your neighborhood.</p>
+                  <p>NBHD is a private AI assistant with a place for neighbors and groups. You need an account to {group ? "join" : "accept"}, and it starts with a 30-day free trial.</p>
+                  <Link className={s.primary} onClick={carry} href={`/signup?invite=${token}`}>
+                    Create an account
+                  </Link>
+                  <Link className={s.secondary} onClick={carry} href={`/login?next=${encodeURIComponent(`/friends/invite/${token}`)}`}>
+                    I have an account: sign in
+                  </Link>
                   <div>
-                    <p className={s.label}>Get NBHD</p>
+                    <p className={s.label}>Prefer the iPhone app?</p>
+                    <p>Sign up in the app, then open this link again.</p>
                     <AppStoreBadge height={48} className={s.badge} />
                   </div>
-                  <Link className={s.secondary} href={`/login?next=${encodeURIComponent(`/friends/invite/${token}`)}`}>
-                    Sign in
-                  </Link>
                 </div>
               )}
             </>

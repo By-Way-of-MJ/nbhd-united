@@ -80,7 +80,7 @@ class StewardSweepTests(TestCase):
         self.assertEqual(expectation.last_satisfied_at, recovered_at)
         self.assertIsNone(expectation.last_alerted_at)
         self.assertEqual(urgent.call_count, 3)
-        self.assertTrue(urgent.call_args.args[0].startswith("Steward recovery:"))
+        self.assertTrue(urgent.call_args.args[0].startswith("Working again:"))
 
     @patch("apps.steward.sweep.send_urgent")
     @patch("apps.steward.sweep.timezone.now")

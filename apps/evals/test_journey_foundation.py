@@ -92,7 +92,7 @@ class FailureAlertTest(TestCase):
         self.assertEqual(msg.to, ["owner@test.com"])
         # Content-safe metadata IS present:
         self.assertIn("journey", msg.subject)
-        self.assertIn("1/2", msg.subject)  # passed/total
+        self.assertIn("1 of 2", msg.subject)  # passed/total
         self.assertIn("probe-wake", msg.body)  # failed case id
         self.assertIn("deadbeefdeadbeef", msg.body)  # git sha
         self.assertIn("oc-1.2.3-abc", msg.body)  # image tag

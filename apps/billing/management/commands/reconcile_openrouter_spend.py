@@ -32,6 +32,8 @@ from decimal import Decimal
 from django.core.management.base import BaseCommand
 from django.db.models import F, Q, Sum
 
+from apps.billing.ai_limit_alert import warn_if_near_limit
+from apps.billing.models import MonthlyBudget
 from apps.billing.openrouter_admin import get_key_usage, get_shared_key_usage
 from apps.tenants.models import Tenant
 
@@ -106,8 +108,6 @@ def _reconcile_platform_total() -> None:
     they're tenant-paid via the Anthropic CLI subscription and don't hit
     the platform's OR balance.
     """
-    from apps.billing.models import MonthlyBudget
-
     # Synthetic (eval) tenants are DELIBERATELY NOT excluded here (unlike the
     # revenue/donation/infra aggregates). Two reasons: (1) this Sum feeds the
     # runaway-spend GUARD — synthetic tenants incur REAL, capped OpenRouter
@@ -173,6 +173,15 @@ def reconcile_all() -> dict:
     except Exception:
         logger.exception("reconcile_or: platform-total reconciliation failed")
         failed += 1
+
+    # Separate from the total above, so a provider outage can't hide spending that
+    # is already on the books.
+    try:
+        budget = MonthlyBudget.objects.filter(month=date.today().replace(day=1)).first()
+        if budget is not None:
+            warn_if_near_limit(budget)
+    except Exception:
+        logger.exception("reconcile_or: AI limit alert failed")
 
     summary = {"updated": updated, "failed": failed, "checked": candidates.count()}
     logger.info("reconcile_or: pass complete %s", summary)

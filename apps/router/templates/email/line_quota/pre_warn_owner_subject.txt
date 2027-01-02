@@ -1,1 +1,1 @@
-[NBHD] LINE Push at {{ used_pct }}% of monthly cap
+NBHD: {{ used_pct }}% of this month's LINE messages are used

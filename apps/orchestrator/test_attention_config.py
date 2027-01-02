@@ -63,9 +63,11 @@ class AttentionConfigTests(SimpleTestCase):
     def test_unflagged_config_and_agents_match_pre_feature_bytes(self):
         # Captured from the committed parent before implementing holds. This
         # pins the complete generated config and AGENTS.md, not selected fields.
+        # Re-captured 2026-12-29: image_generate joined tools.deny; AGENTS.md says it cannot create images.
+        # Re-captured 2027-01-01: the no-character-drawing sentence names bars and blocks (the only change).
         expected = (
-            "a42433e4ea4a7658b9ead8103d5ea5f0f9fbe3abb1853d14198d6b89bd7ee238",
-            "1f01c454714a687fb91ca11b855d65be2e3905cdfca5afcff2d5a465740c37aa",
+            "a3785fb512d34b8265d488420660acc561c148a579bc005e55cdcde65abdb2d2",
+            "c3c781b8a282b7e55ae66d756f52efc8407fe5491f25dd3c7f982bc7ee5ce13e",
         )
         rendered = self.rendered()
         self.assertEqual(tuple(hashlib.sha256(x.encode()).hexdigest() for x in rendered), expected)

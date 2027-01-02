@@ -112,10 +112,27 @@ def _cron_wake_idle_seconds() -> int:
     return settings.TENANT_CRON_WAKE_IDLE_MINUTES * 60
 
 
-def hibernation_exempt_ids() -> set[str]:
-    """Tenant UUIDs (lower-case) that must stay awake — ``HIBERNATION_EXEMPT_TENANT_IDS``."""
-    raw = str(getattr(settings, "HIBERNATION_EXEMPT_TENANT_IDS", "") or "")
+def _parse_tenant_id_list(setting_name: str) -> set[str]:
+    raw = str(getattr(settings, setting_name, "") or "")
     return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def hibernation_exempt_ids() -> set[str]:
+    """Tenant UUIDs (lower-case) that must stay awake.
+
+    Includes ``HIBERNATION_EXEMPT_TENANT_IDS`` plus ``APP_REVIEW_DEMO_TENANT_IDS``
+    while an app version is with App Review (from saved ASC collector state).
+    """
+    exempt_ids = _parse_tenant_id_list("HIBERNATION_EXEMPT_TENANT_IDS")
+    review_demo_ids = _parse_tenant_id_list("APP_REVIEW_DEMO_TENANT_IDS")
+    if not review_demo_ids:
+        return exempt_ids
+
+    from apps.steward.app_review import app_review_open
+
+    if app_review_open():
+        return exempt_ids | review_demo_ids
+    return exempt_ids
 
 
 def is_hibernation_exempt(tenant: Tenant) -> bool:

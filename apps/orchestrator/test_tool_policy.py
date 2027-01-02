@@ -120,6 +120,16 @@ class VersionAwareToolPolicyTest(TestCase):
         self.assertNotIn("pdf", get_allowed_tools("starter", version="2026.5.7"))
         self.assertNotIn("pdf", get_allowed_tools("starter", version="2026.4.15"))
 
+    def test_2026_9_4_denies_background_image_generation(self):
+        """image_generate detaches in chat sessions, so the turn ends empty and the
+        finished picture has no delivery path (see tool_policy.py)."""
+        from apps.orchestrator.tool_policy import get_denied_tools
+
+        self.assertIn("image_generate", get_denied_tools(version="2026.9.4"))
+        self.assertIn("web_fetch", get_denied_tools(version="2026.9.4"))
+        self.assertIn("pdf", get_allowed_tools("starter", version="2026.9.4"))
+        self.assertNotIn("image_generate", get_denied_tools(version="2026.5.28"))
+
     def test_2026_5_28_denies_web_fetch(self):
         """web_fetch is a member of group:openclaw (in tools.allow) and
         registers by default with no credential gate — reachable fleet-wide

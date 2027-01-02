@@ -26,11 +26,11 @@
 
 import qrcode from "qrcode-generator";
 
-import { clusterFixture, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
+import { clusterFixture, clusterGroupLink, clusterInviteCode, clusterLeft, clusterRemoved, clusterThreadRows } from "./dev-fixtures-clusters";
 import { hasProjectFixture, projectFixture, projectFixtureTitle } from "./dev-fixtures-projects";
 import { splitJournalBlocks } from "./journal-blocks";
 import { localMonday } from "./horizons-tasks";
-import type { JournalTask } from "./types";
+import type { JournalTask, NightlySuggestion } from "./types";
 
 type Json = unknown;
 
@@ -317,7 +317,7 @@ function clusterDetail(id: string) {
     ...c.friends.map((h) => ({ handle: h, display_name: byHandle.get(h)?.display_name ?? h, avatar_hue: byHandle.get(h)?.avatar_hue ?? 200, role: h === c.admin ? "admin" : "member", is_me: false })),
     ...STRANGERS.slice(0, c.strangers).map((n, i) => ({ handle: `${n.toLowerCase()}${i}`, display_name: n, avatar_hue: (i * 53) % 360, role: "member", is_me: false })),
   ].filter((m) => !clusterRemoved(c.circle_id).has(m.handle));
-  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code) };
+  return { circle_id: c.circle_id, name: c.name, description: c.description, hue: c.hue, members, my_role: c.my_role, thread_id: `t-${c.circle_id}`, invite_code: clusterInviteCode(c.circle_id, c.invite_code), group_link: c.my_role === "admin" ? clusterGroupLink(c.circle_id) : null, spots_left: 50 - members.length };
 }
 
 const postedUpdates = new Map<string, { id: string; kind: string; text: string; created_at: string; author_name: string }[]>();
@@ -449,10 +449,17 @@ let fixtureTasks: JournalTask[] = [
   { id: "t3", title: "Try the route with a friend", due_date: null, parent_goal_id: "g1", status: "open" },
   ...["Confirm the sink cutout", "Send 2–3 Osaka outreach DMs", "Finish The Core Insight section", "Book the physio check-in", "Buy new running shoes", "Draft the launch post", "Renew the car insurance", "Send the kitchen invoice", "Pick up the passport forms", "Plan the weekend route"].map((title, index) => ({ id: `due-${index}`, title, due_date: isoDay(Math.min(index, 7)), parent_goal_id: index % 3 === 0 ? "g1" : null, status: "open" })),
   ...["Study on Burp Academy", "Talk about an AI workflow", "Research the laptop write-off", "Review the Academy Watch report", "Research 10 more Osaka teams", "Gather citizenship documents", "Start the passport forms", "Follow up with the team", "Review the weekly plan", "Check the shared document", "Reply to the launch feedback", "Remove the old class reminder", "Accept the team invite", "Sort the garage shelves"].map((title, index) => ({ id: `any-${index}`, title, due_date: null, parent_goal_id: null, status: "open" })),
+  { id: "later-1", title: "Submit the passport application", due_date: isoDay(60), parent_goal_id: null, status: "open" },
+  { id: "later-2", title: "Book the spring dentist visit", due_date: isoDay(21), parent_goal_id: null, status: "open" },
   { id: "t4", title: "Choose a local 10k", due_date: null, parent_goal_id: "g1", status: "done" },
   { id: "t5", title: "Send the revised kitchen measurements", due_date: null, parent_goal_id: null, status: "done" },
 ].map((task) => ({ description: "", pillar: "", related_ref: "", created_at: isoAt(-7, 9), updated_at: isoAt(0, 9), ...task, status: task.status as JournalTask["status"], completed_at: task.status === "done" ? localMonday() : null }));
-let pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
+const pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }, { id: "suggestion-2", kind: "task", text: "Ask the shop about paper samples", parent_title: "Book the counter template visit", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
+const nightlySuggestions: NightlySuggestion[] = [
+  { id: "change-1", source: "change", kind: "task_complete", text: "Book the counter template visit", question: "Mark this as done?", detail: "Booked the template visit for Friday.", approve_label: "Mark done", state: "waiting", outcome: "", can_undo: false, source_date: isoDay(-1) },
+  ...pendingSuggestions.map((item): NightlySuggestion => ({ id: item.id, source: "item", kind: item.kind, text: item.text, question: "Add this to-do?", detail: item.parent_title ? `A step for: ${item.parent_title}` : "", approve_label: "Add task", state: "waiting", outcome: "", can_undo: false, source_date: item.source_date })),
+];
+const isWaiting = (id: string) => nightlySuggestions.some((item) => item.id === id && item.state === "waiting");
 
 // Constellation night sky (/constellation, Open Sky): ~120 lessons over 10
 // clusters whose newest lessons span a year (so depth reads), plus two loose
@@ -785,12 +792,15 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
     fixtureTasks = fixtureTasks.map((task) => task.id === taskAction[1] ? { ...task, status: taskAction[2] === "complete" ? "done" : "open", completed_at: taskAction[2] === "complete" ? new Date().toISOString() : null } : task);
     return json(fixtureTasks.find((task) => task.id === taskAction[1]));
   }
-  const extraction = p.match(/^\/api\/v1\/journal\/extractions\/([^/]+)\/(approve|dismiss)\/$/);
-  if (extraction && method === "POST") {
-    const suggestion = pendingSuggestions.find((item) => item.id === extraction[1]);
-    if (suggestion && extraction[2] === "approve") fixtureResponse("/api/v1/journal/tasks/", { method: "POST", body: JSON.stringify({ title: suggestion.text }) });
-    pendingSuggestions = pendingSuggestions.filter((item) => item.id !== extraction[1]);
-    return json({ status: "ok" });
+  const answered = p.match(/^\/api\/v1\/journal\/suggestions\/(item|change)\/([^/]+)\/(approve|dismiss|undo)\/$/);
+  if (answered && method === "POST") {
+    const [, , id, verb] = answered;
+    const suggestion = nightlySuggestions.find((item) => item.id === id);
+    if (!suggestion) throw Object.assign(new Error("Not found."), { status: 404 });
+    const state = verb === "undo" ? "waiting" : verb === "approve" ? "approved" : "dismissed";
+    const outcome = verb === "undo" ? "" : verb === "dismiss" ? (suggestion.source === "change" ? "Left as it was" : "Not added") : suggestion.source === "change" ? "Marked done" : "Added to your to-dos";
+    Object.assign(suggestion, { state, outcome, can_undo: verb !== "undo" });
+    return json(suggestion);
   }
   if (p === "/api/v1/journal/status/") {
     return json({
@@ -816,7 +826,8 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
         ],
         created_at: "2026-08-10T00:00:00Z", updated_at: isoAt(-2, 8),
       }],
-      pending_extractions: isEmpty ? [] : pendingSuggestions,
+      pending_extractions: isEmpty ? [] : pendingSuggestions.filter((item) => isWaiting(item.id)),
+      pending_changes: isEmpty ? [] : nightlySuggestions.filter((item) => item.source === "change" && item.state === "waiting"),
       weekly_pulse: isEmpty ? [] : [{ week_start: isoDay(-11), week_end: isoDay(-5), week_rating: "thumbs-up", top_win: "Four sessions and no skipped mornings" }],
       weekly_documents: [],
       mood_trend: isEmpty ? [] : Array.from({ length: 14 }, (_, i) => ({ date: isoDay(-13 + i), mood: ["steady", "good", "low", "good"][i % 4], energy: String(5 + (i % 4)) })),
@@ -967,7 +978,7 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
   }
   if (p === "/api/v1/friends/circles/join/" && method === "POST") {
     const code = String(bodyOf(init).invite_code ?? "");
-    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a cluster." });
+    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a circle." });
     return json({ circle_id: "c-b3", status: "active" });
   }
   if (p === "/api/v1/friends/circles/" && method === "POST") return json({ circle_id: "c-b3" });
@@ -982,6 +993,13 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
     const d = missionDetail(missionM[1]);
     if (!d) throw httpError(404, { detail: "Not found." });
     return json(d);
+  }
+  const inviteM = p.match(/^\/api\/v1\/friends\/invites\/([^/]+)\/(claim\/)?$/);
+  if (inviteM) {
+    const groupToken = inviteM[1].startsWith("fx-group");
+    if (inviteM[2]) return json(groupToken ? { circle_id: "c-b3", status: "active" } : { friendship_id: "f-new", status: "accepted" });
+    const spots = inviteM[1] === "fx-group-full" ? 0 : 46;
+    return json({ inviter_display_name: "Maya", inviter_handle: "maya", inviter_hue: 210, valid: !groupToken || spots > 0, circle: groupToken ? { name: "Study group", spots_left: spots } : null });
   }
   if (p === "/api/v1/friends/invites/" && method === "POST") {
     return json({ token: "fx-invite-7Qk2", url: `${typeof window !== "undefined" ? window.location.origin : "https://hoodunited.org"}/friends/invite/fx-invite-7Qk2`, expires_at: isoAt(14, 12), max_uses: 5, uses: 0 });

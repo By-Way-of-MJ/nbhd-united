@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>NBHD weekly numbers</title>
+</head>
+<body style="margin:0;padding:0;background:#ffffff;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;font-family:-apple-system,'Helvetica Neue',Arial,sans-serif;font-size:14px;line-height:1.35;color:#1c2430;">
+<tr><td style="padding:20px 16px 0;">
+  <div style="font-size:20px;font-weight:700;">NBHD weekly numbers</div>
+  <div style="font-size:13px;color:#5b6675;padding-top:2px;">7 days to {{ day }}</div>
+</td></tr>
+{% if stopped %}<tr><td style="padding:14px 16px 0;">
+  <div style="background:#fdecea;color:#7a1a14;border-radius:10px;padding:10px 12px;font-size:13px;"><b>The nightly check has stopped.</b><br>It did not run once in the last 7 days, so the first table is empty.<br>To fix: check that the &ldquo;slo-snapshot&rdquo; schedule in QStash exists and is on.</div>
+</td></tr>{% endif %}
+<tr><td style="padding:14px 12px 0;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="4" border="0"><tr>{% for number, label in tiles %}
+    <td width="33%" valign="top" style="background:#f3f5f7;border-radius:10px;padding:10px 12px;font-size:12px;color:#5b6675;"><span style="font-size:24px;font-weight:700;line-height:1.2;color:#1c2430;">{{ number }}</span><br>{{ label }}</td>{% endfor %}
+  </tr></table>
+</td></tr>
+{% for table in tables %}<tr><td style="padding:22px 16px 0;">
+  <table width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size:14px;border-collapse:collapse;">
+    <tr><th align="left" style="font-size:14px;font-weight:700;padding:0 0 6px;">{{ table.title }}</th>{% for column in table.columns %}<th align="right" valign="bottom" style="font-size:12px;font-weight:500;color:#5b6675;padding:0 0 6px 9px;">{{ column }}</th>{% endfor %}<th width="26"></th></tr>{% for row in table.rows %}
+    <tr><td style="border-top:1px solid #e6e9ed;padding:10px 0;font-weight:500;">{{ row.label }}</td>{% for cell in row.cells %}<td align="right" style="border-top:1px solid #e6e9ed;padding:10px 0 10px 9px;white-space:nowrap;{% if forloop.first %}font-weight:700;{% else %}color:#5b6675;{% endif %}">{{ cell }}</td>{% endfor %}<td align="right" style="border-top:1px solid #e6e9ed;padding:10px 0 10px 8px;">{% if row.mark %}{% include "email/steward/_mark.html" with mark=row.mark sign=row.sign only %}{% endif %}</td></tr>{% endfor %}
+  </table>
+</td></tr>
+{% endfor %}<tr><td style="padding:18px 16px 28px;font-size:12px;line-height:1.9;color:#5b6675;">
+  <div style="border-top:1px solid #e6e9ed;padding-top:10px;">{% include "email/steward/_mark.html" with mark="look" sign="!" only %} to look at &nbsp; {% include "email/steward/_mark.html" with mark="ok" sign="✓" only %} OK &nbsp; {% include "email/steward/_mark.html" with mark="none" sign="?" only %} not measured &nbsp; {% include "email/steward/_mark.html" with mark="count" sign="i" only %} no limit set</div>
+  Not measured = too few messages or test runs to judge, or no recent data.<br>
+  Days = days with enough messages to measure.<br>
+  PRs = pull requests: code changes that wait for a decision.<br>
+  Azure leaves out the test accounts&rsquo; own servers.
+</td></tr>
+</table>
+</td></tr></table>
+</body>
+</html>

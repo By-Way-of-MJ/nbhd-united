@@ -13,7 +13,7 @@ this month's budget:
   {{ billing_url }}
 
 What counts toward this:
-  • Conversations with your assistant via Telegram, LINE, or web
+  • Conversations with your assistant in the NBHD app, on the web, or in {% if telegram_available %}Telegram or LINE{% else %}LINE{% endif %}
   • The morning briefing, evening check-in, and other scheduled turns
 
 What doesn't count:

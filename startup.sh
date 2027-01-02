@@ -29,7 +29,9 @@ start_sidecar() {
     return
   fi
   echo "[startup] starting shared PII detector..."
-  python -m apps.pii.shared_server &
+  # Hand freed memory back to the system. By default glibc keeps the working
+  # space of the first long text (~100 MB) for the life of the process.
+  MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}" python -m apps.pii.shared_server &
   SIDECAR_PID=$!
 }
 

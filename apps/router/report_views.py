@@ -50,11 +50,16 @@ def _alert(report_id, kind, reason, tenant_id) -> None:
             logger.info("assistant_report_alert_capped")
             return
 
-        message = f"NBHD report: assistant {kind}, reason {reason}, report {report_id}, tenant {str(tenant_id)[:8]}"
+        what = "a message the assistant sent on its own" if kind == "proactive" else "a reply from the assistant"
+        message = (
+            f"Someone reported {what}.\n"
+            f"Reason they chose: {reason}\n\n"
+            f"Details: report {report_id}, account {str(tenant_id)[:8]}"
+        )
 
         def _run() -> None:
             try:
-                send_operator_alert(message, subject="NBHD chat report")
+                send_operator_alert(message, subject="NBHD: someone reported a message")
             except Exception as exc:  # noqa: BLE001 — alerting must never break the request
                 logger.warning("assistant_report_alert_failed reason=%s", type(exc).__name__)
 

@@ -409,6 +409,25 @@ _ANSWER_BINDING_GUIDANCE = (
 )
 
 
+def _asked_block(row: ProactiveOutbound) -> str:
+    """What a message's suggestions card asks, which its text doesn't repeat."""
+    from apps.router.panels import suggestions_day
+
+    day = suggestions_day(row.panels)
+    if not day:
+        return ""
+    from apps.journal.suggestions import context_lines
+
+    lines = context_lines(row.tenant, day)
+    if not lines:
+        return ""
+    return (
+        "(suggestions on the card under this message; the user answers with its buttons:\n"
+        + "\n".join(f"  - {line}" for line in lines)
+        + "\n)"
+    )
+
+
 def _format_block(rows: Iterable[ProactiveOutbound]) -> str:
     """Render the surfaced rows as a single marker block.
 
@@ -438,6 +457,9 @@ def _format_block(rows: Iterable[ProactiveOutbound]) -> str:
             body = "(weekly mission digest sent to the user; its text is left out here)"
         else:
             body = row.message_text
+            asked = _asked_block(row)
+            if asked:
+                body = f"{body}\n\n{asked}"
         if row.journal_link:
             link = row.journal_link
             body += (

@@ -1,19 +1,18 @@
-An eval run did not pass. This message carries METADATA ONLY — no message content.
+{% if "chat_roundtrip_global_cap" in failed_case_ids %}CHAT IS STOPPED FOR EVERYONE
+This month's AI limit is used up, or the switch that stops AI is on.
 
-Suite:     {{ suite }}
-Run id:    {{ run_id }}
-Status:    {{ status }}
-Trigger:   {{ trigger }}
-Build sha: {{ git_sha }}
-Image tag: {{ image_tag }}
-Result:    {{ passed }}/{{ total }} cases passed
-Started:   {{ started_at|date:"Y-m-d H:i:s e" }}
-Finished:  {{ finished_at|date:"Y-m-d H:i:s e" }}
+{% endif %}The "{{ title }}" self-test failed: {{ passed }} of {{ total }} checks passed.
 
-Failed cases:
+Checks that failed:
 {% for cid in failed_case_ids %}  - {{ cid }}
-{% empty %}  (none recorded — a zero-case run closes 'error')
+{% empty %}  (none ran)
 {% endfor %}
-Investigate via the "eval {{ suite }}: ..." summary line in ContainerAppConsoleLogs_CL
-and the EvalRun / EvalResult rows for the run id above. There is never any message
-content, decrypted value, or PII in an eval record — assert on the metadata.
+Details
+Test: {{ suite }}
+Run: {{ run_id }} ({{ status }}, {{ trigger }})
+Started: {{ started_at|date:"j F Y H:i e" }}
+Finished: {{ finished_at|date:"j F Y H:i e" }}
+Server version: {{ git_sha }}
+Assistant version: {{ image_tag }}
+
+This email never includes anyone's messages.

@@ -32,6 +32,7 @@ from django.core.cache import cache
 logger = logging.getLogger(__name__)
 
 FEATURES = frozenset({"jev"})
+FEATURE_NAMES = {"jev": "Jev, which decides how to handle each message"}
 WINDOW_HOURS = 3
 MIN_CALLS = 5
 FAIL_RATIO = 0.5
@@ -129,16 +130,18 @@ def check_degradation(*, now: float | None = None) -> dict:
     if not fresh:
         return {"degraded": [d["feature"] for d in degraded], "alerted": []}
 
-    lines = [f"NBHD silent failure — last {WINDOW_HOURS}h:"]
+    lines = [f"Part of NBHD has been failing for the last {WINDOW_HOURS} hours:"]
     for d in fresh:
         total = d["ok"] + d["fail"]
         why = f" ({d['reason']})" if d["reason"] else ""
-        lines.append(f"  - {d['feature']}: {d['fail']}/{total} calls failed{why}")
-    lines.append("Features fall back quietly, so users see no error. Check logs for degradation lines.")
+        name = FEATURE_NAMES.get(d["feature"], d["feature"])
+        lines.append(f"  - {name}: {d['fail']} of {total} tries failed{why}")
+    lines.append("People still get replies, because NBHD falls back to a simpler way.")
+    lines.append('Details: search the logs for "degradation feature=".')
 
     from apps.common.operator_alert import send_operator_alert
 
-    status = send_operator_alert("\n".join(lines), subject="NBHD silent failure")
+    status = send_operator_alert("\n".join(lines), subject="NBHD: a hidden part is failing")
     alerted = []
     if status in ("delivered", "undeliverable"):
         for d in fresh:

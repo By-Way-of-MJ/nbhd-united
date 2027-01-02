@@ -129,12 +129,15 @@ EVAL_EMAIL_ALERTS_ENABLED = env.bool("EVAL_EMAIL_ALERTS_ENABLED", default=False)
 # App env vars verbatim (invariant §10). Empty ingest secret is fail-closed at
 # the endpoints; empty alert-email/dead-man values disable those optional paths.
 STEWARD_INGEST_SECRET = env("STEWARD_INGEST_SECRET", default="")
+OWNER_STATUS_KEY = env("OWNER_STATUS_KEY", default="")
 # Legacy rollout settings; Steward no longer reads these Telegram values.
 STEWARD_TELEGRAM_BOT_TOKEN = env("STEWARD_TELEGRAM_BOT_TOKEN", default="")
 STEWARD_TELEGRAM_CHAT_ID = env("STEWARD_TELEGRAM_CHAT_ID", default="")
 STEWARD_ALERT_EMAIL = env("STEWARD_ALERT_EMAIL", default="")
 STEWARD_DEADMAN_URL = env("STEWARD_DEADMAN_URL", default="")
+# Read-only GitHub keys: one per owner (MJ's own repos, then By-Way-of-MJ's).
 STEWARD_GITHUB_TOKEN = env("STEWARD_GITHUB_TOKEN", default="")
+STEWARD_GITHUB_ORG_TOKEN = env("STEWARD_GITHUB_ORG_TOKEN", default="")
 STEWARD_ASC_KEY_ID = env("STEWARD_ASC_KEY_ID", default="")
 STEWARD_ASC_ISSUER_ID = env("STEWARD_ASC_ISSUER_ID", default="")
 STEWARD_ASC_PRIVATE_KEY = env("STEWARD_ASC_PRIVATE_KEY", default="").replace("\\n", "\n")

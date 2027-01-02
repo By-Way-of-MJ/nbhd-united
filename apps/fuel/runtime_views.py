@@ -3832,7 +3832,7 @@ class RuntimeFuelAuditView(APIView):
     def get(self, request, tenant_id):
         from datetime import datetime, timedelta
 
-        from apps.cron.gateway_client import GatewayError, invoke_gateway_tool
+        from apps.cron.gateway_client import GatewayError, list_tenant_crons
         from apps.journal.models import Document
         from apps.orchestrator.fuel_cron import _FUEL_SESSION_PREFIX
         from apps.orchestrator.services import _extract_cron_jobs
@@ -3936,12 +3936,12 @@ class RuntimeFuelAuditView(APIView):
         # daily-note-only on purpose (the prep cron's idempotence gate).
         today_plan["workouts"] = [w for w in next_14d if w["date"] == str(today)]
 
-        # 3. fuel-related crons — gateway cron.list filtered to _fuel:* and
+        # 3. fuel-related crons — the live cron list filtered to _fuel:* and
         # any user-named cron whose name hints at workout activity.
         fuel_crons: list[dict] = []
         cron_list_error: str | None = None
         try:
-            list_result = invoke_gateway_tool(tenant, "cron.list", {"includeDisabled": True})
+            list_result = list_tenant_crons(tenant, {"includeDisabled": True})
             all_jobs = _extract_cron_jobs(list_result) or []
             workout_hints = (
                 "fuel",
