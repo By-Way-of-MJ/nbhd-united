@@ -319,16 +319,51 @@ def respond_to_wave(tenant, friendship_id, action: str) -> Friendship:
         return edge
 
     if action == "block":
-        if edge.status == Friendship.Status.BLOCKED:
-            return edge  # idempotent
-        edge.status = Friendship.Status.BLOCKED
-        edge.blocked_by = tenant
-        edge.responded_at = now
-        edge.save(update_fields=["status", "blocked_by", "responded_at"])
-        _purge_absorbed_between(tenant.id, _edge_other_party_id(edge, tenant.id))  # PR10: block = purge now
-        return edge
+        return _block_edge(tenant, edge.id)
 
     raise ValidationError("Unknown action.")
+
+
+@transaction.atomic
+def _block_edge(tenant, edge_id) -> Friendship:
+    """Record ``tenant``'s own block on the edge. Idempotent. If the other side
+    blocked first, both now stand, and nothing tells ``tenant`` about theirs."""
+    edge = Friendship.objects.select_for_update().get(id=edge_id)
+    now = timezone.now()
+    if edge.status == Friendship.Status.BLOCKED:
+        if edge.blocked_by_id != tenant.id and edge.also_blocked_at is None:
+            edge.also_blocked_at = now
+            edge.save(update_fields=["also_blocked_at"])
+        return edge
+    edge.status = Friendship.Status.BLOCKED
+    edge.blocked_by = tenant
+    edge.also_blocked_at = None
+    edge.responded_at = now
+    edge.save(update_fields=["status", "blocked_by", "also_blocked_at", "responded_at"])
+    _purge_absorbed_between(tenant.id, _edge_other_party_id(edge, tenant.id))  # PR10: block = purge now
+    return edge
+
+
+def block_person(tenant, user, other) -> Friendship:
+    """Block someone who may never have been a neighbor, so the pair may have no edge
+    yet. The caller has already established that ``tenant`` may see ``other``."""
+    pair = compute_pair_key(tenant.id, other.id)
+    edge = Friendship.objects.filter(pair_key=pair).first()
+    if edge is None:
+        try:
+            with transaction.atomic():
+                return Friendship.objects.create(
+                    requester=tenant,
+                    addressee=other,
+                    requested_by=user,
+                    requested_via="project",
+                    status=Friendship.Status.BLOCKED,
+                    blocked_by=tenant,
+                    responded_at=timezone.now(),
+                )
+        except IntegrityError:  # a wave or a block landed first
+            edge = Friendship.objects.get(pair_key=pair)
+    return _block_edge(tenant, edge.id)
 
 
 def _edge_other_party_id(edge, tenant_id):
@@ -346,15 +381,25 @@ def _purge_absorbed_between(a_id, b_id) -> None:
     ).update(purged_at=timezone.now())
 
 
+@transaction.atomic
 def unblock(tenant, friendship_id) -> Friendship:
-    """Lift a block. ONLY the blocker (``blocked_by``) may unblock; a non-party or
-    the blocked side gets 404 (no-reveal — the block was never disclosed to them).
-    Flips to ``revoked`` (NOT accepted): the relationship must be re-waved to
-    resume, so unblocking never silently restores a connection. Idempotent."""
+    """Lift ``tenant``'s own block; a non-party or the blocked side gets 404
+    (no-reveal — the block was never disclosed to them). Flips to ``revoked`` (NOT
+    accepted): the relationship must be re-waved to resume, so unblocking never
+    silently restores a connection. If the other side blocked too, theirs stays."""
     edge = _load_edge_for_party(tenant, friendship_id)
-    if edge.status != Friendship.Status.BLOCKED or edge.blocked_by_id != tenant.id:
+    edge = Friendship.objects.select_for_update().get(id=edge.id)
+    first = edge.blocked_by_id == tenant.id
+    if edge.status != Friendship.Status.BLOCKED or not (first or edge.also_blocked_at):
         # Not a block this tenant owns — don't confirm one exists.
         raise NotFound("No such block.")
+    if edge.also_blocked_at:
+        if first:
+            edge.blocked_by_id = _edge_other_party_id(edge, tenant.id)
+            edge.responded_at = edge.also_blocked_at
+        edge.also_blocked_at = None
+        edge.save(update_fields=["blocked_by", "responded_at", "also_blocked_at"])
+        return edge
     edge.status = Friendship.Status.REVOKED
     edge.blocked_by = None
     edge.revoked_at = timezone.now()
@@ -538,18 +583,24 @@ def _profile_public(profile) -> dict:
 
 
 def blocked_list(tenant) -> list[dict]:
-    """Neighbors THIS tenant has blocked (``blocked_by == tenant``) — the iOS
-    Settings Blocked-list. Only the blocker sees their own blocks."""
-    edges = list(Friendship.objects.filter(blocked_by=tenant, status=Friendship.Status.BLOCKED))
+    """People THIS tenant has blocked — the iOS Settings Blocked-list. Only the
+    blocker sees their own blocks."""
+    edges = list(
+        Friendship.objects.filter(
+            Q(blocked_by=tenant) | Q(Q(requester=tenant) | Q(addressee=tenant), also_blocked_at__isnull=False),
+            status=Friendship.Status.BLOCKED,
+        )
+    )
     other_ids = {(e.addressee_id if e.requester_id == tenant.id else e.requester_id): e for e in edges}
     profiles = {p.tenant_id: p for p in NeighborProfile.objects.filter(tenant_id__in=other_ids.keys())}
     out = []
     for other_id, edge in other_ids.items():
+        blocked_at = edge.responded_at if edge.blocked_by_id == tenant.id else edge.also_blocked_at
         out.append(
             {
                 "friendship_id": str(edge.id),
                 **_profile_public(profiles.get(other_id)),
-                "blocked_at": edge.responded_at.isoformat() if edge.responded_at else None,
+                "blocked_at": blocked_at.isoformat() if blocked_at else None,
             }
         )
     return out
@@ -579,23 +630,29 @@ def neighborhood_home(tenant, since=None) -> dict:
     call for the iOS home + moments dock. Bounded queries (no per-neighbor N+1),
     sent in two round trips: what the tenant has, then the details of those rows.
     All cross-tenant reads route through :mod:`apps.friends.access`."""
+    from .circles import circle_invites_plan
+
     memberships = access.authorize_mission(tenant, A.HOME, {})
     edges = access.accepted_edges_qs(tenant)
     pending = Friendship.objects.filter(Q(requester=tenant) | Q(addressee=tenant), status=Friendship.Status.PENDING)
     (
         (me, profiles, moments),
-        spark_counts,
+        sparks,
         thread_state,
         sky_ids,  # additive in_my_sky flag (Bounded Neighborhood; THE iOS flight contract)
         bonds,  # Web Neighborhood line thickness: a qualitative bucket, never a count.
         (reach, reach_total),  # Friends-of-friends as nameless bucketed counts (null below 3 / hidden network).
+        (crew, crew_invited),  # The people in my unfinished projects, neighbors or not.
+        circle_invites,  # Circles a neighbor asked me into; mine to answer.
     ) = run_together(
         _home_people_plan(tenant, edges, pending, since=since),
-        access.spark_counts_plan(tenant, edges),
+        access.neighbor_sparks_plan(tenant, edges),
         access.direct_thread_state_plan(tenant),
         access.sky_friendship_ids_plan(tenant),
         access.bond_plan(tenant, edges, memberships=memberships),
         access.reach_plan(tenant, edges),
+        _crew_plan(tenant, edges, memberships),
+        circle_invites_plan(tenant),
         as_tenant=tenant,
     )
     if me is None:
@@ -605,11 +662,13 @@ def neighborhood_home(tenant, since=None) -> dict:
     for edge in edges:
         cid = edge.addressee_id if edge.requester_id == tenant.id else edge.requester_id
         state = thread_state.get(cid, {})
+        spark_count, new_spark_count = sparks.get(cid, (0, 0))
         neighbors.append(
             {
                 "friendship_id": str(edge.id),
                 **_profile_public(profiles.get(cid)),
-                "spark_count": spark_counts.get(cid, 0),
+                "spark_count": spark_count,
+                "new_spark_count": new_spark_count,
                 "in_my_sky": edge.id in sky_ids,
                 "bond": bonds.get(cid, access.BOND_LIGHT),
                 "friends_since": (edge.responded_at or edge.created_at).date().isoformat(),
@@ -640,9 +699,12 @@ def neighborhood_home(tenant, since=None) -> dict:
             "needs_consent": me.accepted_terms_version != FRIENDS_TERMS_VERSION,
         },
         "neighbors": neighbors,
+        "crew": crew,
+        "crew_invited": crew_invited,
         "reach_total": reach_total,
         "pending_in": pending_in,
         "pending_out": pending_out,
+        "circle_invites": circle_invites,
         "moments": moments,
         "cursor": cursor,
     }
@@ -689,6 +751,29 @@ def _home_people_plan(tenant, edges, pending, *, since=None) -> ReadPlan:
         since=since,
     )
     return next(iter(mine), None), profiles, moments
+
+
+def _crew_plan(tenant, edges, memberships) -> ReadPlan:
+    """``(crew, invited)`` as the home sends them, by name. ``friendship_id`` is null for
+    someone in a project with me who isn't my neighbor yet; ``handle`` lets me wave."""
+    crew, invited = yield from access.crew_plan(tenant, memberships)
+    profile_rows = NeighborProfile.objects.filter(tenant_id__in=[*crew, *invited])
+    yield [profile_rows, edges]
+    profiles = {profile.tenant_id: profile for profile in profile_rows}
+    edge_ids = {_other_party(tenant, edge): str(edge.id) for edge in edges}
+
+    def people(projects_by_person):
+        rows = [
+            {
+                "friendship_id": edge_ids.get(person_id),
+                **_profile_public(profiles.get(person_id)),
+                "projects": projects,
+            }
+            for person_id, projects in projects_by_person.items()
+        ]
+        return sorted(rows, key=lambda row: ((row["display_name"] or "").casefold(), row["handle"] or ""))
+
+    return people(crew), people(invited)
 
 
 def _other_party(tenant, edge):
@@ -755,6 +840,7 @@ def _open_project_asks(tenant):
         return []
     return (
         access.my_open_project_asks(tenant)
+        .annotate(asker_hidden=Q(asked_by_id__in=access.blocked_by_viewer_ids(tenant, as_subquery=True)))
         .select_related("step", "step__shared_goal")
         .order_by(F("asked_at").desc(nulls_last=True))[:20]
     )
@@ -768,6 +854,7 @@ def _project_ask_moments(asks, profiles, *, since=None) -> list[dict]:
         if since is not None and stamp <= since:
             continue
         asker = profiles.get(row.asked_by_id)
+        name = asker.display_name if asker and asker.display_name else "A neighbor"
         out.append(
             {
                 "id": f"project_ask:{row.id}",
@@ -778,7 +865,8 @@ def _project_ask_moments(asks, profiles, *, since=None) -> list[dict]:
                 "step_id": str(row.step_id),
                 "project_title": row.step.shared_goal.title,
                 "step_title": row.step.title,
-                "asked_by_name": asker.display_name if asker and asker.display_name else "A neighbor",
+                # I blocked them: the step still needs my answer, so only the name goes.
+                "asked_by_name": "Someone" if row.asker_hidden else name,
             }
         )
     return out
@@ -1147,6 +1235,13 @@ def friend_galaxy(viewer_tenant, friendship_id) -> dict:
     edge = access.assert_neighbors(viewer_tenant, friendship_id)  # party + accepted, else 403
     owner_id = access.other_party_id(edge, viewer_tenant)
     snapshots = list(access.shared_star_qs(viewer_tenant, owner_id))
+    shared_at, last_opened, kept = access.neighbor_spark_details(viewer_tenant, edge, snapshots)
+    # A share withdrawn between the two reads has no date left: leave it out.
+    snapshots = sorted(
+        (snap for snap in snapshots if snap.id in shared_at),
+        key=lambda snap: (shared_at[snap.id], str(snap.id)),
+        reverse=True,
+    )
 
     # Synthesize a stable integer cluster_id per distinct non-empty label within
     # the shared subset (SharedLesson carries a scrubbed label, not a numeric id).
@@ -1167,6 +1262,9 @@ def friend_galaxy(viewer_tenant, friendship_id) -> dict:
                 "star_stage": snap.star_stage or "proto",
                 "x": snap.position_x,
                 "y": snap.position_y,
+                "shared_at": _iso_z(shared_at[snap.id]),
+                "is_new": last_opened is None or shared_at[snap.id] > last_opened,
+                "kept": kept.get(snap.id),  # my own copy: "pending" | "approved" | null
             }
         )
 
@@ -1747,7 +1845,12 @@ def patch_thread_membership(tenant, thread_id, *, muted=None, agent_absorb_enabl
     fields = {}
     if muted is not None:
         fields["muted"] = bool(muted)
-    if agent_absorb_enabled is not None:
+    if agent_absorb_enabled is True:
+        # Learning starts now: messages sent while it was off are never handed over.
+        FriendThreadMembership.objects.filter(thread=thread, tenant=tenant, agent_absorb_enabled=False).update(
+            agent_absorb_enabled=True, last_absorbed_seq=access.latest_seq(thread)
+        )
+    elif agent_absorb_enabled is not None:
         fields["agent_absorb_enabled"] = bool(agent_absorb_enabled)
     if fields:
         FriendThreadMembership.objects.filter(thread=thread, tenant=tenant).update(**fields)

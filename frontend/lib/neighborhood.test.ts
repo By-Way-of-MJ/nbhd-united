@@ -36,6 +36,12 @@ test("needs you: a wave note is quoted; a circle share without audience still re
   assert.equal(s.tag, "Share to a circle");
 });
 
+test("needs you: a circle invitation says who is asking and can be refused", () => {
+  const [c] = buildNeeds({ circles: [{ circle_id: "c1", name: "Sunday table", description: "", hue: 1, member_count: 3, invited_by: { handle: "maya", display_name: "Maya", avatar_hue: 2 }, created_at: "2027-01-01T00:00:00Z" }] });
+  assert.equal(c.text, "Maya invited you to “Sunday table”, 3 people. Members can see one another and the chat.");
+  assert.deepEqual([c.kind, c.id, c.action, c.dismiss], ["circle", "c1", "Join", "No thanks"]);
+});
+
 test("counts line", () => {
   assert.equal(countsLine(2, 2, 1), "2 neighbors · 2 circles · 1 project");
   assert.equal(countsLine(1, 0, 0), "1 neighbor · 0 circles · 0 projects");

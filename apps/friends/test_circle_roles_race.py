@@ -201,11 +201,11 @@ class CircleRolesRaceTest(TransactionTestCase):
         _accepted(self.birch, oak)
         errors = self._run_while_locked(
             lambda: CircleMembership.objects.filter(circle=self.circle, tenant=self.birch).update(status="removed"),
-            lambda: circles.add_circle_member(self.birch, self.birch.user, self.circle.id, "oak"),
+            lambda: circles.invite_to_circle(self.birch, self.birch.user, self.circle.id, ["oak"]),
         )
         self.assertEqual(errors, ["NotFound"])
         self.assertFalse(
-            CircleMembership.objects.filter(circle=self.circle, tenant=oak, status="active").exists(),
+            CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists(),
         )
 
     def test_remover_removed_during_the_wait_gets_not_found(self):
@@ -278,11 +278,11 @@ class CircleRolesRaceTest(TransactionTestCase):
         _accepted(self.birch, oak)
         errors = self._run_while_locked(
             lambda: Friendship.objects.filter(requester=self.birch, addressee=oak).delete(),
-            lambda: circles.add_circle_member(self.birch, self.birch.user, self.circle.id, "oak"),
+            lambda: circles.invite_to_circle(self.birch, self.birch.user, self.circle.id, ["oak"]),
         )
         self.assertEqual(errors, ["PermissionDenied"])
         self.assertFalse(
-            CircleMembership.objects.filter(circle=self.circle, tenant=oak, status="active").exists(),
+            CircleMembership.objects.filter(circle=self.circle, tenant=oak).exists(),
         )
 
     def test_join_is_refused_when_the_host_is_demoted_during_the_wait(self):

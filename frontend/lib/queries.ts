@@ -225,7 +225,8 @@ import {
   createCircle,
   joinCircle,
   fetchCircleDetail,
-  addCircleMember,
+  answerCircleInvite,
+  inviteToCircle,
   leaveCircle,
   removeCircleMember,
   regenerateInviteCode,
@@ -2871,13 +2872,24 @@ export function useJoinCircleMutation() {
   });
 }
 
-export function useAddCircleMemberMutation() {
+export function useInviteToCircleMutation() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, handle }: { id: string; handle: string }) => addCircleMember(id, handle),
+    mutationFn: ({ id, handle }: { id: string; handle: string }) => inviteToCircle(id, [handle]),
     onSettled: (_data, _err, variables) => {
       void qc.invalidateQueries({ queryKey: ["circle", variables.id] });
+    },
+  });
+}
+
+export function useAnswerCircleInviteMutation() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, yes }: { id: string; yes: boolean }) => answerCircleInvite(id, yes),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["neighborhood"] });
       void qc.invalidateQueries({ queryKey: ["circles"] });
+      void qc.invalidateQueries({ queryKey: ["friend-threads"] });
     },
   });
 }

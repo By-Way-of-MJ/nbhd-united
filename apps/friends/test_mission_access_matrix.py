@@ -135,6 +135,8 @@ MATRIX = (
     Route("invite", "POST", M + "members/", OWNERS, {"member_friendship_ids": ["{edge}"]}),
     Route("remove", "POST", M + "members/{membership_id}/remove/", OWNERS, VERSION),
     Route("cancel", "POST", M + "members/{membership_id}/cancel-invite/", OWNERS, VERSION),
+    Route("block-options", "GET", M + "members/{membership_id}/block/", ACTIVE),
+    Route("block", "POST", M + "members/{membership_id}/block/", ACTIVE),
     Route("finish", "POST", M + "finish/", OWNERS, VERSION),
     Route("ask-finish", "POST", M + "ask-finish/", ("member",)),
     Route("reopen-project", "POST", M + "reopen/", OWNERS, VERSION),
@@ -263,7 +265,8 @@ NON_MISSION = {
         waves/{friendship_id}/block/ shares/{pending_share_id}/approve/ shares/{pending_share_id}/reject/
         shares/{shared_lesson_id}/adopt/ absorbed/purge-group/ absorbed/{absorbed_item_id}/purge/
         threads/ threads/{thread_id}/messages/ threads/{thread_id}/read/ circles/ circles/join/
-        circles/{circle_id}/members/ circles/{circle_id}/leave/ circles/{circle_id}/remove/
+        circles/{circle_id}/members/ circles/{circle_id}/accept/ circles/{circle_id}/decline/
+        circles/{circle_id}/leave/ circles/{circle_id}/remove/
         circles/{circle_id}/invite-code/ circles/{circle_id}/group-link/ {friendship_id}/visited/ {friendship_id}/sky/
         {friendship_id}/unblock/ invites/ invites/{token}/claim/""",
     "PATCH": "profile/ threads/{thread_id}/membership/",

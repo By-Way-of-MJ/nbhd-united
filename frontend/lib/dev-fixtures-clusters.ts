@@ -30,6 +30,7 @@ const hidden = new Set<string>();
 const removed = new Map<string, Set<string>>();
 const codes = new Map<string, string>();
 const groupLinks = new Map<string, { url: string; expires_at: string }>();
+const asked = new Map<string, string[]>();
 const left = new Set<string>();
 
 function at(dayOffset: number, hour: number, minute: number): string {
@@ -80,6 +81,11 @@ export function clusterRemoved(circleId: string): Set<string> {
 
 export function clusterGroupLink(circleId: string) {
   return groupLinks.get(circleId) ?? null;
+}
+
+/** Handles I asked in here who haven't answered. */
+export function clusterAsked(circleId: string): string[] {
+  return asked.get(circleId) ?? [];
 }
 
 export function clusterInviteCode(circleId: string, fallback: string | null): string | null {
@@ -149,7 +155,9 @@ export function clusterFixture(p: string, method: string, body: Body, people: (t
       codes.set(id, code);
       return { circle_id: id, invite_code: code };
     }
-    return { circle_id: id, added: String(body.handle ?? "") };
+    const handles = Array.isArray(body.handles) ? body.handles.map(String) : [];
+    asked.set(id, [...(asked.get(id) ?? []), ...handles]);
+    return { circle_id: id, invited: handles };
   }
   return undefined;
 }

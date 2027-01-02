@@ -64,6 +64,7 @@ class AssistantChatKindsTest(TestCase):
         self.edge = _edge(self.sender, self.reader)
 
         self.direct_thread = services.open_thread(self.sender, str(self.edge.id))
+        self.direct_thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
         self.direct_message = _message(self.direct_thread, self.sender, "direct-1", "DIRECT_CHAT_TEXT")
         self.direct_membership = FriendThreadMembership.objects.get(thread=self.direct_thread, tenant=self.reader)
 
@@ -193,6 +194,7 @@ class ProjectOnlyEnvelopeTest(TestCase):
 
     def test_envelope_counts_the_direct_message_but_not_the_project_message(self):
         direct_thread = services.open_thread(self.sender, str(self.edge.id))
+        direct_thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
         _message(direct_thread, self.sender, "direct-waiting-1", "DIRECT_WAITING_TEXT")
         _message(self.project_thread, self.sender, "project-waiting-1", "PROJECT_WAITING_TEXT")
         self.assertEqual(

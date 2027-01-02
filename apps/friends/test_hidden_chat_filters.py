@@ -75,6 +75,7 @@ class _DirectChatMixin:
         _profile(self.b, "bb")
         self.edge = _accepted(self.a, self.b)
         self.thread = services.open_thread(self.a, str(self.edge.id))
+        self.thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
 
 
 class AbsorbReportedMessageTest(_DirectChatMixin, TestCase):

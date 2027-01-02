@@ -94,6 +94,9 @@ class Friendship(models.Model):
     pair_key = models.CharField(max_length=73, unique=True, editable=False)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
     blocked_by = models.ForeignKey(Tenant, on_delete=models.CASCADE, null=True, blank=True, related_name="+")
+    # Set when the OTHER side blocked too. Each side's block is their own: lifting
+    # one leaves the second standing, and neither is told about the other's.
+    also_blocked_at = models.DateTimeField(null=True, blank=True)
     requested_via = models.CharField(max_length=16, default="handle")  # handle | link | qr | referral
     invite = models.ForeignKey("FriendInvite", on_delete=models.SET_NULL, null=True, blank=True)
     invite_note = models.CharField(max_length=280, blank=True)
@@ -466,7 +469,9 @@ class FriendThreadMembership(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="+")
     role = models.CharField(max_length=8, default="member")  # member | admin
     muted = models.BooleanField(default=False)  # mute APNs nudges
-    agent_absorb_enabled = models.BooleanField(default=True)  # mute MY agent's absorption of THIS thread
+    # Whether MY agent may read THIS thread. Private messages start off and each person
+    # turns it on; Circle threads set it explicitly from the choice made on joining.
+    agent_absorb_enabled = models.BooleanField(default=False)
     last_read_seq = models.BigIntegerField(default=0)  # unread counts
     last_absorbed_seq = models.BigIntegerField(default=0)  # idempotent agent-absorb cursor
     joined_at = models.DateTimeField(auto_now_add=True)
@@ -683,7 +688,10 @@ class CircleMembership(models.Model):
     share_preferences = models.JSONField(default=dict)  # categories the agent MAY suggest sharing
     agent_absorb_enabled = models.BooleanField(default=True)
     muted = models.BooleanField(default=False)
-    status = models.CharField(max_length=8, default="active")  # active | left | removed
+    status = models.CharField(max_length=8, default="active")  # invited | active | declined | left | removed
+    # Who asked them in, and when. Only an "invited" row is waiting for an answer.
+    invited_by = models.ForeignKey(Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+    invited_at = models.DateTimeField(null=True, blank=True)
     joined_at = models.DateTimeField(auto_now_add=True)
     left_at = models.DateTimeField(null=True, blank=True)
 

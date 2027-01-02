@@ -7,6 +7,7 @@
 import type {
   AbsorbedItem,
   ChatThread,
+  CircleInvite,
   HomeNeighbor,
   HomeWave,
   MissionAsk,
@@ -28,7 +29,7 @@ export function countsLine(neighbors: number, clusters: number, projects: number
 
 // ── Needs you ─────────────────────────────────────────────────────────────
 
-export type NeedKind = "share" | "wave" | "ask" | "action";
+export type NeedKind = "share" | "wave" | "circle" | "ask" | "action";
 
 export interface Need {
   key: string;
@@ -49,7 +50,7 @@ export interface Need {
 
 // People-first: a person waiting on you, then what your assistant wants to
 // send out, then asks to help, then task suggestions.
-const KIND_ORDER: Record<NeedKind, number> = { wave: 0, share: 1, ask: 2, action: 3 };
+const KIND_ORDER: Record<NeedKind, number> = { wave: 0, circle: 1, share: 2, ask: 3, action: 4 };
 
 function ms(iso: string | null | undefined): number {
   const t = iso ? Date.parse(iso) : NaN;
@@ -64,6 +65,7 @@ function quote(s: string, max = 180): string {
 export function buildNeeds(input: {
   shares?: PendingShare[];
   waves?: HomeWave[];
+  circles?: CircleInvite[];
   asks?: MissionAsk[];
   actions?: PendingGoalAction[];
 }): Need[] {
@@ -91,6 +93,18 @@ export function buildNeeds(input: {
       dismiss: "Not now",
       at: ms(w.created_at),
       id: w.friendship_id,
+    });
+  }
+  for (const c of input.circles ?? []) {
+    out.push({
+      key: `circle:${c.circle_id}`,
+      kind: "circle",
+      tag: "Circle",
+      text: `${c.invited_by.display_name} invited you to ${quote(c.name, 120)}, ${plural(c.member_count, "person", "people")}. Members can see one another and the chat.`,
+      action: "Join",
+      dismiss: "No thanks",
+      at: ms(c.created_at),
+      id: c.circle_id,
     });
   }
   for (const a of input.asks ?? []) {

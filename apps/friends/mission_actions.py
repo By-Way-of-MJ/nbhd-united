@@ -28,6 +28,8 @@ class MissionAction(StrEnum):
     INVITE = "invite"
     REMOVE = "remove"
     CANCEL = "cancel"
+    BLOCK_OPTIONS = "block-options"
+    BLOCK = "block"
     FINISH = "finish"
     ASK_FINISH = "ask-finish"
     REOPEN_PROJECT = "reopen-project"
@@ -171,7 +173,7 @@ MIXED_ACTIONS = {
     A.NBHD_SEND_TO_USER,
 }
 
-PROJECT_READS = {A.DETAIL, A.PLAN, A.NOTES, A.PHOTO}
+PROJECT_READS = {A.DETAIL, A.PLAN, A.NOTES, A.PHOTO, A.BLOCK_OPTIONS}
 FINISHED_ACTIONS = PROJECT_READS | {
     A.SETTINGS,
     A.LINK,
@@ -179,6 +181,7 @@ FINISHED_ACTIONS = PROJECT_READS | {
     A.REOPEN_PROJECT,
     A.LEAVE,
     A.DECLINE,
+    A.BLOCK,
     A.EDIT_NOTE,
     A.DELETE_NOTE,
     A.REPORT,

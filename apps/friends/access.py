@@ -32,7 +32,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import connection, transaction
-from django.db.models import Case, Count, Exists, F, Max, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
+from django.db.models import Case, Count, Exists, F, Max, Min, OuterRef, Prefetch, Q, QuerySet, Subquery, When, Window
 from django.db.models.functions import RowNumber
 from django.utils import timezone
 from rest_framework.exceptions import NotFound
@@ -170,6 +170,31 @@ def blocked_counterpart_ids(viewer_tenant, *, as_subquery=False) -> set | QueryS
     return ids if as_subquery else set(ids)
 
 
+def blocked_by_viewer_ids(viewer_tenant, *, as_subquery=False) -> set | QuerySet:
+    """Tenant ids the viewer blocked THEMSELVES. A project shows its blocker "someone
+    else" in place of these people. The blocked side still sees the blocker's name:
+    if it vanished there too, the block would give itself away."""
+    vid = _tenant_id(viewer_tenant)
+    ids = Friendship.objects.filter(
+        Q(blocked_by_id=vid) | Q(Q(requester_id=vid) | Q(addressee_id=vid), also_blocked_at__isnull=False),
+        status=Friendship.Status.BLOCKED,
+    ).values_list(Case(When(requester_id=vid, then="addressee_id"), default="requester_id"), flat=True)
+    return ids if as_subquery else set(ids)
+
+
+def standing_block(viewer_tenant, mission_id, membership_id) -> Friendship | None:
+    """My own block on someone from a project I was once in, or None. Lets the request
+    that blocked them and left the project be sent again after a lost answer."""
+    vid = _tenant_id(viewer_tenant)
+    rows = mission_memberships().filter(shared_goal_id=mission_id)
+    other_id = rows.filter(pk=membership_id).exclude(tenant_id=vid).values_list("tenant_id", flat=True).first()
+    if other_id is None or not rows.filter(tenant_id=vid).exists():
+        return None
+    if other_id not in blocked_by_viewer_ids(vid):
+        return None
+    return Friendship.objects.get(pair_key=compute_pair_key(vid, other_id))
+
+
 def is_blocked_pair(a_id, b_id) -> bool:
     """True iff a ``blocked`` edge exists between the two tenants (either who)."""
     edge = Friendship.objects.filter(pair_key=compute_pair_key(a_id, b_id)).first()
@@ -248,6 +273,102 @@ def spark_counts_by_owner(viewer_tenant) -> dict:
     ONE grouped query (no per-neighbor N+1 for the home BFF). A badge count; it
     doesn't subtract the viewer's own reports (negligible for a badge)."""
     return run_together(spark_counts_plan(viewer_tenant, accepted_edges_qs(viewer_tenant)))[0]
+
+
+def neighbor_sparks_plan(viewer_tenant, edges) -> ReadPlan:
+    """``{owner_tenant_id: (total, new)}`` for the Neighborhood home. The same rows the
+    sparks list shows (reported ones left out). ``new`` = first shared after the viewer
+    last opened that neighbor's list; everything is new until they open it once."""
+    viewer_id = _tenant_id(viewer_tenant)
+    circle_ids = _active_circle_ids_qs(viewer_tenant)
+    visits = WormholeVisit.objects.filter(viewer_tenant_id=viewer_id).values_list("friendship_id", "last_visited_at")
+    yield [edges, circle_ids, visits]
+    if not edges:
+        return {}
+    owner_edge = {other_party_id(edge, viewer_id): edge.id for edge in edges}
+    grants = (
+        _visible_grants(list(owner_edge.values()), list(circle_ids))
+        .filter(shared_lesson__owner_tenant_id__in=list(owner_edge))
+        .exclude(shared_lesson_id__in=_reported_shared_lesson_ids(viewer_id))
+        .values("shared_lesson__owner_tenant_id", "shared_lesson_id")
+        .annotate(shared_at=Min("created_at"))
+        .order_by()
+    )
+    yield [grants]
+    opened = dict(visits)
+    out: dict = {}
+    for row in grants:
+        owner_id = row["shared_lesson__owner_tenant_id"]
+        last = opened.get(owner_edge[owner_id])
+        total, new = out.get(owner_id, (0, 0))
+        out[owner_id] = (total + 1, new + (last is None or row["shared_at"] > last))
+    return out
+
+
+def _visible_grants(friendship_ids, circle_ids) -> QuerySet:
+    audience = Q(friendship_id__in=friendship_ids)
+    if circle_ids:
+        audience |= Q(circle_id__in=circle_ids)
+    return LessonShareGrant.objects.filter(
+        audience, status=LessonShareGrant.Status.ACTIVE, shared_lesson__scrub_status=SharedLesson.ScrubStatus.READY
+    )
+
+
+def neighbor_spark_details(viewer_tenant, edge, snapshots) -> tuple[dict, object, dict]:
+    """What the sparks list says about already-visible ``snapshots`` of one neighbor:
+    ``({shared_lesson_id: shared_at}, last_opened_at_or_None, {shared_lesson_id: kept_status})``.
+    ``kept_status`` is the viewer's OWN copy (see :func:`adopt_shared_lesson`)."""
+    viewer_id = _tenant_id(viewer_tenant)
+    ids = [snapshot.id for snapshot in snapshots]
+    if not ids:
+        return {}, None, {}
+    circle_ids = _shared_active_circle_ids(viewer_id, other_party_id(edge, viewer_id))
+    shared_at = dict(
+        _visible_grants([edge.id], circle_ids)
+        .filter(shared_lesson_id__in=ids)
+        .values("shared_lesson_id")
+        .annotate(first=Min("created_at"))
+        .order_by()
+        .values_list("shared_lesson_id", "first")
+    )
+    visit = WormholeVisit.objects.filter(viewer_tenant_id=viewer_id, friendship=edge).first()
+    refs = {f"shared_lesson:{pk}": pk for pk in ids}
+    kept = {
+        refs[ref]: status
+        for ref, status in viewer_tenant.lessons.filter(source_ref__in=list(refs))
+        .exclude(status="dismissed")
+        .values_list("source_ref", "status")
+    }
+    return shared_at, visit.last_visited_at if visit else None, kept
+
+
+def crew_plan(viewer_tenant, my_memberships) -> ReadPlan:
+    """The people in my unfinished projects: ``(crew, invited)``, each
+    ``{tenant_id: [{mission_id, title, membership_id}]}``, projects by title.
+
+    Crew = joined an active project I have also joined, so it always goes both ways.
+    Invited = people *I* invited who haven't answered, unless they are crew already.
+    People I blocked appear in neither. Someone who blocked ME stays (they are still in
+    the project): dropping out of this list would tell me about it."""
+    viewer_id = _tenant_id(viewer_tenant)
+    mine = my_memberships.filter(shared_goal__status=SharedGoal.Status.ACTIVE).values("shared_goal_id")
+    rows = (
+        SharedGoalMembership.objects.filter(
+            Q(status="active") | Q(status="invited", invited_by_id=viewer_id), shared_goal_id__in=mine
+        )
+        .exclude(tenant_id=viewer_id)
+        .exclude(tenant_id__in=blocked_by_viewer_ids(viewer_id, as_subquery=True))
+        .order_by("shared_goal__title", "shared_goal_id")
+        .values_list("tenant_id", "status", "shared_goal_id", "shared_goal__title", "id")
+    )
+    yield [rows]
+    crew: dict = defaultdict(list)
+    invited: dict = defaultdict(list)
+    for tenant_id, status, goal_id, title, membership_id in rows:
+        (crew if status == "active" else invited)[tenant_id].append(
+            {"mission_id": str(goal_id), "title": title, "membership_id": str(membership_id)}
+        )
+    return dict(crew), {tenant_id: goals for tenant_id, goals in invited.items() if tenant_id not in crew}
 
 
 def spark_counts_plan(viewer_tenant, edges) -> ReadPlan:
@@ -507,6 +628,20 @@ def create_grant(shared_lesson, friendship=None, circle=None, granted_by=None) -
         grant.granted_by = granted_by
         grant.save(update_fields=["status", "revoked_at", "granted_by"])
     return grant
+
+
+def open_circle_invites_qs() -> QuerySet[CircleMembership]:
+    """Circle invitations that can still be answered: whoever sent one is still in the
+    circle and still a neighbor. Ending the friendship or blocking takes it back."""
+    from_neighbor = Friendship.objects.filter(
+        Q(requester_id=OuterRef("invited_by_id"), addressee_id=OuterRef("tenant_id"))
+        | Q(addressee_id=OuterRef("invited_by_id"), requester_id=OuterRef("tenant_id")),
+        status=Friendship.Status.ACCEPTED,
+    )
+    from_member = CircleMembership.objects.filter(
+        circle_id=OuterRef("circle_id"), tenant_id=OuterRef("invited_by_id"), status="active"
+    )
+    return CircleMembership.objects.filter(Exists(from_neighbor), Exists(from_member), status="invited")
 
 
 def my_active_circle_ids(tenant) -> list:
@@ -1775,6 +1910,12 @@ def _bind_children(actor, action, scope, grant):
                 raise Forbidden("Only the author can edit this note.")
             if member.role != "owner" or (note["author__role"] == "owner" and note["author__status"] == "active"):
                 raise Forbidden("You cannot delete this person's note.")
+    elif action in {A.BLOCK_OPTIONS, A.BLOCK}:
+        # Anyone in the project's roster but me, whatever became of their membership.
+        grant.target = _item(
+            mission_memberships().filter(shared_goal=goal).exclude(tenant_id=member.tenant_id),
+            scope.get("membership_id"),
+        )
     elif action in {A.REMOVE, A.CANCEL, A.PROMOTE}:
         targets = mission_memberships().filter(shared_goal=goal)
         if action == A.PROMOTE:
@@ -2343,6 +2484,12 @@ def _step_snapshot_fields(row):
     return fields
 
 
+# Someone the viewer blocked, inside a project they still share: hide the person,
+# never the state of the work. App versions without ``hidden`` show the name as is.
+HIDDEN_NAME = "Someone else"
+HIDDEN_PERSON = {"handle": None, "display_name": HIDDEN_NAME, "hue": 210, "photo_url": None, "hidden": True}
+
+
 @planned
 def project_snapshot(goal, *, viewer) -> ReadPlan:
     """Eager control-plane data; mute and archive preferences are private to the viewer.
@@ -2353,9 +2500,10 @@ def project_snapshot(goal, *, viewer) -> ReadPlan:
     blocked = blocked_counterpart_ids(viewer, as_subquery=True)
     visible_notes = Q(notes__id__in=project_notes_visible(goal, viewer).values("id"))
     memberships = mission_memberships().filter(shared_goal=goal)
-    members = memberships.annotate(finish_asked=Exists(recent_finish_asks(goal, viewer_id))).values(
-        "id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked"
-    )
+    members = memberships.annotate(
+        finish_asked=Exists(recent_finish_asks(goal, viewer_id)),
+        hidden=Q(tenant_id__in=blocked_by_viewer_ids(viewer, as_subquery=True)),
+    ).values("id", "tenant_id", "role", "status", "muted", "archived_at", "linked_goal_id", "finish_asked", "hidden")
     assignments = project_assignments(goal).values(*ASSIGNMENT_FIELDS, hide_note=Q(membership__tenant_id__in=blocked))
     milestone_rows = project_milestones(goal).values(*MILESTONE_COLUMNS, "created_by_id")
     profile_rows = NeighborProfile.objects.filter(tenant_id__in=memberships.values("tenant_id"))
@@ -2413,6 +2561,8 @@ def project_snapshot(goal, *, viewer) -> ReadPlan:
             "hue": profile.avatar_hue if profile else 210,
             "photo_url": photo_url(profile),
         }
+        if member["hidden"]:
+            person.update(HIDDEN_PERSON)
         if member["id"] == viewer_membership_id:
             person.update(
                 muted=member["muted"],

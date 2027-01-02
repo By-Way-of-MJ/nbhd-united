@@ -273,6 +273,7 @@ class ReviewRegressionTests(TransactionTestCase):
         _profile(sender, "sender")
         edge = _edge(sender, viewer)
         thread = services.open_thread(sender, str(edge.id))
+        thread.memberships.update(agent_absorb_enabled=True)  # learning starts off; both turned it on
         with mock.patch("apps.friends.services._notify_friend_message"):
             message, _ = services.send_friend_message(sender, sender.user, str(thread.id), "m1", "private words")
         membership = FriendThreadMembership.objects.get(thread=thread, tenant=viewer)

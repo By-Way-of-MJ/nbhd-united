@@ -114,6 +114,7 @@ RAW_CALLERS = {
     "friends/digest.py": "Discover recipients before authorizing each digest claim.",
     "friends/envelope.py": "Schedule refreshes for the roster. Each render checks access.",
     "friends/project_assistant.py": "Build approved context and apply changes to a bound project.",
+    "friends/project_blocks.py": "Weigh and apply a block's choices in projects both people are in.",
     "friends/project_notes.py": "Display visible notes and update the authorized note and activity.",
     "friends/project_notifications.py": "Filter bulk recipients and find reminder candidates.",
     "friends/project_prep.py": "Read visible notes and manage private pages for an authorized prep run.",

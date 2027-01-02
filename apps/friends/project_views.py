@@ -10,7 +10,7 @@ from rest_framework.views import APIView
 from apps.router.chat_gates import _tenant_allowed
 from apps.tenants.authentication import JWTAuthenticationWithRLS
 
-from . import access, project_notes, project_prep
+from . import access, project_blocks, project_notes, project_prep
 from . import project_services as projects
 from .mission_actions import MissionAction as A
 from .project_flags import projects_v2_enabled
@@ -84,6 +84,20 @@ class MemberActionView(ProjectView):
                 cancel=action == "cancel-invite",
             )
         )
+
+
+class MemberBlockView(ProjectView):
+    """GET what blocking this person would mean for the projects we share; POST to block
+    them with a choice for each. Works for anyone in the project, neighbor or not."""
+
+    def get(self, request, mission_id, membership_id):
+        return Response(project_blocks.options(self.get_tenant(request), mission_id, membership_id))
+
+    def post(self, request, mission_id, membership_id):
+        edge = project_blocks.block(
+            self.get_tenant(request), request.user, mission_id, membership_id, self.data(request)
+        )
+        return Response({"friendship_id": str(edge.id), "status": "blocked"})
 
 
 class ProjectLifecycleView(ProjectView):

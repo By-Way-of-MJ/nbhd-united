@@ -15,13 +15,13 @@ import { getErrorMessage } from "@/lib/errors";
 import { clusterInviteUrl } from "@/lib/neighborhood";
 import { clusterCss } from "@/lib/people-sky/renderer";
 import {
-  useAddCircleMemberMutation,
   useCircleDetailQuery,
   useLeaveCircleMutation,
   useNeighborhoodHomeQuery,
   useOpenThreadMutation,
   usePatchMembershipMutation,
   useGroupLinkMutation,
+  useInviteToCircleMutation,
   useRegenerateInviteCodeMutation,
   useRemoveCircleMemberMutation,
   useSendWaveMutation,
@@ -248,7 +248,7 @@ function GroupLinkBlock({ circle }: { circle: CircleDetail }) {
 function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { circle: CircleDetail; neighbors: HomeNeighbor[]; focusInvite: boolean; onPerson: (m: CircleMember) => void; onLeft: (message: string) => void }) {
   const regenerate = useRegenerateInviteCodeMutation();
   const leave = useLeaveCircleMutation();
-  const add = useAddCircleMemberMutation();
+  const invite = useInviteToCircleMutation();
   const { data: threads = [] } = useThreadsQuery();
   const membership = usePatchMembershipMutation(circle.thread_id ?? "");
   const [confirmLeave, setConfirmLeave] = useState(false);
@@ -261,6 +261,8 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
   const host = circle.members.find((m) => m.role === "admin" && !m.is_me);
   const mine = threads.find((t) => t.thread_id === circle.thread_id);
   const inCluster = new Set(circle.members.map((m) => m.handle?.toLowerCase()).filter(Boolean));
+  const waiting = circle.invited ?? [];
+  waiting.forEach((p) => p.handle && inCluster.add(p.handle.toLowerCase()));
   const addable = neighbors.filter((n) => !inCluster.has(n.handle.toLowerCase())).sort((a, b) => a.display_name.localeCompare(b.display_name));
 
   useEffect(() => {
@@ -275,13 +277,13 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
   const submitAdd = (e: FormEvent) => {
     e.preventDefault();
     const n = addable.find((x) => x.handle === adding);
-    if (!n || add.isPending) return;
+    if (!n || invite.isPending) return;
     setAddError("");
-    add.mutate(
+    invite.mutate(
       { id: circle.circle_id, handle: n.handle },
       {
         onSuccess: () => {
-          emitToast(`${n.display_name} is in the circle.`, "success");
+          emitToast(`${n.display_name} can now say yes or no.`, "success");
           setAdding("");
         },
         onError: (err) => setAddError(getErrorMessage(err)),
@@ -356,7 +358,7 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
           <form onSubmit={submitAdd} className="flex flex-col gap-1.5">
             <div className="flex items-end gap-3">
               <label className="flex min-w-0 flex-1 flex-col gap-1">
-                <span className="text-[0.75rem] text-os-faint">Or bring in one of your neighbors</span>
+                <span className="text-[0.75rem] text-os-faint">Invite one of your neighbors. They choose yes or no.</span>
                 <select value={adding} onChange={(e) => setAdding(e.target.value)} className="os-focus min-h-[44px] w-full border-0 border-b border-os-ring bg-os-sky text-[0.9375rem] text-os-ink outline-none">
                   <option value="">Choose a neighbor&hellip;</option>
                   {addable.map((n) => (
@@ -366,13 +368,14 @@ function ClusterPeople({ circle, neighbors, focusInvite, onPerson, onLeft }: { c
                   ))}
                 </select>
               </label>
-              <button type="submit" className={ghostBtnCls} disabled={!adding || add.isPending}>
-                {add.isPending ? "Adding…" : "Add"}
+              <button type="submit" className={ghostBtnCls} disabled={!adding || invite.isPending}>
+                {invite.isPending ? "Inviting…" : "Invite"}
               </button>
             </div>
             {addError ? <ErrorLine>{addError}</ErrorLine> : null}
           </form>
         ) : null}
+        {waiting.length ? <p className="text-[0.8125rem] text-os-faint">Hasn&rsquo;t answered yet: {waiting.map((p) => p.display_name).join(", ")}</p> : null}
       </section>
 
       {circle.thread_id ? (

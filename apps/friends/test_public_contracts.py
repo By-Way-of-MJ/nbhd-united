@@ -439,6 +439,7 @@ class PublicContractTests(TestCase):
             set(public_contracts.MILESTONE_COLUMNS) | {"can_edit", "done_count", "total", "projected_date"},
         )
         person = set(public_contracts._MEMBER_FIELDS) | set(public_contracts._SELF_FIELDS)
+        person.remove("hidden")  # Only ever on someone I blocked, so never on my own row.
         populated(next(m for m in plan["members"] if m["id"] == plan["my_membership_id"]), person)
         reviewed = next(s for s in plan["steps"] if s["title"] == "Dig")
         released = next(s for s in plan["steps"] if s["title"] == "Plant")
