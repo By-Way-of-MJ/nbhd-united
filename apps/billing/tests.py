@@ -104,11 +104,12 @@ class BYOBillingTest(TestCase):
     def test_byo_opus_chat_records_zero_cost(self):
         # Same shape, different BYO model id, including the dotted variant
         # that OpenRouter sometimes echoes back (claude-opus-4.7).
-        for model_id in (ANTHROPIC_OPUS_MODEL, ANTHROPIC_OPUS_MODEL.replace("-4-7", "-4.7")):
+        model_ids = (ANTHROPIC_OPUS_MODEL, ANTHROPIC_OPUS_MODEL.replace("-4-7", "-4.7"))
+        for index, model_id in enumerate(model_ids):
             with self.subTest(model_id=model_id):
                 tenant = create_tenant(
                     display_name=f"BYO opus {model_id}",
-                    telegram_chat_id=555000000 + abs(hash(model_id)) % 999,
+                    telegram_chat_id=555000000 + index,
                 )
                 record = record_usage(
                     tenant=tenant,
