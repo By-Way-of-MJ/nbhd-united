@@ -1322,6 +1322,13 @@ export function dismissLesson(id: number): Promise<Lesson> {
   });
 }
 
+export function updateLesson(id: number, changes: Pick<Lesson, "text">): Promise<Lesson> {
+  return apiFetch<Lesson>(`/api/v1/lessons/${id}/`, {
+    method: "PATCH",
+    body: JSON.stringify(changes),
+  });
+}
+
 export function deleteLesson(id: number): Promise<void> {
   return apiFetch<void>(`/api/v1/lessons/${id}/`, { method: "DELETE" });
 }
