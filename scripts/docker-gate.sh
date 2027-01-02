@@ -115,6 +115,8 @@ rm -rf /var/lib/apt/lists/*
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 pip install "ruff==0.15.21"
+# Lets parallel test workers report a failing test. Without it a failure crashes the run.
+pip install "tblib==3.2.2"
 pip install --no-deps https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl || python -m spacy download en_core_web_sm
 
 echo "--- Run ruff lint ---"
@@ -154,7 +156,21 @@ echo "--- Run Django checks and tests ---"
   python manage.py makemigrations --check --dry-run
   python manage.py migrate --noinput
   python manage.py check
-  python manage.py test apps/
+
+  # Fetch the PII model once, so the workers below do not queue for the same
+  # download. Hugging Face ships it without a safetensors copy, and transformers
+  # then fetches one on a background thread in every worker. Those threads poll a
+  # shared file lock with time.sleep and break tests that count sleeps.
+  export DISABLE_SAFETENSORS_CONVERSION=1
+  python manage.py shell -c "from apps.pii.engine import get_deberta_pii_pipeline; get_deberta_pii_pipeline()" \
+    || echo "WARNING: PII model not prefetched; tests will fetch it themselves."
+
+  # Each worker gets its own copy of the test database. Capped at 8: more workers
+  # mean more copies to create. DOCKER_GATE_TEST_WORKERS=1 runs one at a time.
+  cores="$(nproc)"
+  workers="${DOCKER_GATE_TEST_WORKERS:-$(( cores < 8 ? cores : 8 ))}"
+  echo "Test workers: $workers (cores: $cores)"
+  python manage.py test apps/ --parallel "$workers"
 )
 
 echo "--- Config validator check ---"
@@ -200,6 +216,7 @@ BACKEND_SCRIPT
     --network "container:$POSTGRES_CONTAINER" \
     --mount "type=bind,source=$SNAPSHOT,target=/repo,readonly" \
     --volume "$DOCKER_GATE_CACHE_DIR/pip:/root/.cache/pip" \
+    --env DOCKER_GATE_TEST_WORKERS \
     --workdir /workspace \
     python:3.12 \
     bash -euo pipefail -c "$backend_script"
