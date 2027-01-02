@@ -21,6 +21,9 @@ from apps.tenants.situation import is_assignable_profile_timezone
 logger = logging.getLogger(__name__)
 
 PLACE_DECAY = timedelta(hours=48)
+# A place the user told us about, with no end date. apps.tenants.trip_check asks
+# about it every few days; with no answer at all it stops counting after this.
+OPEN_TRIP_MAX = timedelta(days=14)
 STALE_NUDGE_WINDOW = timedelta(days=14)
 DEVICE_TZ_TTL = timedelta(days=7)
 TZ_ASK_WINDOW = timedelta(hours=24)
@@ -186,13 +189,22 @@ def is_place_fresh(situation, now=None) -> bool:
     "is this place still where the user is?" with this predicate, so the
     place the agent sees and the place the forecast is fetched for can never
     disagree.
+
+    An end date the user gave decides on its own. Without one, a place they told
+    the assistant about lasts ``OPEN_TRIP_MAX``, anything else ``PLACE_DECAY``.
     """
     if situation is None:
         return False
     now = now or timezone.now()
     label = (getattr(situation, "current_place_label", "") or "").strip()
     observed_at = getattr(situation, "current_place_last_observed_at", None)
-    return bool(label and observed_at and now - observed_at <= PLACE_DECAY)
+    if not (label and observed_at):
+        return False
+    until = getattr(situation, "current_place_until", None)
+    if until is not None:
+        return now <= until
+    told_by_user = getattr(situation, "current_place_source", "") == "assistant"
+    return now - observed_at <= (OPEN_TRIP_MAX if told_by_user else PLACE_DECAY)
 
 
 def _format_place_observed_at(tenant: Tenant, observed_at, now) -> str:
@@ -311,10 +323,13 @@ def render_situation(tenant: Tenant) -> ReadPlan:
     if place_fresh:
         as_of = _format_place_observed_at(tenant, situation.current_place_last_observed_at, now)
         home_clause = f"; home base {home or 'not set'}" if traveling else ""
-        place_line = f"Current location: {place_label} (as of {as_of}{home_clause})."
+        until = situation.current_place_until
+        until_clause = f"; there until {until.astimezone(tenant_tz(tenant)):%b %-d}" if until else ""
+        place_line = f"Current location: {place_label} (as of {as_of}{until_clause}{home_clause})."
         purpose_line = _PLACE_PURPOSE_LINE
     elif (
         known_away
+        and situation.current_place_until is None  # the trip they described is simply over
         and situation.current_place_last_observed_at
         and now - situation.current_place_last_observed_at <= STALE_NUDGE_WINDOW
     ):
@@ -351,7 +366,14 @@ def render_situation(tenant: Tenant) -> ReadPlan:
             tz_line = f"Device timezone: {device_tz} (profile: {profile_tz})."
 
     nudge_line = ""
-    if traveling and situation.current_place_since and now - situation.current_place_since >= AWAY_NUDGE_AFTER:
+    # A place the user told us about has its own questions (apps.tenants.trip_check).
+    told_by_user = situation.current_place_source == "assistant"
+    if (
+        traveling
+        and not told_by_user
+        and situation.current_place_since
+        and now - situation.current_place_since >= AWAY_NUDGE_AFTER
+    ):
         nudge_line = "(Away 5+ days — consider asking whether to update the home base or shift the schedule.)"
 
     body = _cap_situation_lines(place_line, purpose_line, tz_line, nudge_line, tz_priority=tz_ask)

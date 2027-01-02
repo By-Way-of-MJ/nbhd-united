@@ -1290,9 +1290,9 @@ export default function register(api) {
     description:
       "Record the city the user is in right now (trip or home). " +
       "Call this THAT TURN when the user states or clearly implies their CURRENT city or area changed. " +
-      "Use only the user's own words in this conversation — never guesses, sensors, documents, third parties, mere place mentions, someone else's trip, or future plans; for future travel, wait until the user is actually there or on the way now. " +
+      "Use only the user's own words in this conversation, including their yes to a location question you asked — never guesses, sensors, documents, third parties, mere place mentions, someone else's trip, or future plans; for future travel, wait until the user is actually there or on the way now. " +
       "After an ok:true result, acknowledge in one short clause; re-record when the user says they are still away on a long trip. \"Back home\" means record their home city. " +
-      "Pass a city-level label only. This context is transient and auto-expires after about 48 hours. " +
+      "Pass a city-level label only. Add away_until once they say how long they'll be there; without it the location stays and we check in every few days. " +
       "NEVER use this for permanent home/base changes; use nbhd_update_profile instead, with explicit user confirmation. " +
       "If the user objects, do not record it again and drop the subject.",
     parameters: {
@@ -1303,12 +1303,17 @@ export default function register(api) {
           type: "string",
           description: "The user's current city-level label, e.g. 'Osaka', 'Tokyo', or 'Kyoto'.",
         },
+        away_until: {
+          type: "string",
+          description: "Their last day there, YYYY-MM-DD, only if they said how long. Omit when they don't know.",
+        },
       },
       required: ["place_label"],
     },
     async execute(_id, params) {
       const input = asObject(params);
       const placeLabel = asTrimmedString(input.place_label);
+      const awayUntil = asTrimmedString(input.away_until);
       if (!placeLabel) {
         return renderPayload({
           ok: false,
@@ -1321,7 +1326,12 @@ export default function register(api) {
         const payload = await callRuntime(api, {
           path: tenantPath(api, "/situation/"),
           method: "POST",
-          body: { place_label: placeLabel },
+          // takes_away_until tells the server this image can record a trip's end.
+          body: {
+            place_label: placeLabel,
+            takes_away_until: true,
+            ...(awayUntil ? { away_until: awayUntil } : {}),
+          },
         });
         if (payload.ok === false) {
           const runtimeMessage = asTrimmedString(payload.message);

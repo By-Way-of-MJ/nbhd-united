@@ -827,9 +827,10 @@ def _build_morning_briefing_prompt(tenant) -> str:
     return _with_proactive_suggestions(prompt, tenant, monday_defer=True)
 
 
+# Chat only: cities named in the journal are asked about by apps.tenants.trip_check.
 _CONTEXTUAL_LOCATION_CONFIRM_ASK_BLOCK = (
-    "**Location:** USER.md: compare the user's own `Conversation so far` + recent journal "
-    "with `## Right now`. Named away city with no fresh match or ask in today's note → "
+    "**Location:** USER.md: compare the user's own `Conversation so far` with `## Right now`. "
+    "Named away city with no fresh match or ask in today's note → "
     "weave in once: “Sounds like you're in <X>—want me to use it for weather and suggestions "
     "here? Want things to do nearby?” Log with this check-in's content. Reply confirms → "
     "`nbhd_update_situation`(X); decline/no reply → no re-ask this trip. Silent: vague/no "

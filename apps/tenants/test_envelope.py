@@ -140,6 +140,36 @@ class RightNowSectionTests(TestCase):
         self._situation(tenant, current_place_since=old, current_place_last_observed_at=old)
         self.assertEqual(render_situation(tenant), "")
 
+    def test_a_place_the_user_told_us_lasts_until_its_end_date(self):
+        tenant = self._tenant()
+        now = timezone.now()
+        told = {"current_place_source": "assistant", "current_place_since": now - timedelta(days=6)}
+        situation = self._situation(
+            tenant,
+            **told,
+            current_place_last_observed_at=now - timedelta(days=6),
+            current_place_until=now + timedelta(days=1),
+        )
+        body = render_situation(tenant)
+        self.assertIn("Current location: Fukuoka", body)
+        self.assertIn("; there until ", body)
+        self.assertNotIn("Away 5+ days", body)
+
+        situation.current_place_until = now - timedelta(minutes=1)
+        situation.save()
+        self.assertEqual(render_situation(tenant), "")
+
+    def test_a_place_the_user_told_us_without_an_end_date_lasts_two_weeks(self):
+        tenant = self._tenant()
+        now = timezone.now()
+        situation = self._situation(
+            tenant, current_place_source="assistant", current_place_last_observed_at=now - timedelta(days=13)
+        )
+        self.assertIn("Current location: Fukuoka", render_situation(tenant))
+        situation.current_place_last_observed_at = now - timedelta(days=15)
+        situation.save()
+        self.assertEqual(render_situation(tenant), "")
+
     def test_stale_home_place_is_omitted(self):
         tenant = self._tenant()
         old = timezone.now() - timedelta(hours=49)

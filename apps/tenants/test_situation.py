@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from django.core.cache import cache
@@ -13,7 +13,14 @@ from django.utils import timezone
 
 from apps.orchestrator.envelope_registry import suppress_refresh
 from apps.tenants.models import Tenant, User, UserSituation
-from apps.tenants.situation import PlaceTz, record_device_tz, record_place_observation, resolve_place_timezone
+from apps.tenants.situation import (
+    PlaceTz,
+    end_of_trip,
+    record_device_tz,
+    record_place_observation,
+    resolve_place_timezone,
+    same_place,
+)
 
 
 class SituationServiceTests(TestCase):
@@ -90,6 +97,43 @@ class SituationServiceTests(TestCase):
         self.assertEqual(situation.current_place_label, "Osaka")
         self.assertEqual(situation.current_place_since, moved_at)
         self.assertEqual(situation.current_place_last_observed_at, moved_at)
+
+    def test_end_date_is_kept_moved_and_dropped_with_the_trip(self):
+        now = timezone.now()
+        until = now + timedelta(days=4)
+        record_place_observation(self.tenant, "Gifu", "assistant", observed_at=now)
+
+        def saved():
+            return UserSituation.objects.get(tenant=self.tenant)
+
+        # Seconds later, inside the write throttle: the answer to "how long?".
+        record_place_observation(self.tenant, "Gifu", "assistant", observed_at=now, until=until)
+        self.assertEqual(saved().current_place_until, until)
+        # Mentioned again during the trip, then still there after the end date.
+        record_place_observation(self.tenant, "Gifu", "assistant", observed_at=now + timedelta(days=1))
+        self.assertEqual(saved().current_place_until, until)
+        record_place_observation(self.tenant, "Gifu", "assistant", observed_at=now + timedelta(days=5))
+        self.assertIsNone(saved().current_place_until)
+        # A new city never inherits the last trip's end.
+        record_place_observation(self.tenant, "Gifu", "assistant", observed_at=now, until=until)
+        record_place_observation(self.tenant, "Kobe", "assistant", observed_at=now)
+        self.assertIsNone(saved().current_place_until)
+
+    def test_end_of_trip_is_the_end_of_that_local_day(self):
+        self.tenant.user.timezone = "Asia/Tokyo"
+        now = datetime(2027, 1, 1, 12, tzinfo=UTC)
+        with patch("apps.tenants.situation.timezone.now", return_value=now):
+            end = end_of_trip(self.tenant, "2027-01-05")
+            self.assertEqual(end.astimezone(UTC).replace(microsecond=0), datetime(2027, 1, 5, 14, 59, 59, tzinfo=UTC))
+            self.assertIsNotNone(end_of_trip(self.tenant, "2027-01-01"))
+            for bad in ("2026-12-31", "2028-06-01", "Tuesday", "", None, 5):
+                with self.subTest(bad=bad):
+                    self.assertIsNone(end_of_trip(self.tenant, bad))
+
+    def test_same_place_ignores_case_accents_and_region(self):
+        self.assertTrue(same_place("Osaka", "osaka, Japan"))
+        self.assertFalse(same_place("Osaka", "Gifu"))
+        self.assertFalse(same_place("", ""))
 
     def test_device_timezone_rejects_out_of_order_observation(self):
         self.assertTrue(self._device_tz("Asia/Tokyo", observed_at=self.now))

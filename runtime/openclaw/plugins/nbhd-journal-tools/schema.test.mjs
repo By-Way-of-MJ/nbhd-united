@@ -403,7 +403,9 @@ test("situation tool is registered with the city-label policy and manifest contr
   assert.match(tool.description, /CURRENT city/);
   assert.match(tool.description, /never guesses, sensors, documents, third parties/);
   assert.match(tool.description, /re-record when the user says they are still away/);
-  assert.match(tool.description, /auto-expires after about 48 hours/);
+  assert.match(tool.description, /their yes to a location question you asked/);
+  assert.match(tool.description, /Add away_until once they say how long/);
+  assert.equal(tool.parameters.properties.away_until.type, "string");
   assert.match(tool.description, /NEVER use this for permanent home\/base changes/);
   assert.match(tool.description, /nbhd_update_profile/);
   assert.match(tool.description, /future travel, wait until the user is actually there or on the way now/);
@@ -414,7 +416,7 @@ test("situation tool is registered with the city-label policy and manifest contr
   assert.ok(manifest.contracts.tools.includes("nbhd_update_situation"));
 });
 
-test("situation tool posts only place_label and reports rejected labels gracefully", async () => {
+test("situation tool posts the place, an optional end date, and reports rejected labels gracefully", async () => {
   const originalFetch = globalThis.fetch;
   const originalTenantId = process.env.NBHD_TENANT_ID;
   const originalInternalKey = process.env.NBHD_INTERNAL_API_KEY;
@@ -450,8 +452,15 @@ test("situation tool posts only place_label and reports rejected labels graceful
     assert.equal(request.options.method, "POST");
     assert.equal(request.options.headers["X-NBHD-Internal-Key"], "internal-key");
     assert.equal(request.options.headers["X-NBHD-Tenant-Id"], "tenant-123");
-    assert.deepEqual(JSON.parse(request.options.body), { place_label: "Osaka" });
+    assert.deepEqual(JSON.parse(request.options.body), { place_label: "Osaka", takes_away_until: true });
     assert.deepEqual(accepted.details.json, { ok: true, changed: true });
+
+    await tool.execute("call-1b", { place_label: "Osaka", away_until: " 2027-01-05 " });
+    assert.deepEqual(JSON.parse(request.options.body), {
+      place_label: "Osaka",
+      takes_away_until: true,
+      away_until: "2027-01-05",
+    });
 
     globalThis.fetch = async () => ({
       ok: true,

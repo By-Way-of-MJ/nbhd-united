@@ -146,6 +146,11 @@ def _confirmation_required_response(
 _SITUATION_CAPTURE_GUIDANCE = (
     "Acknowledge this capture in one short clause. If the user objects, do not record again and drop the subject."
 )
+_SITUATION_TRIP_LENGTH_GUIDANCE = (
+    "If they haven't said how long they'll be there, ask exactly that in this reply: \"How long will you be there?\" "
+    "When they answer, call nbhd_update_situation again with the same city and away_until set to their last day "
+    "there (YYYY-MM-DD). If they don't know, leave it: the location stays and we check in every few days."
+)
 _SITUATION_NEW_TRIP_GUIDANCE = (
     "New trip: end your reply with this EXACT line (nothing after it): "
     "[[quick-replies: Things to do nearby]] — the app renders it as a tappable chip. "
@@ -4170,14 +4175,39 @@ class RuntimeSituationUpdateView(APIView):
                 }
             )
 
-        from apps.tenants.situation import clean_place_label
+        from apps.pii.redactor import rehydrate_for_tenant
+        from apps.tenants.situation import clean_place_label, end_of_trip
 
-        place_label = clean_place_label(request.data.get("place_label"))
+        # The assistant works in placeholder space: a city it read as
+        # "[LOCATION_2]" must be saved as the city, not refused for its brackets.
+        raw_label = request.data.get("place_label")
+        place_label = clean_place_label(rehydrate_for_tenant(tenant, raw_label) if isinstance(raw_label, str) else None)
         if not place_label:
             return Response({"ok": False, "reason": "invalid_label"})
 
+        until = None
+        raw_until = request.data.get("away_until")
+        if raw_until:
+            until = end_of_trip(tenant, raw_until)
+            if until is None:
+                return Response(
+                    {
+                        "ok": False,
+                        "reason": "invalid_away_until",
+                        "message": (
+                            "away_until must be the user's last day there as YYYY-MM-DD, from today up to a year "
+                            "ahead. Nothing was changed by this call."
+                        ),
+                    }
+                )
+
         from apps.orchestrator.envelope_registry import suppress_refresh
-        from apps.tenants.situation import record_place_observation, resolve_place_timezone
+        from apps.tenants.envelope import is_place_fresh
+        from apps.tenants.situation import record_place_observation, resolve_place_timezone, same_place
+
+        # The same city can be a new trip: last month's row still carries its label.
+        previous = UserSituation.objects.filter(tenant=tenant).first()
+        already_there = is_place_fresh(previous) and same_place(previous.current_place_label, place_label)
 
         # UserSituation is registry-wired for out-of-band writes, but this
         # request owns the explicit background push below. Suppress the model
@@ -4187,14 +4217,26 @@ class RuntimeSituationUpdateView(APIView):
                 tenant,
                 place_label,
                 source="assistant",
+                until=until,
             )
-        if changed:
+        if changed or until is not None or not already_there:
             from apps.orchestrator.workspace_envelope import TRIGGER_PLACE_OBSERVATION, push_user_md_in_background
 
             push_user_md_in_background(tenant, trigger=TRIGGER_PLACE_OBSERVATION)
 
         guidance = _SITUATION_CAPTURE_GUIDANCE
         home_city = str(getattr(tenant.user, "location_city", "") or "").strip()
+        # Images older than the away_until argument don't send this key, and would
+        # refuse the follow-up call the question leads to.
+        ask_length = bool(
+            not already_there
+            and until is None
+            and request.data.get("takes_away_until") is True
+            and home_city
+            and place_label.casefold() != home_city.casefold()
+        )
+        if ask_length:
+            guidance = f"{guidance} {_SITUATION_TRIP_LENGTH_GUIDANCE}"
         if changed and (not home_city or place_label.casefold() != home_city.casefold()):
             profile_tz = str(getattr(tenant.user, "timezone", "") or "UTC")
             place_tz = resolve_place_timezone(place_label)
@@ -4215,7 +4257,7 @@ class RuntimeSituationUpdateView(APIView):
             elif kind == "unknown":
                 guidance = f"{guidance} {_SITUATION_TZ_UNKNOWN_GUIDANCE.format(profile_tz=profile_tz)}"
         if (
-            changed
+            (until is not None or (changed and not ask_length))  # one question at a time
             and home_city
             and place_label.casefold() != home_city.casefold()
             and tenant.tour_guide_enabled
