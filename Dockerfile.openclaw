@@ -36,9 +36,26 @@ RUN apt-get update \
 # around `openclaw models auth login` (its CLI handler hard-checks
 # `process.stdin.isTTY` — see `auth-BQuNQ6PP.js:362`).
 
+# OpenClaw and its LINE plugin come from the committed lockfile, not from
+# `npm install --global`: npm ignores `overrides` on global installs, and the
+# overrides in pinned-runtime/package.json are what replace OpenClaw's
+# vulnerable inner packages. Keep tar on 7.x: 8.x is a rewrite with a different
+# API, and OpenClaw's `backup verify` and `backup restore` fail on it with
+# "entry.concat is not a function". The lockfile uses the "shallow" layout (every
+# dependency nested under its own package), so both packages can be moved into
+# the global root and keep the exact paths the rest of this image relies on.
+COPY runtime/openclaw/pinned-runtime /opt/openclaw-install
+RUN npm ci --prefix /opt/openclaw-install --omit=dev --no-audit --no-fund \
+    && GLOBAL_ROOT="$(npm root -g)" \
+    && test "$(ls -A /opt/openclaw-install/node_modules | grep -v '^\.' | sort | tr '\n' ' ')" = "@openclaw openclaw " \
+    && mv /opt/openclaw-install/node_modules/openclaw /opt/openclaw-install/node_modules/@openclaw "$GLOBAL_ROOT/" \
+    && ln -s ../lib/node_modules/openclaw/openclaw.mjs /usr/local/bin/openclaw \
+    && test "$(node -p "require('$GLOBAL_ROOT/openclaw/package.json').version")" = "${OPENCLAW_VERSION}" \
+    && test "$(node -p "require('$GLOBAL_ROOT/@openclaw/line/package.json').version")" = "${OPENCLAW_VERSION}" \
+    && rm -rf /opt/openclaw-install \
+    && npm cache clean --force
+
 RUN npm install --global \
-        "openclaw@${OPENCLAW_VERSION}" \
-        "@openclaw/line@${OPENCLAW_VERSION}" \
         "@googleworkspace/cli" \
         "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && npm cache clean --force
@@ -47,8 +64,8 @@ RUN npm install --global \
 COPY runtime/openclaw/patches /opt/nbhd/patches
 RUN node /opt/nbhd/patches/user-bootstrap-cap.mjs "$(npm root -g)/openclaw" \
     && node /opt/nbhd/patches/user-bootstrap-cap.smoke.mjs "$(npm root -g)/openclaw"
-# OpenClaw 5.2 externalized the LINE channel plugin out of core. Pin
-# @openclaw/line to the same OPENCLAW_VERSION so the manifest's
+# OpenClaw 5.2 externalized the LINE channel plugin out of core. The lockfile
+# pins @openclaw/line to the same OPENCLAW_VERSION so the manifest's
 # minHostVersion check passes (see dist/manifest-registry-*.js).
 # Telegram, memory-core, openrouter, anthropic remain bundled in core.
 
