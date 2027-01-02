@@ -33,11 +33,11 @@ export function withStarter(draft: string, intent: AidIntent): string {
 /** Answer someone in a busy conversation: their name and a short quote, then your reply. */
 export function withReply(draft: string, authorName: string, text: string): string {
   const quote = text.trim().replace(/\s+/g, " ").slice(0, 180);
-  return `${draft.trim() ? `${draft.replace(/\s+$/, "")}\n\n` : ""}Replying to ${authorName || "a cluster member"}: “${quote}”\n\n`;
+  return `${draft.trim() ? `${draft.replace(/\s+$/, "")}\n\n` : ""}Replying to ${authorName || "a circle member"}: “${quote}”\n\n`;
 }
 
 export function messageAuthor(message: Pick<ChatMessage, "mine" | "author">): string {
-  return message.mine ? "You" : message.author?.display_name?.trim() || "Cluster member";
+  return message.mine ? "You" : message.author?.display_name?.trim() || "Circle member";
 }
 
 function localDay(d: Date): number {
@@ -73,20 +73,20 @@ export function messagesByDay<M extends Pick<ChatMessage, "created_at">>(message
 
 export const REPORT_REASONS = ["Harassment", "Hate or abuse", "Spam", "Sexual content", "Other"] as const;
 
-/** "Cluster · 7 people · you host" (upper-cased by CSS). */
+/** "Circle · 7 people · you host" (upper-cased by CSS). */
 export function clusterEyebrow(members: number, host: boolean): string {
-  return ["Cluster", `${members} ${members === 1 ? "person" : "people"}`, ...(host ? ["you host"] : [])].join(" · ");
+  return ["Circle", `${members} ${members === 1 ? "person" : "people"}`, ...(host ? ["you host"] : [])].join(" · ");
 }
 
 export function memberRole(member: Pick<CircleMember, "role">): string {
-  return member.role === "admin" ? "Cluster host" : "Cluster member";
+  return member.role === "admin" ? "Circle host" : "Circle member";
 }
 
 export const BLOCKED_TAG = "Blocked";
 
 export function blockedNote(member: Pick<CircleMember, "handle" | "display_name">): string {
   const who = member.handle ? `@${member.handle}` : member.display_name;
-  return `You blocked ${who}. You won’t see each other’s messages here, but you’re both still in this group.`;
+  return `You blocked ${who}. You won’t see each other’s messages here, but you’re both still in this circle.`;
 }
 
 /** You first, then hosts, then everyone else A–Z. */
@@ -96,7 +96,7 @@ export function sortedMembers<M extends Pick<CircleMember, "is_me" | "role" | "d
 }
 
 /**
- * How a cluster member relates to you. Sharing a cluster is not the same as
+ * How a circle member relates to you. Sharing a cluster is not the same as
  * being neighbors: a direct connection begins when two people choose it.
  */
 export function memberRelation(member: Pick<CircleMember, "is_me" | "handle" | "blocked_by_me">, neighbors: Pick<HomeNeighbor, "handle">[]): "me" | "neighbor" | "member" | "blocked" {

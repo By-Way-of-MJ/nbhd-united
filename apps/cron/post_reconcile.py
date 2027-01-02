@@ -10,7 +10,8 @@ from typing import Literal
 from django.conf import settings
 
 from apps.common.tenant_tz import tenant_today
-from apps.cron.gateway_client import GatewayError, cron_remove, invoke_gateway_tool
+from apps.cron.gateway_client import GatewayError, cron_remove, invoke_gateway_tool, list_tenant_crons
+from apps.cron.share_cron_sync import tenant_uses_file_cron_sync
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,26 @@ def _resync_gateway_job_ids(tenant, jobs: list[dict]) -> int:
     return resynced
 
 
+def _resync_file_sync_tenant(tenant) -> dict[str, int]:
+    """Repair job IDs on OpenClaw >= 2026.9.4, where every gateway cron.* call is refused.
+
+    The container writes its job list to the share before it calls the
+    container-started hook, and its job IDs change on every boot. Nothing is swept
+    here because ``cron.remove`` is refused as well.
+    """
+    summary = dict.fromkeys(
+        ("swept", "failed", "deferred", "skipped_future", "skipped_invalid", "list_size", "resynced"), 0
+    )
+    try:
+        jobs = _extract_live_jobs(list_tenant_crons(tenant))
+    except GatewayError as exc:
+        logger.warning("cron_gateway_id_resync_list_failed tenant=%s reason=%s", tenant.id, exc)
+        return summary
+    summary["list_size"] = len(jobs)
+    summary["resynced"] = _resync_gateway_job_ids(tenant, jobs)
+    return summary
+
+
 def run_post_reconcile_maintenance(tenant) -> dict[str, int]:
     """Fetch the live cron list and run gated container-start maintenance."""
     if not _ghost_sweep_enabled(tenant):
@@ -309,6 +330,9 @@ def run_post_reconcile_maintenance(tenant) -> dict[str, int]:
             "list_size": 0,
             "resynced": 0,
         }
+
+    if tenant_uses_file_cron_sync(tenant):
+        return _resync_file_sync_tenant(tenant)
 
     try:
         # OpenClaw 2026.5.28's public ``cron`` tool forwards only

@@ -30,7 +30,7 @@ import { clusterFixture, clusterGroupLink, clusterInviteCode, clusterLeft, clust
 import { hasProjectFixture, projectFixture, projectFixtureTitle } from "./dev-fixtures-projects";
 import { splitJournalBlocks } from "./journal-blocks";
 import { localMonday } from "./horizons-tasks";
-import type { JournalTask } from "./types";
+import type { JournalTask, NightlySuggestion } from "./types";
 
 type Json = unknown;
 
@@ -454,7 +454,12 @@ let fixtureTasks: JournalTask[] = [
   { id: "t4", title: "Choose a local 10k", due_date: null, parent_goal_id: "g1", status: "done" },
   { id: "t5", title: "Send the revised kitchen measurements", due_date: null, parent_goal_id: null, status: "done" },
 ].map((task) => ({ description: "", pillar: "", related_ref: "", created_at: isoAt(-7, 9), updated_at: isoAt(0, 9), ...task, status: task.status as JournalTask["status"], completed_at: task.status === "done" ? localMonday() : null }));
-let pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }, { id: "suggestion-2", kind: "task", text: "Ask the shop about paper samples", parent_title: "Book the counter template visit", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
+const pendingSuggestions = [{ id: "suggestion-1", kind: "task", text: "Find a quiet café for a writing morning", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }, { id: "suggestion-2", kind: "task", text: "Ask the shop about paper samples", parent_title: "Book the counter template visit", confidence: "0.85", source_date: isoDay(-1), created_at: isoAt(-1, 20) }];
+const nightlySuggestions: NightlySuggestion[] = [
+  { id: "change-1", source: "change", kind: "task_complete", text: "Book the counter template visit", question: "Mark this as done?", detail: "Booked the template visit for Friday.", approve_label: "Mark done", state: "waiting", outcome: "", can_undo: false, source_date: isoDay(-1) },
+  ...pendingSuggestions.map((item): NightlySuggestion => ({ id: item.id, source: "item", kind: item.kind, text: item.text, question: "Add this to-do?", detail: item.parent_title ? `A step for: ${item.parent_title}` : "", approve_label: "Add task", state: "waiting", outcome: "", can_undo: false, source_date: item.source_date })),
+];
+const isWaiting = (id: string) => nightlySuggestions.some((item) => item.id === id && item.state === "waiting");
 
 // Constellation night sky (/constellation, Open Sky): ~120 lessons over 10
 // clusters whose newest lessons span a year (so depth reads), plus two loose
@@ -787,12 +792,15 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
     fixtureTasks = fixtureTasks.map((task) => task.id === taskAction[1] ? { ...task, status: taskAction[2] === "complete" ? "done" : "open", completed_at: taskAction[2] === "complete" ? new Date().toISOString() : null } : task);
     return json(fixtureTasks.find((task) => task.id === taskAction[1]));
   }
-  const extraction = p.match(/^\/api\/v1\/journal\/extractions\/([^/]+)\/(approve|dismiss)\/$/);
-  if (extraction && method === "POST") {
-    const suggestion = pendingSuggestions.find((item) => item.id === extraction[1]);
-    if (suggestion && extraction[2] === "approve") fixtureResponse("/api/v1/journal/tasks/", { method: "POST", body: JSON.stringify({ title: suggestion.text }) });
-    pendingSuggestions = pendingSuggestions.filter((item) => item.id !== extraction[1]);
-    return json({ status: "ok" });
+  const answered = p.match(/^\/api\/v1\/journal\/suggestions\/(item|change)\/([^/]+)\/(approve|dismiss|undo)\/$/);
+  if (answered && method === "POST") {
+    const [, , id, verb] = answered;
+    const suggestion = nightlySuggestions.find((item) => item.id === id);
+    if (!suggestion) throw Object.assign(new Error("Not found."), { status: 404 });
+    const state = verb === "undo" ? "waiting" : verb === "approve" ? "approved" : "dismissed";
+    const outcome = verb === "undo" ? "" : verb === "dismiss" ? (suggestion.source === "change" ? "Left as it was" : "Not added") : suggestion.source === "change" ? "Marked done" : "Added to your to-dos";
+    Object.assign(suggestion, { state, outcome, can_undo: verb !== "undo" });
+    return json(suggestion);
   }
   if (p === "/api/v1/journal/status/") {
     return json({
@@ -818,7 +826,8 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
         ],
         created_at: "2026-08-10T00:00:00Z", updated_at: isoAt(-2, 8),
       }],
-      pending_extractions: isEmpty ? [] : pendingSuggestions,
+      pending_extractions: isEmpty ? [] : pendingSuggestions.filter((item) => isWaiting(item.id)),
+      pending_changes: isEmpty ? [] : nightlySuggestions.filter((item) => item.source === "change" && item.state === "waiting"),
       weekly_pulse: isEmpty ? [] : [{ week_start: isoDay(-11), week_end: isoDay(-5), week_rating: "thumbs-up", top_win: "Four sessions and no skipped mornings" }],
       weekly_documents: [],
       mood_trend: isEmpty ? [] : Array.from({ length: 14 }, (_, i) => ({ date: isoDay(-13 + i), mood: ["steady", "good", "low", "good"][i % 4], energy: String(5 + (i % 4)) })),
@@ -969,7 +978,7 @@ export function fixtureResponse(path: string, init?: RequestInit): Json | undefi
   }
   if (p === "/api/v1/friends/circles/join/" && method === "POST") {
     const code = String(bodyOf(init).invite_code ?? "");
-    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a cluster." });
+    if (!code.startsWith("NBHD-")) throw httpError(404, { detail: "That code doesn't match a circle." });
     return json({ circle_id: "c-b3", status: "active" });
   }
   if (p === "/api/v1/friends/circles/" && method === "POST") return json({ circle_id: "c-b3" });

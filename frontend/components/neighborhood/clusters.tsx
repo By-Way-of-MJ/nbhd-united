@@ -20,7 +20,7 @@ function membersPreview(detail: CircleDetail | undefined): string {
 }
 
 /**
- * Clusters (Circles in the API): groups of neighbors who look out for each
+ * Circles: groups of neighbors who look out for each
  * other. Name, how many, who; start one, or join with a code.
  */
 export function ClustersSection({
@@ -43,10 +43,10 @@ export function ClustersSection({
     <section aria-labelledby="clusters-heading" className="min-w-0 flex-1">
       <SectionHead
         id="clusters-heading"
-        label="Clusters"
+        label="Circles"
         trailing={
           <button type="button" onClick={onCreate} className={textBtnCls}>
-            + Start a cluster
+            + Start a circle
           </button>
         }
       />
@@ -54,7 +54,7 @@ export function ClustersSection({
       {loading ? (
         <p className="os-hairline-top py-4 text-[0.9375rem] text-os-muted">Loading&hellip;</p>
       ) : circles.length === 0 ? (
-        <p className="os-hairline-top py-4 text-[0.9375rem] text-os-muted">You&rsquo;re not in a cluster yet. Start one for your block, your building or your school run.</p>
+        <p className="os-hairline-top py-4 text-[0.9375rem] text-os-muted">You&rsquo;re not in a circle yet. Start one for your block, your building or your school run.</p>
       ) : (
         <ul>
           {circles.map((c) => {
@@ -85,7 +85,7 @@ export function ClustersSection({
           <p className="text-[0.8125rem] text-os-faint">
             Have an invite code?{" "}
             <button type="button" onClick={() => setJoining(true)} className={`${textBtnCls} min-h-[36px]`}>
-              Join a cluster
+              Join a circle
             </button>
           </p>
         )}
@@ -94,14 +94,14 @@ export function ClustersSection({
   );
 }
 
-/** Whether your assistant may learn from the cluster's conversation — off unless you say so. */
+/** Whether your assistant may learn from the circle's conversation — off unless you say so. */
 function AssistantLearning({ checked, onChange }: { checked: boolean; onChange: (next: boolean) => void }) {
   return (
     <label className="flex cursor-pointer items-start gap-3">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-[var(--os-accent)]" />
       <span className="flex flex-col gap-0.5">
-        <span className="text-[0.875rem] text-os-ink">Let my assistant learn from the cluster conversation</span>
-        <span className="text-[0.75rem] leading-relaxed text-os-faint">Optional, and separate from sharing with people. You can change it later on the cluster&rsquo;s page.</span>
+        <span className="text-[0.875rem] text-os-ink">Let my assistant learn from the circle conversation</span>
+        <span className="text-[0.75rem] leading-relaxed text-os-faint">Optional, and separate from sharing with people. You can change it later on the circle&rsquo;s page.</span>
       </span>
     </label>
   );
@@ -148,14 +148,14 @@ function JoinClusterForm({ initialCode, onDone }: { initialCode: string; onDone:
           Cancel
         </button>
       </div>
-      <p className="text-[0.75rem] leading-relaxed text-os-faint">You can join a cluster started by someone you&rsquo;re already connected with. Its members can see your name and what you share there.</p>
+      <p className="text-[0.75rem] leading-relaxed text-os-faint">You can join a circle started by someone you&rsquo;re already connected with. Its members can see your name and what you share there.</p>
       <AssistantLearning checked={learning} onChange={setLearning} />
       {error ? <ErrorLine>{error}</ErrorLine> : null}
     </form>
   );
 }
 
-/** Start a cluster: a name, an optional line, and its colour in the sky. */
+/** Start a circle: a name, an optional line, and its colour in the sky. */
 export function CreateClusterPanel({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
   const create = useCreateCircleMutation();
   const [name, setName] = useState("");
@@ -169,16 +169,16 @@ export function CreateClusterPanel({ onClose, onCreated }: { onClose: () => void
     setError("");
     try {
       const res = await create.mutateAsync({ name: name.trim(), description: description.trim() || undefined, hue, agent_absorb_enabled: learning });
-      emitToast("Cluster started.", "success");
+      emitToast("Circle started.", "success");
       onCreated(res.circle_id);
     } catch (err) {
       setError(getErrorMessage(err));
     }
   };
   return (
-    <SidePanel label="Start a cluster" onClose={onClose}>
+    <SidePanel label="Start a circle" onClose={onClose}>
       <form onSubmit={submit} className="flex flex-1 flex-col gap-6">
-        <PanelHeader onClose={onClose} eyebrow="New cluster" title="Start a cluster" />
+        <PanelHeader onClose={onClose} eyebrow="New circle" title="Start a circle" />
         <p className="text-[0.9375rem] leading-relaxed text-os-muted">A group of neighbors who look out for each other. You&rsquo;ll get a link and a QR code to share yourself; people choose whether to join, and members can see one another and the conversation.</p>
         <label className="flex flex-col gap-1">
           <span className={labelCls}>Name</span>
@@ -192,14 +192,14 @@ export function CreateClusterPanel({ onClose, onCreated }: { onClose: () => void
           <span className="h-10 w-10 shrink-0 rounded-full" style={{ background: `radial-gradient(circle, ${clusterCss(hue)} 0%, transparent 70%)` }} aria-hidden="true" />
           <label className="flex min-w-0 flex-1 flex-col gap-2">
             <span className={labelCls}>Its colour in your sky</span>
-            <input type="range" min={0} max={359} value={hue} onChange={(e) => setHue(Number(e.target.value))} className="w-full accent-[var(--os-accent)]" aria-label="Cluster colour" />
+            <input type="range" min={0} max={359} value={hue} onChange={(e) => setHue(Number(e.target.value))} className="w-full accent-[var(--os-accent)]" aria-label="Circle colour" />
           </label>
         </div>
         <AssistantLearning checked={learning} onChange={setLearning} />
         {error ? <ErrorLine>{error}</ErrorLine> : null}
         <div className="mt-auto flex items-center gap-4 pt-4">
           <button type="submit" className={ghostBtnCls} disabled={!name.trim() || create.isPending}>
-            {create.isPending ? "Starting…" : "Start the cluster"}
+            {create.isPending ? "Starting…" : "Start the circle"}
           </button>
           <button type="button" className={quietBtnCls} onClick={onClose}>
             Cancel

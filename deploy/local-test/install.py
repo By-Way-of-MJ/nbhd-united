@@ -52,7 +52,6 @@ def main():
                     "COMPOSIO_",
                     "OAUTH_",
                     "SENTRY_",
-                    "ADMIN_OPENCLAW_",
                     "STEWARD_",
                 )
             ):

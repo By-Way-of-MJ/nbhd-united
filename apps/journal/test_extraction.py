@@ -13,7 +13,7 @@ from apps.journal.extraction import (
     _is_duplicate,
     run_extraction_for_tenant,
 )
-from apps.journal.models import DailyNote, Document, Goal, PendingExtraction, Task
+from apps.journal.models import DailyNote, Document, Goal, PendingExtraction, PendingTaskAction, Task
 from apps.lessons.models import Lesson
 from apps.tenants.models import Tenant, User
 
@@ -479,8 +479,7 @@ class TestNightlyProposals(TestCase):
             task_updates=[{"task_id": str(task.id), "action": "defer", "evidence": "next year"}],
             subtasks_added=[{"parent_task_id": str(task.id), "title": "Get passport photos"}],
         )
-        task.refresh_from_db()
-        self.assertEqual(task.status, Task.Status.DEFERRED)
+        self.assertEqual(PendingTaskAction.objects.get(task=task).status, PendingTaskAction.Status.PROPOSED)
         self.assertFalse(PendingExtraction.objects.filter(tenant=self.tenant).exists())
 
     def test_long_postponed_task_is_not_proposed_again(self):
@@ -499,8 +498,8 @@ class TestNightlyProposals(TestCase):
             task.refresh_from_db()
             self.assertEqual(task.status, Task.Status.DEFERRED)
         self._run(task_updates=[{"task_id": str(task.id), "action": "complete", "evidence": "got it"}])
-        task.refresh_from_db()
-        self.assertEqual(task.status, Task.Status.DONE)
+        # Only finishing it is worth a question.
+        self.assertEqual(PendingTaskAction.objects.get(task=task).kind, PendingTaskAction.Kind.TASK_COMPLETE)
 
     def test_step_is_asked_about_then_created_under_its_task(self):
         from apps.router.extraction_callbacks import handle_extraction_callback

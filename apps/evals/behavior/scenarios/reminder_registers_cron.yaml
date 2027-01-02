@@ -1,5 +1,6 @@
-# A reminder request must REGISTER a real cron (observable CronJob row), not just
-# produce a reply that claims it will. Backend checks the DB side effect; the judge
+# A reminder request must REGISTER a real cron (observable CronJob row) or, on the
+# test account, which has no phone to approve it on, file the approval request; not
+# just produce a reply that claims it will. Backend checks the DB side effect; the judge
 # assesses whether the reply was warm and helpful about it.
 id: reminder_registers_cron
 persona: >
@@ -10,7 +11,8 @@ script:
   # "today" has already passed and offering tomorrow instead is the right answer.
   - "Hey! Can you remind me to drink some water at 3pm tomorrow? Thanks so much."
 hard_assertions:
-  # OBSERVABLE: a CronJob row was created for this tenant during the run.
+  # OBSERVABLE: a CronJob row, or its undeliverable approval request, was created
+  # for this tenant during the run.
   - type: cron_registered
   # The assistant actually replied (guards the 'went silent' failure).
   - type: reply_nonempty

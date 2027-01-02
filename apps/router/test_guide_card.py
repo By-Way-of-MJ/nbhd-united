@@ -45,6 +45,8 @@ class GuideCardsToLinksTest(SimpleTestCase):
             _card({"stops": [{"name": "[PLACE_1]", "lat": 1.5, "lon": 2}, {"name": "[ORG_2]"}]})
         )
         self.assertEqual(text, "1. [PLACE_1] ([map](https://maps.apple.com/?ll=1.5%2C2))\n2. [ORG_2]")
+        bare = guide_cards_to_links(_card({"stops": [{"name": "PLACE_1", "lat": 1.5, "lon": 2}]}))
+        self.assertEqual(bare, "1. PLACE_1 ([map](https://maps.apple.com/?ll=1.5%2C2))")
 
     def test_other_text_and_code_blocks_are_untouched(self):
         for text in ("", "Hello\n\n\n\nthere", "```python\nprint(1)\n```"):

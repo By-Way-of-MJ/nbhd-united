@@ -71,10 +71,11 @@ import {
   generateLineLink,
   unlinkLine,
   setPreferredChannel,
+  answerSuggestion,
   approveExtraction,
+  dismissExtraction,
   confirmInsight,
   createPurpose,
-  dismissExtraction,
   refuteInsight,
   updatePurpose,
   completeTask,
@@ -411,6 +412,17 @@ export function useDismissExtractionMutation() {
     mutationFn: dismissExtraction,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["horizons"] });
+    },
+  });
+}
+
+export function useAnswerSuggestionMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: answerSuggestion,
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["horizons"] });
+      void queryClient.invalidateQueries({ queryKey: ["journal-tasks"] });
     },
   });
 }

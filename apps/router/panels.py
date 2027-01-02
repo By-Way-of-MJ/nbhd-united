@@ -30,6 +30,9 @@ PANEL_KINDS = (
     "project",
 )
 PanelKind = Literal[*PANEL_KINDS]
+# Written only by the server, never by the assistant: left out of the tool schema
+# and the prompts, and dropped by ``validate_panels`` unless ``system=True``.
+SUGGESTIONS_PANEL = "suggestions"
 PANEL_RANGES = ("last_night", "today", "yesterday", "tomorrow", "this_week", "last_week", "this_month", "last_month")
 TASK_FILTERS = ("due_today", "overdue", "open", "this_week")
 LOG_METRICS = ("body_weight", "sleep")
@@ -68,6 +71,19 @@ class Panel(BaseModel):
         return self
 
 
+class SystemPanelParams(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    day: Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_iso_day)]
+
+
+class SystemPanel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal[SUGGESTIONS_PANEL]
+    params: SystemPanelParams
+
+
 class PanelList(RootModel[list[Panel]]):
     root: list[Panel] = Field(max_length=MAX_PANELS)
 
@@ -78,7 +94,19 @@ class _PanelCandidates(RootModel[list[Any]]):
     model_config = ConfigDict(strict=True)
 
 
-def validate_panels(value: Any, *, log: bool = True) -> list[dict]:
+def suggestions_day(panels: Any) -> str | None:
+    """The day a stored message's suggestions card is about, if it has one."""
+    for panel in panels if isinstance(panels, list) else ():
+        if isinstance(panel, dict) and panel.get("kind") == SUGGESTIONS_PANEL:
+            return (panel.get("params") or {}).get("day")
+    return None
+
+
+def _is_system(candidate: Any) -> bool:
+    return isinstance(candidate, dict) and candidate.get("kind") == SUGGESTIONS_PANEL
+
+
+def validate_panels(value: Any, *, log: bool = True, system: bool = False) -> list[dict]:
     if value is None:
         return []
     if not isinstance(value, list):
@@ -88,7 +116,8 @@ def validate_panels(value: Any, *, log: bool = True) -> list[dict]:
     valid = []
     for candidate in value:
         try:
-            panel = Panel.model_validate(candidate)
+            model = SystemPanel if system and _is_system(candidate) else Panel
+            panel = model.model_validate(candidate)
         except ValidationError:
             if log:
                 logger.warning("panel_dropped reason=invalid_schema")
@@ -275,6 +304,14 @@ def prepare_panels(tenant, value, *, tool: bool = False, user_text: str | None =
     from apps.pii.authoring import truncate_placeholder_safe
     from apps.pii.egress import redact_known_values
 
+    # The suggestions card isn't the assistant's choice, so the rollout gate for
+    # assistant-chosen cards doesn't apply. Every agent-facing entry point has
+    # already dropped it from model output (``validate_panels`` without ``system``).
+    if tool and suggestions_day(value):
+        rest = [panel for panel in value if not _is_system(panel)]
+        card = validate_panels([panel for panel in value if _is_system(panel)], system=True)[:1]
+        return card + (prepare_panels(tenant, rest, tool=True) if rest else [])
+
     enabled = chat_panels_tool_enabled(tenant) if tool else chat_shape_enabled(tenant)
     if not enabled:
         if value:
@@ -302,7 +339,7 @@ def prepare_panels(tenant, value, *, tool: bool = False, user_text: str | None =
 def rehydrate_panels(value, entity_map, *, tenant_id) -> list[dict]:
     from apps.router.reply_text import finalize_outbound_text
 
-    panels = validate_panels(value)
+    panels = validate_panels(value, system=True)
     for panel in panels:
         if "title" in panel:
             panel["title"] = finalize_outbound_text(

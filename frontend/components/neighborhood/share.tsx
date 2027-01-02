@@ -101,7 +101,7 @@ export function ShareReviewPanel({ share, onClose }: { share: PendingShare; onCl
   return (
     <SidePanel label="Review before it goes out" onClose={onClose}>
       <div className="flex flex-1 flex-col gap-6">
-        <PanelHeader onClose={onClose} eyebrow={`Share to ${share.audience ?? "a cluster"}`} title="Review before it goes out" />
+        <PanelHeader onClose={onClose} eyebrow={`Share to ${share.audience ?? "a circle"}`} title="Review before it goes out" />
         {phase === "loading" ? (
           <p className="text-[0.9375rem] text-os-muted" role="status">
             Preparing your preview safely&hellip;
@@ -159,7 +159,7 @@ export function ShareReviewPanel({ share, onClose }: { share: PendingShare; onCl
   );
 }
 
-/** Pick an approved lesson and send it to a neighbor or a cluster — it goes to Needs you for review first. */
+/** Pick an approved lesson and send it to a neighbor or a circle — it goes to Needs you for review first. */
 export function ShareLessonPanel({
   neighbors,
   circles,
@@ -219,15 +219,15 @@ export function ShareLessonPanel({
                   A neighbor
                 </button>
                 <button type="button" role="radio" aria-checked={kind === "circle"} disabled={!circles.length} onClick={() => setKind("circle")} className={`os-focus min-h-[40px] rounded text-[0.875rem] disabled:opacity-40 ${kind === "circle" ? "text-os-accent" : "text-os-muted hover:text-os-ink"}`}>
-                  A cluster
+                  A circle
                 </button>
               </div>
             </div>
             {kind === "circle" ? (
               <label className="flex flex-col gap-1">
-                <span className={labelCls}>Cluster</span>
+                <span className={labelCls}>Circle</span>
                 <select value={circleId} onChange={(e) => setCircleId(e.target.value)} className={`${fieldCls} bg-os-sky`}>
-                  <option value="">Choose a cluster&hellip;</option>
+                  <option value="">Choose a circle&hellip;</option>
                   {circles.map((c) => (
                     <option key={c.circle_id} value={c.circle_id}>
                       {c.name} ({c.member_count})

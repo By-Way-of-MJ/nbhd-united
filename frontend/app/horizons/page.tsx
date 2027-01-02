@@ -7,12 +7,12 @@ import { TasksSection, TopTasksSection } from "@/components/horizons/tasks-secti
 import { GoalsProjects } from "@/components/horizons/goals-projects";
 import { HorizonsSkyHeader } from "@/components/open-sky/horizons-sky";
 import { GoalCard } from "@/components/goal-card";
+import { SuggestionsList, useSuggestions } from "@/components/horizons/suggestions-list";
 import { MoodTrendSparkline } from "@/components/horizons/mood-trend-sparkline";
 import { NorthStarSection } from "@/components/horizons/north-star-section";
 import { TopicSignalsSection } from "@/components/horizons/topic-signals-section";
 import { InsightCard } from "@/components/insight-card";
 import { MomentumStrip } from "@/components/momentum-strip";
-import { PendingGoal } from "@/components/pending-goal";
 import { WeeklyPulse } from "@/components/weekly-pulse";
 import {
   enableEngagementDemoFromUrl,
@@ -96,6 +96,7 @@ export default function HorizonsPage() {
   const [engagementDemoEnabled, setEngagementDemoEnabled] = useState(false);
   const { data, isPending, error } = useHorizonsQuery();
   const [showAllInsights, setShowAllInsights] = useState(false);
+  const { suggestions, onAnswered } = useSuggestions(data?.pending_extractions ?? [], data?.pending_changes ?? []);
 
   useEffect(() => {
     enableEngagementDemoFromUrl();
@@ -180,13 +181,9 @@ export default function HorizonsPage() {
         )}
       </QuietSection> : null}
 
-      {data.pending_extractions.length > 0 ? (
+      {suggestions.length > 0 ? (
         <QuietSection title={openSky ? "From your journal" : "Waiting on you"} delay={300}>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 md:gap-6 lg:grid-cols-3">
-            {data.pending_extractions.map((extraction) => (
-              <PendingGoal key={extraction.id} extraction={extraction} openSky={openSky} />
-            ))}
-          </div>
+          <SuggestionsList suggestions={suggestions} onAnswered={onAnswered} openSky={openSky} />
         </QuietSection>
       ) : null}
 
