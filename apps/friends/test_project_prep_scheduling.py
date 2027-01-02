@@ -32,8 +32,6 @@ from .test_project_prep import StepPrepTests
 
 
 @override_settings(
-    PROJECTS_V2_TENANT_IDS="*",
-    STEP_PREP_TENANT_IDS="*",
     NBHD_DISABLE_BACKGROUND_THREADS=True,
     CRON_GATE_TENANT_IDS="*",
 )
@@ -187,14 +185,6 @@ class PrepSchedulingTests(TestCase):
         self.wake.assert_not_called()
         self.upload.assert_not_called()
 
-    @override_settings(STEP_PREP_TENANT_IDS="")
-    def test_flag_off_is_404_and_service_dispatch_is_also_gated(self):
-        self.assertEqual(self.start().status_code, 404)
-        with self.captureOnCommitCallbacks(execute=True):
-            scheduling.run_soon(self.holder)
-        self.assertFalse(self.crons().exists())
-        self.wake.assert_not_called()
-
     def test_creation_waits_for_commit_and_rollback_discards_callback(self):
         with self.captureOnCommitCallbacks(execute=True):
             self.assertEqual(self.start().status_code, 200)
@@ -262,7 +252,7 @@ class PrepSchedulingTests(TestCase):
         self.assertNotIn(cron.name, json.loads(doc)["signed"])
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class PrepWakeTransactionTests(TransactionTestCase):
     jwt = StepPrepTests.jwt
     start = StepPrepTests.start

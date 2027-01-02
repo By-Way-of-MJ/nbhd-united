@@ -1910,18 +1910,15 @@ class RuntimeContainerStartedTest(TestCase):
 
     @patch("apps.cron.publish.publish_task")
     def test_plugin_report_turns_project_tools_on_and_refreshes_config(self, mock_publish):
-        from django.test import override_settings as _ovr
-
         from apps.friends.project_flags import project_tools_ready
 
         self._projects_tenant()
         pending = self.tenant.pending_config_version
-        with _ovr(PROJECTS_V2_TENANT_IDS="*"):
-            self.assertFalse(project_tools_ready(self.tenant))
-            resp = self._boot({"plugins": ["nbhd-journal-tools", "nbhd-project-tools"]})
-            self.assertEqual(resp.status_code, 200)
-            self.tenant.refresh_from_db()
-            self.assertTrue(project_tools_ready(self.tenant))
+        self.assertFalse(project_tools_ready(self.tenant))
+        resp = self._boot({"plugins": ["nbhd-journal-tools", "nbhd-project-tools"]})
+        self.assertEqual(resp.status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertTrue(project_tools_ready(self.tenant))
         self.assertEqual(self.tenant.image_plugin_ids, ["nbhd-journal-tools", "nbhd-project-tools"])
         self.assertEqual(self.tenant.image_plugins_tag, "2026.9.4-aaaaaaa")
         self.assertEqual(self.tenant.pending_config_version, pending + 1)
@@ -1968,18 +1965,15 @@ class RuntimeContainerStartedTest(TestCase):
     @patch("apps.cron.publish.publish_task")
     def test_image_without_a_report_never_gets_project_tools(self, mock_publish):
         """Older images POST an empty body: the 2026-10-08 crash-loop case."""
-        from django.test import override_settings as _ovr
-
         from apps.friends.project_flags import project_tools_ready
         from apps.orchestrator.config_generator import generate_openclaw_config
 
         self._projects_tenant()
         pending = self.tenant.pending_config_version
-        with _ovr(PROJECTS_V2_TENANT_IDS="*"):
-            self.assertEqual(self._boot().status_code, 200)
-            self.tenant.refresh_from_db()
-            self.assertFalse(project_tools_ready(self.tenant))
-            paths = generate_openclaw_config(self.tenant).get("plugins", {}).get("load", {}).get("paths", [])
+        self.assertEqual(self._boot().status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertFalse(project_tools_ready(self.tenant))
+        paths = generate_openclaw_config(self.tenant).get("plugins", {}).get("load", {}).get("paths", [])
         self.assertNotIn("/opt/nbhd/plugins/nbhd-project-tools", paths)
         self.assertEqual(self.tenant.image_plugin_ids, [])
         self.assertEqual(self.tenant.pending_config_version, pending)
@@ -1987,54 +1981,48 @@ class RuntimeContainerStartedTest(TestCase):
 
     @patch("apps.cron.publish.publish_task")
     def test_report_from_another_image_tag_keeps_tools_without_config_refresh(self, mock_publish):
-        from django.test import override_settings as _ovr
-
         from apps.friends.project_flags import project_tools_ready
 
         self._projects_tenant()
-        with _ovr(PROJECTS_V2_TENANT_IDS="*"):
-            self._boot({"plugins": ["nbhd-project-tools"]})
+        self._boot({"plugins": ["nbhd-project-tools"]})
+        self.tenant.refresh_from_db()
+        self.assertTrue(project_tools_ready(self.tenant))
+        pending = self.tenant.pending_config_version
+        mock_publish.reset_mock()
+        # Keep the last report while the new image boots.
+        self.tenant.container_image_tag = "2026.9.4-bbbbbbb"
+        self.tenant.save(update_fields=["container_image_tag"])
+        self.assertTrue(project_tools_ready(self.tenant))
+        # An outgoing replica's empty hook cannot withdraw the tools.
+        self.assertEqual(self._boot().status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertTrue(project_tools_ready(self.tenant))
+        self.assertEqual(self.tenant.image_plugins_tag, "2026.9.4-aaaaaaa")
+        # Recording the same set under the new tag (even twice) is no flip.
+        for _ in range(2):
+            self.assertEqual(self._boot({"plugins": ["nbhd-project-tools"]}).status_code, 200)
             self.tenant.refresh_from_db()
             self.assertTrue(project_tools_ready(self.tenant))
-            pending = self.tenant.pending_config_version
-            mock_publish.reset_mock()
-            # Keep the last report while the new image boots.
-            self.tenant.container_image_tag = "2026.9.4-bbbbbbb"
-            self.tenant.save(update_fields=["container_image_tag"])
-            self.assertTrue(project_tools_ready(self.tenant))
-            # An outgoing replica's empty hook cannot withdraw the tools.
-            self.assertEqual(self._boot().status_code, 200)
-            self.tenant.refresh_from_db()
-            self.assertTrue(project_tools_ready(self.tenant))
-            self.assertEqual(self.tenant.image_plugins_tag, "2026.9.4-aaaaaaa")
-            # Recording the same set under the new tag (even twice) is no flip.
-            for _ in range(2):
-                self.assertEqual(self._boot({"plugins": ["nbhd-project-tools"]}).status_code, 200)
-                self.tenant.refresh_from_db()
-                self.assertTrue(project_tools_ready(self.tenant))
-                self.assertEqual(self.tenant.pending_config_version, pending)
+            self.assertEqual(self.tenant.pending_config_version, pending)
         self.assertEqual(self.tenant.image_plugins_tag, "2026.9.4-bbbbbbb")
         mock_publish.assert_not_called()
 
     @patch("apps.cron.publish.publish_task")
     def test_new_image_report_replaces_set_and_refreshes_config_only_once(self, mock_publish):
-        from django.test import override_settings as _ovr
-
         from apps.friends.project_flags import project_tools_ready
 
         self._projects_tenant()
-        with _ovr(PROJECTS_V2_TENANT_IDS="*"):
-            self.assertEqual(self._boot({"plugins": ["nbhd-project-tools"]}).status_code, 200)
+        self.assertEqual(self._boot({"plugins": ["nbhd-project-tools"]}).status_code, 200)
+        self.tenant.refresh_from_db()
+        pending = self.tenant.pending_config_version
+        mock_publish.reset_mock()
+        self.tenant.container_image_tag = "2026.9.4-bbbbbbb"
+        self.tenant.save(update_fields=["container_image_tag"])
+        for _ in range(2):
+            self.assertEqual(self._boot({"plugins": ["nbhd-journal-tools"]}).status_code, 200)
             self.tenant.refresh_from_db()
-            pending = self.tenant.pending_config_version
-            mock_publish.reset_mock()
-            self.tenant.container_image_tag = "2026.9.4-bbbbbbb"
-            self.tenant.save(update_fields=["container_image_tag"])
-            for _ in range(2):
-                self.assertEqual(self._boot({"plugins": ["nbhd-journal-tools"]}).status_code, 200)
-                self.tenant.refresh_from_db()
-                self.assertFalse(project_tools_ready(self.tenant))
-                self.assertEqual(self.tenant.pending_config_version, pending + 1)
+            self.assertFalse(project_tools_ready(self.tenant))
+            self.assertEqual(self.tenant.pending_config_version, pending + 1)
         self.assertEqual(self.tenant.image_plugin_ids, ["nbhd-journal-tools"])
         self.assertEqual(self.tenant.image_plugins_tag, "2026.9.4-bbbbbbb")
         mock_publish.assert_called_once_with("apply_single_tenant_config", str(self.tenant.id))
@@ -2042,18 +2030,15 @@ class RuntimeContainerStartedTest(TestCase):
     @patch("apps.cron.publish.publish_task")
     def test_outgoing_replica_hook_without_report_does_not_withdraw_tools(self, mock_publish):
         """Image roll: the old revision's replica can fire its empty hook last."""
-        from django.test import override_settings as _ovr
-
         from apps.friends.project_flags import project_tools_ready
 
         self._projects_tenant()
-        with _ovr(PROJECTS_V2_TENANT_IDS="*"):
-            self._boot({"plugins": ["nbhd-project-tools"]})
-            mock_publish.reset_mock()
-            pending = Tenant.objects.get(id=self.tenant.id).pending_config_version
-            self.assertEqual(self._boot().status_code, 200)
-            self.tenant.refresh_from_db()
-            self.assertTrue(project_tools_ready(self.tenant))
+        self._boot({"plugins": ["nbhd-project-tools"]})
+        mock_publish.reset_mock()
+        pending = Tenant.objects.get(id=self.tenant.id).pending_config_version
+        self.assertEqual(self._boot().status_code, 200)
+        self.tenant.refresh_from_db()
+        self.assertTrue(project_tools_ready(self.tenant))
         self.assertEqual(self.tenant.image_plugin_ids, ["nbhd-project-tools"])
         self.assertEqual(self.tenant.pending_config_version, pending)
         mock_publish.assert_not_called()

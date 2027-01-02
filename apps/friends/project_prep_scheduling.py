@@ -17,7 +17,6 @@ from apps.cron.signals import suppress_cronjob_reconcile
 from apps.cron.system_dispatch import STEP_PREP_NOW_PREFIX
 from apps.orchestrator.config_generator import step_prep_job
 from apps.orchestrator.hibernation import wake_for_cron_task
-from apps.router.chat_gates import _tenant_allowed
 from apps.tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -28,7 +27,7 @@ def _schedule(tenant_id):
     # disabled and spent rows for the rolling cap, even if cron.list misses them.
     with transaction.atomic(), suppress_cronjob_reconcile():
         tenant = Tenant.objects.select_for_update().get(pk=tenant_id)
-        if not _tenant_allowed(tenant, "STEP_PREP_TENANT_IDS") or check_budget(tenant):
+        if check_budget(tenant):
             return
         now = timezone.now()
         rows = CronJob.objects.filter(

@@ -20,7 +20,7 @@ from .test_access_chokepoint import ACCESS_MODULE, _is_excluded, _manager_access
 from .test_pr6 import _edge, _profile, _tenant
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class StepPrepTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -101,24 +101,6 @@ class StepPrepTests(TestCase):
         self.assertIsNone(prep.last_run_at)
         self.assertIsNone(prep.last_seen_note_at)
         self.assertIsNotNone(prep.created_at)
-
-    @override_settings(STEP_PREP_TENANT_IDS="")
-    def test_flag_off_returns_404_on_all_four_endpoints(self):
-        for suffix in ["", "stop/", "choose/"]:
-            response = self.jwt().post(self.url + suffix, {"choice": "Local"}, format="json")
-            self.assertEqual(response.status_code, 404, response.data)
-        self.assertEqual(self.jwt().get(self.list_url).status_code, 404)
-        self.assertFalse(StepPrep.objects.exists())
-
-    def test_flag_is_per_tenant_and_fails_closed(self):
-        for flag in [str(self.owner.id), "invalid", "prefix*", " "]:
-            with self.subTest(flag=flag), override_settings(STEP_PREP_TENANT_IDS=flag):
-                self.assertEqual(self.start().status_code, 404)
-        with override_settings(STEP_PREP_TENANT_IDS=f"invalid, {str(self.holder.id).upper()} "):
-            self.assertEqual(self.start().status_code, 200)
-            for suffix in ["", "stop/", "choose/"]:
-                self.assertEqual(self.jwt(self.owner).post(self.url + suffix, {}, format="json").status_code, 404)
-            self.assertEqual(self.jwt(self.owner).get(self.list_url).status_code, 404)
 
     def test_app_authentication_required_for_all_routes(self):
         client = APIClient()

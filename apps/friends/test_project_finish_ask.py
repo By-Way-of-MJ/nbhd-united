@@ -66,7 +66,7 @@ class _Base(TestCase):
         return next(m for m in plan["members"] if m["id"] == plan["my_membership_id"])
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class FinishAskTests(_Base):
     prefix = "fa"
 

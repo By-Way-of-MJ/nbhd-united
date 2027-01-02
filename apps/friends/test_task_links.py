@@ -32,7 +32,7 @@ def runtime(tenant):
     return client
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class TaskLinkAuthorityTests(TestCase):
     @classmethod
     def setUpTestData(cls):

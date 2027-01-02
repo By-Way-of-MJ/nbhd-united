@@ -129,7 +129,7 @@ def legacy_publish_draft(tenant, user, draft_id, extra_member_friendship_ids=Non
     return {"mission_id": str(goal.id), "not_asked": skipped}
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ApprovalPerformanceTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -651,7 +651,7 @@ class ApprovalPerformanceTests(TestCase):
         self.assertEqual(deliver.call_args.args[0].id, other.user_id)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class PublicationCommitTests(TransactionTestCase):
     def setUp(self):
         cache.clear()

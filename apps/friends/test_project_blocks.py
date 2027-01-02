@@ -19,7 +19,7 @@ from .test_task_links import app
 NOW = datetime(2030, 4, 12, 12, tzinfo=UTC)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectBlockTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -129,7 +129,8 @@ class ProjectBlockTests(TestCase):
             prep.refresh_from_db()
             self.assertEqual(prep.last_seen_note_at, NOW)
 
-    @override_settings(PROJECTS_V2_TENANT_IDS="")
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
+    @patch("apps.friends.project_flags.projects_v2_enabled", new=lambda tenant: False)
     def test_digest_and_envelope_count_visible_activity_only(self):
         with patch("django.utils.timezone.now", return_value=NOW):
             services._append_update(self.goal, self.a, self.a.user, "task_completed")
@@ -182,7 +183,7 @@ class ProjectBlockTests(TestCase):
                     self.assertEqual({row["membership_id"]: row["note"] for row in step[key]}, expected)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectInvitationTests(TestCase):
     @classmethod
     def setUpTestData(cls):

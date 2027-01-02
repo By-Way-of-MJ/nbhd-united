@@ -19,7 +19,7 @@ from .models import ContentReport, Friendship, SharedGoalMembership, SharedGoalS
 from .project_hygiene import fence
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class StepPrepRuntimeTests(TestCase):
     jwt = app_tests.StepPrepTests.jwt
     start = app_tests.StepPrepTests.start
@@ -350,11 +350,6 @@ class StepPrepRuntimeTests(TestCase):
         project_prep.start(self.holder, self.holder.user, self.goal.id, self.step.id)
         self.assertEqual(self.report(job).status_code, 400)
 
-    @override_settings(STEP_PREP_TENANT_IDS="")
-    def test_flag_off_endpoints_return_404(self):
-        for suffix in ["next", "update-next", "save", "report"]:
-            self.assertEqual(self.runtime(suffix, {}).status_code, 404)
-
     def test_next_tools_have_no_mode_or_other_parameters(self):
         for suffix in ["next", "update-next"]:
             for data in [{"mode": "update"}, {"mode": "research"}, {"id": str(self.row().id)}]:
@@ -628,7 +623,7 @@ class StepPrepRuntimeTests(TestCase):
         self.assertEqual(Document.objects.get(pk=doc.pk).markdown, marker)
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class StepPrepSaveTransactionTests(TransactionTestCase):
     jwt = StepPrepRuntimeTests.jwt
     start = StepPrepRuntimeTests.start
@@ -663,7 +658,7 @@ class StepPrepSaveTransactionTests(TransactionTestCase):
                 self.assertEqual(self.row().doc_slug, "")
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectExitTests(TestCase):
     setUp = StepPrepRuntimeTests.setUp
     jwt = StepPrepRuntimeTests.jwt

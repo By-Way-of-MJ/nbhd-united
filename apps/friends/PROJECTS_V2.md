@@ -1,11 +1,11 @@
 # Projects v2 backend core (P1a)
 
 All paths below are under `/api/v1/friends/`. New plan endpoints require an app
-JWT, `neighborhood_enabled`, and the shared `PROJECTS_V2_TENANT_IDS` allowlist.
-They return 404 when the rollout flag is off. Runtime internal credentials and
-personal access tokens do not authenticate these new endpoints. The allowlist
-uses the existing comma-list helper (empty denies all; exact `*` enables all).
-`/api/v1/tenants/me/` exposes the same `projects_v2_enabled` decision.
+JWT and `neighborhood_enabled`, the per-account moderation off switch; without it
+they return 403. Runtime internal credentials and personal access tokens do not
+authenticate these new endpoints. Every account has Projects: there is no rollout
+list, and `/api/v1/tenants/me/` always sends `projects_v2_enabled: true` because
+the apps treat a missing value as off.
 
 | Method | Path | Caller |
 | --- | --- | --- |

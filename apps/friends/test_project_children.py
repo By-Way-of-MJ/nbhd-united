@@ -22,7 +22,7 @@ from .test_pr6 import _edge, _profile, _tenant
 from .test_task_links import app
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", STEP_PREP_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class ProjectChildTests(TestCase):
     @classmethod
     def setUpTestData(cls):

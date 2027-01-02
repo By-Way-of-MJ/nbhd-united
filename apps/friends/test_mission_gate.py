@@ -7,13 +7,13 @@ from datetime import timedelta
 from uuid import uuid4
 
 from django.db import connection
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase
 from django.urls import URLResolver, get_resolver
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.views import exception_handler
 
-from . import access, models, project_assistant
+from . import access, models
 from . import test_access_chokepoint as architecture
 from . import test_mission_access_matrix as matrix
 from .mission_actions import MissionAction as A
@@ -310,11 +310,6 @@ class MissionGateTests(TestCase):
                         self.decide(self.member, action, step_id=step)
                     response = exception_handler(denial.exception, {})
                     self.assertEqual((response.status_code, response.data), (404, {"detail": "No such preparation."}))
-
-    @override_settings(PROJECTS_V2_TENANT_IDS="")
-    def test_assistant_project_lookup_requires_rollout(self):
-        with self.assertRaisesMessage(PermissionDenied, "Shared projects aren't enabled for this account yet."):
-            project_assistant._project_for(self.owner, self.goal.pk)
 
     def test_matching_user_required_even_under_lock(self):
         self.decide(self.owner, A.RENAME, preflight=True)

@@ -1,20 +1,23 @@
-"""Shared API/tenant-payload rollout gate, using the existing comma-list helper."""
+"""Whether an account has Projects, and whether its assistant can use the project tools."""
 
 from django.conf import settings
 
-from apps.router.chat_gates import _tenant_allowed
 
+def projects_v2_enabled(tenant) -> bool:
+    """Every account has Projects; there is no per-account rollout list.
 
-def projects_v2_enabled(tenant):
-    return _tenant_allowed(tenant, "PROJECTS_V2_TENANT_IDS")
+    ``neighborhood_enabled`` is the separate moderation off switch. The apps still
+    read ``projects_v2_enabled`` from ``/tenants/me/`` and treat a missing value as off.
+    """
+    return getattr(tenant, "id", None) is not None
 
 
 def project_tools_ready(tenant):
-    """Projects v2 is on AND the tenant's running image ships the project plugin.
+    """The tenant's running image ships the project plugin.
 
-    The rollout flag alone opens Projects in the app. The assistant's project
-    tools also need the plugin dir in the image, so anything that loads the
-    plugin or tells the assistant to call it must ask this instead.
+    Projects is open in the app for everyone. The assistant's project tools also
+    need the plugin dir in the image, so anything that loads the plugin or tells
+    the assistant to call it must ask this instead.
     """
     from apps.orchestrator.image_plugins import image_has_plugin
 

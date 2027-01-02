@@ -16,7 +16,7 @@ from .test_pr6 import _edge, _profile, _tenant
 from .test_projects_v2_p1b import _PushCapture
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class MissionPermissionMatrixTests(TestCase):
     def setUp(self):
         names = ["owner", "coowner", "member", "creator", "invitee", "removed", "stranger", "candidate"]

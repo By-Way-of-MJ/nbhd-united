@@ -9,7 +9,7 @@ Why: OpenClaw 2026.9.4 never brings its gateway up when ``openclaw.json`` names
 a plugin dir the image lacks, and neither the binary version nor
 ``container_image_tag`` can prove a dir exists (tags are unordered SHAs, and
 canary images diverge from the stored tag). On 2026-10-08 opening
-``PROJECTS_V2_TENANT_IDS`` to ``*`` crash-looped every woken tenant on an image
+Projects to every account crash-looped every woken tenant on an image
 without ``nbhd-project-tools``.
 
 Fail closed until the tenant reports: a tenant that has never reported is never

@@ -24,7 +24,7 @@ FINISHED = {"detail": "This project is finished — reopen it to change it."}
 FINISHED_JOIN = {"detail": "This project is finished, so it can't be joined."}
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class MissionLifecycleTests(TestCase):
     def setUp(self):
         cache.clear()
@@ -658,7 +658,7 @@ for name, case in WRITE_CASES.items():
     setattr(MissionLifecycleTests, "test_finished_blocks_" + name, _write_case(*case))
 
 
-@override_settings(PROJECTS_V2_TENANT_IDS="*", NBHD_DISABLE_BACKGROUND_THREADS=True)
+@override_settings(NBHD_DISABLE_BACKGROUND_THREADS=True)
 class DeletedMissionTests(TestCase):
     setUp = MissionLifecycleTests.setUp
     jwt = MissionLifecycleTests.jwt
@@ -736,7 +736,7 @@ class DeletedMissionTests(TestCase):
         self.assertIsNone(assignment.due_nudged_for)
         self.assertIsNone(assignment.still_yours_nudged_for)
 
-    @override_settings(PROJECTS_V2_TENANT_IDS="")
+    @patch("apps.friends.digest.projects_v2_enabled", new=lambda tenant: False)
     def test_deletion_during_digest_stops_remaining_claims(self):
         from . import digest
 

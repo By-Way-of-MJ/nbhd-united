@@ -312,6 +312,8 @@ class SeedCronJobsTest(TestCase):
             {"name": "Week Ahead Review", "enabled": True},
             {"name": "Project Check-in", "enabled": True},
             {"name": "Background Tasks", "enabled": True},
+            {"name": "Step Prep", "enabled": True},
+            {"name": "Step Prep Update", "enabled": True},
             {"name": "Heartbeat Check-in", "enabled": True},
             {"jobs": []},  # dedup pass cron.list (no dupes)
             {"jobs": []},  # restore pass cron.list
@@ -319,10 +321,10 @@ class SeedCronJobsTest(TestCase):
 
         result = seed_cron_jobs(self.tenant)
 
-        self.assertEqual(result["created"], 8)
+        self.assertEqual(result["created"], 10)
         self.assertEqual(result["errors"], 0)
         self.assertEqual(mock_invoke.call_args_list[0].args[1], "cron.list")
-        for i in range(1, 9):
+        for i in range(1, 11):
             self.assertEqual(mock_invoke.call_args_list[i].args[1], "cron.add")
         mock_sleep.assert_not_called()
 
@@ -342,6 +344,8 @@ class SeedCronJobsTest(TestCase):
                 {"name": "Week Ahead Review"},
                 {"name": "Project Check-in"},
                 {"name": "Background Tasks"},
+                {"name": "Step Prep"},
+                {"name": "Step Prep Update"},
                 {"name": "Heartbeat Check-in"},
             ]
         }
@@ -367,7 +371,7 @@ class SeedCronJobsTest(TestCase):
     ):
         """When some jobs already exist, only the missing ones are created."""
         mock_invoke.side_effect = [
-            # initial cron.list — 3 of 8 already exist
+            # initial cron.list — 3 of 10 already exist
             {
                 "jobs": [
                     {"name": "Morning Briefing"},
@@ -375,11 +379,13 @@ class SeedCronJobsTest(TestCase):
                     {"name": "Week Ahead Review"},
                 ]
             },
-            # cron.add for the 5 missing jobs (in seed-jobs iteration order)
+            # cron.add for the 7 missing jobs (in seed-jobs iteration order)
             {"name": "Personal Question", "enabled": True},
             {"name": "Weekly Reflection", "enabled": True},
             {"name": "Project Check-in", "enabled": True},
             {"name": "Background Tasks", "enabled": True},
+            {"name": "Step Prep", "enabled": True},
+            {"name": "Step Prep Update", "enabled": True},
             {"name": "Heartbeat Check-in", "enabled": True},
             # dedup pass cron.list
             {"jobs": []},
@@ -389,13 +395,13 @@ class SeedCronJobsTest(TestCase):
 
         result = seed_cron_jobs(self.tenant)
 
-        self.assertEqual(result["created"], 5)
+        self.assertEqual(result["created"], 7)
         self.assertEqual(result["errors"], 0)
         self.assertEqual(result["skipped_existing"], 3)
-        # 1 list + 5 adds + 1 dedup list + 1 restore list = 8
-        self.assertEqual(mock_invoke.call_count, 8)
+        # 1 list + 7 adds + 1 dedup list + 1 restore list = 10
+        self.assertEqual(mock_invoke.call_count, 10)
         # Verify the add calls are for the right tool
-        for i in range(1, 6):
+        for i in range(1, 8):
             self.assertEqual(mock_invoke.call_args_list[i].args[1], "cron.add")
         mock_sleep.assert_not_called()
 
@@ -417,6 +423,8 @@ class SeedCronJobsTest(TestCase):
             {"name": "Week Ahead Review", "enabled": True},
             {"name": "Project Check-in", "enabled": True},
             {"name": "Background Tasks", "enabled": True},
+            {"name": "Step Prep", "enabled": True},
+            {"name": "Step Prep Update", "enabled": True},
             {"name": "Heartbeat Check-in", "enabled": True},
             {"jobs": []},  # dedup pass
             {"jobs": []},  # restore pass
@@ -424,7 +432,7 @@ class SeedCronJobsTest(TestCase):
 
         result = seed_cron_jobs(self.tenant)
 
-        self.assertEqual(result["created"], 7)
+        self.assertEqual(result["created"], 9)
         self.assertEqual(result["errors"], 1)
         mock_sleep.assert_not_called()
 
@@ -447,6 +455,8 @@ class SeedCronJobsTest(TestCase):
             {"name": "Week Ahead Review", "enabled": True},
             {"name": "Project Check-in", "enabled": True},
             {"name": "Background Tasks", "enabled": True},
+            {"name": "Step Prep", "enabled": True},
+            {"name": "Step Prep Update", "enabled": True},
             {"name": "Heartbeat Check-in", "enabled": True},
             {"jobs": []},  # dedup pass
             {"jobs": []},  # restore pass
@@ -454,7 +464,7 @@ class SeedCronJobsTest(TestCase):
 
         result = seed_cron_jobs(self.tenant)
 
-        self.assertEqual(result["created"], 8)
+        self.assertEqual(result["created"], 10)
         self.assertEqual(result["errors"], 0)
         mock_sleep.assert_called_once_with(5)
 
@@ -469,7 +479,7 @@ class SeedCronJobsTest(TestCase):
     ):
         result = seed_cron_jobs(self.tenant)
 
-        self.assertEqual(result["created"], 8)
+        self.assertEqual(result["created"], 10)
         self.assertEqual(result["errors"], 0)
         self.assertFalse(result.get("skipped", False))
         mock_invoke.assert_not_called()
