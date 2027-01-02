@@ -43,7 +43,12 @@ class ProjectView(FriendsView):
 
 class PlanView(ProjectView):
     def get(self, request, mission_id):
-        return Response(projects.get_plan(self.get_tenant(request), mission_id))
+        tenant = self.get_tenant(request)
+        plan, chat = projects.get_plan_and_chat(tenant, mission_id)
+        # Keep chat out of get_plan: the assistant also reads that plan.
+        if chat is not None:
+            plan["chat"] = chat
+        return Response(plan)
 
 
 class StepsView(ProjectView):
@@ -110,6 +115,12 @@ class ProjectDeleteView(ProjectView):
     def post(self, request, mission_id):
         projects.delete_project(self.get_tenant(request), mission_id)
         return Response({"mission_id": str(mission_id), "status": "abandoned"})
+
+
+class ProjectChatView(ProjectView):
+    def post(self, request, mission_id):
+        thread = projects.open_project_chat(self.get_tenant(request), mission_id)
+        return Response({"thread_id": str(thread.id)})
 
 
 class StepBackView(ProjectView):

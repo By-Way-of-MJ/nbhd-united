@@ -431,11 +431,15 @@ class FriendThread(models.Model):
     class Kind(models.TextChoices):
         DIRECT = "direct", "1:1"
         CIRCLE = "circle", "Circle"  # PR7
+        PROJECT = "project", "Project"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     kind = models.CharField(max_length=8, choices=Kind.choices, default=Kind.DIRECT)
     friendship = models.ForeignKey(Friendship, on_delete=models.CASCADE, null=True, blank=True, related_name="thread")
     circle = models.ForeignKey("Circle", on_delete=models.CASCADE, null=True, blank=True, related_name="threads")
+    shared_goal = models.ForeignKey(
+        "SharedGoal", on_delete=models.CASCADE, null=True, blank=True, related_name="chat_threads"
+    )
     title = models.CharField(max_length=160, blank=True)
     created_by = models.ForeignKey(
         Tenant, on_delete=models.SET_NULL, null=True, blank=True, related_name="threads_started"
@@ -449,6 +453,9 @@ class FriendThread(models.Model):
             # One direct thread per edge (PR7 adds circle threads under kind=circle).
             models.UniqueConstraint(
                 fields=["friendship"], name="uq_direct_thread", condition=models.Q(friendship__isnull=False)
+            ),
+            models.UniqueConstraint(
+                fields=["shared_goal"], name="uq_project_thread", condition=models.Q(shared_goal__isnull=False)
             ),
         ]
 
@@ -495,6 +502,7 @@ class FriendMessage(models.Model):
     sender_user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name="+")
     client_msg_id = models.CharField(max_length=64)  # offline-outbox idempotency
     text = models.TextField()
+    kind = models.CharField(max_length=20, default="text", db_default="text")
     notified_at = models.DateTimeField(null=True, blank=True)  # coarse one-push claim (isnull→now)
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     edited_at = models.DateTimeField(null=True, blank=True)
