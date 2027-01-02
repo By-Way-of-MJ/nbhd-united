@@ -8,6 +8,7 @@ statuses and counts, never message text. Synthetic tenants are excluded.
 
 Chat checks look back seven days, not the nightly snapshot's 24 hours. NBHD
 rarely gets enough messages in one day to judge, and a week usually has more.
+A check over its limit also has ``details``, the numbers that explain it.
 Below the sample floor a check has no value and says ``no_data``, so it can never
 be read as healthy.
 """
@@ -37,6 +38,7 @@ from apps.evals.suites.slo_snapshot import (
     thresholds,
 )
 from apps.steward import owner_numbers
+from apps.steward.check_details import details
 
 WEEK_HOURS = 7 * 24
 # In a quiet week one failure can push the rate over its limit. Several failures
@@ -223,6 +225,8 @@ def _nbhd(now: datetime) -> dict[str, Any]:
         *_costs(now),
         *_counts(now),
     ]
+    for check in checks:
+        check["details"] = details(check["id"], now) if check["state"] == OVER_LIMIT else []
     totals = {state: sum(check["state"] == state for check in checks) for state in (OVER_LIMIT, OK, NO_DATA)}
     return {"id": "nbhd", "name": "NBHD", "totals": totals, "checks": checks}
 
